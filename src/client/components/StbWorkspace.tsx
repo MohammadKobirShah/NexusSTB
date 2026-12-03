@@ -83,7 +83,7 @@ export const StbWorkspace: React.FC<StbWorkspaceProps> = ({
 }) => {
   const [selectedCategory, setSelectedCategory] = useState<string>('__ALL__');
   const [searchQuery, setSearchQuery] = useState('');
-  const [sortBy, setSortBy] = useState<'number' | 'name' | 'fav'>('number');
+  const [sortBy, setSortBy] = useState<'lang' | 'number' | 'name' | 'fav'>('lang');
   const [visibleLimit, setVisibleLimit] = useState(120);
   const [selectedChannelId, setSelectedChannelId] = useState<string | null>(null);
   const [previousChannelId, setPreviousChannelId] = useState<string | null>(null);
@@ -165,11 +165,24 @@ export const StbWorkspace: React.FC<StbWorkspaceProps> = ({
     }
   }, [isBackgroundTab]);
 
-  // Filtered & Sorted Channels
+  const banglaCount = useMemo(
+    () => channels.filter((c) => c.lang === 'bangla').length,
+    [channels]
+  );
+  const hindiCount = useMemo(
+    () => channels.filter((c) => c.lang === 'hindi').length,
+    [channels]
+  );
+
+  // Filtered & Sorted Channels (Default 'lang' preserves 1st: Bangla, 2nd: Hindi, 3rd: Others!)
   const filteredChannels = useMemo(() => {
     let base: ChannelItem[] = channels;
 
-    if (selectedCategory === '__FAV__') {
+    if (selectedCategory === '__BANGLA__') {
+      base = channels.filter((c) => c.lang === 'bangla');
+    } else if (selectedCategory === '__HINDI__') {
+      base = channels.filter((c) => c.lang === 'hindi');
+    } else if (selectedCategory === '__FAV__') {
       base = channels.filter((c) => favSet.has(c.id));
     } else if (selectedCategory === '__RECENT__') {
       const map = new Map(channels.map((c) => [c.id, c]));
@@ -189,7 +202,10 @@ export const StbWorkspace: React.FC<StbWorkspaceProps> = ({
       );
     }
 
-    if (selectedCategory === '__RECENT__') return base;
+    if (selectedCategory === '__RECENT__' || sortBy === 'lang') {
+      // Server already sorted channels in Language Priority order (1st: Bangla, 2nd: Hindi, 3rd: Others)
+      return base;
+    }
 
     const copy = [...base];
     if (sortBy === 'name') {
@@ -523,6 +539,8 @@ export const StbWorkspace: React.FC<StbWorkspaceProps> = ({
         onToggleMute={() => setIsMuted((m) => !m)}
         aspectRatio={aspectRatio}
         onCycleAspectRatio={cycleAspectRatio}
+        primaryLanguage={user.primaryLanguage}
+        secondaryLanguage={user.secondaryLanguage}
         osdTrigger={osdTrigger}
         reloadTrigger={reloadTrigger}
         hudMessage={null}
@@ -590,6 +608,12 @@ export const StbWorkspace: React.FC<StbWorkspaceProps> = ({
 
   const mobileCategoryPills = [
     { key: '__ALL__', label: `All (${channels.length})` },
+    ...(banglaCount > 0
+      ? [{ key: '__BANGLA__', label: `🇧🇩 Bangla (${banglaCount})` }]
+      : []),
+    ...(hindiCount > 0
+      ? [{ key: '__HINDI__', label: `🇮🇳 Hindi (${hindiCount})` }]
+      : []),
     { key: '__FAV__', label: `★ Favs (${favSet.size})` },
     { key: '__RECENT__', label: `↺ Recent (${recentIdsForPortal.length})` },
     ...(channelStore?.genres || []).map((g) => ({
@@ -657,6 +681,8 @@ export const StbWorkspace: React.FC<StbWorkspaceProps> = ({
             onToggleMute={() => setIsMuted((m) => !m)}
             aspectRatio={aspectRatio}
             onCycleAspectRatio={cycleAspectRatio}
+            primaryLanguage={user.primaryLanguage}
+            secondaryLanguage={user.secondaryLanguage}
             osdTrigger={osdTrigger}
             reloadTrigger={reloadTrigger}
             hudMessage={hudMessage}
@@ -1063,6 +1089,40 @@ export const StbWorkspace: React.FC<StbWorkspaceProps> = ({
                   </span>
                 </button>
 
+                {banglaCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setSelectedCategory('__BANGLA__')}
+                    className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg text-xs font-medium transition cursor-pointer ${
+                      selectedCategory === '__BANGLA__'
+                        ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/35 font-semibold'
+                        : 'text-emerald-200/90 hover:bg-slate-900'
+                    }`}
+                  >
+                    <span className="truncate">🇧🇩 Bangla TV</span>
+                    <span className="text-[10px] font-mono text-emerald-400">
+                      {banglaCount}
+                    </span>
+                  </button>
+                )}
+
+                {hindiCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setSelectedCategory('__HINDI__')}
+                    className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg text-xs font-medium transition cursor-pointer ${
+                      selectedCategory === '__HINDI__'
+                        ? 'bg-amber-500/15 text-amber-300 border border-amber-500/35 font-semibold'
+                        : 'text-amber-200/90 hover:bg-slate-900'
+                    }`}
+                  >
+                    <span className="truncate">🇮🇳 Hindi TV</span>
+                    <span className="text-[10px] font-mono text-amber-400">
+                      {hindiCount}
+                    </span>
+                  </button>
+                )}
+
                 <button
                   type="button"
                   onClick={() => setSelectedCategory('__FAV__')}
@@ -1153,15 +1213,35 @@ export const StbWorkspace: React.FC<StbWorkspaceProps> = ({
                 type="button"
                 onClick={() =>
                   setSortBy((s) =>
-                    s === 'number' ? 'name' : s === 'name' ? 'fav' : 'number'
+                    s === 'lang'
+                      ? 'number'
+                      : s === 'number'
+                        ? 'name'
+                        : s === 'name'
+                          ? 'fav'
+                          : 'lang'
                   )
                 }
-                title={`Sort: ${sortBy === 'number' ? 'Channel #' : sortBy === 'name' ? 'A-Z' : 'Favorites First'}`}
+                title={`Sort: ${
+                  sortBy === 'lang'
+                    ? 'Primary Bangla → Hindi → #'
+                    : sortBy === 'number'
+                      ? 'Channel #'
+                      : sortBy === 'name'
+                        ? 'A-Z'
+                        : 'Favorites First'
+                }`}
                 className="px-2.5 py-2 lg:py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-800 text-[11px] font-mono text-slate-300 flex items-center gap-1 cursor-pointer shrink-0"
               >
                 <ArrowUpDown className="w-3 h-3 text-sky-400" />
                 <span>
-                  {sortBy === 'number' ? '#' : sortBy === 'name' ? 'A-Z' : '★'}
+                  {sortBy === 'lang'
+                    ? 'BD→HI'
+                    : sortBy === 'number'
+                      ? '#'
+                      : sortBy === 'name'
+                        ? 'A-Z'
+                        : '★'}
                 </span>
               </button>
             </div>
@@ -1245,6 +1325,16 @@ export const StbWorkspace: React.FC<StbWorkspaceProps> = ({
                           <span className="text-sm lg:text-xs font-semibold truncate">
                             {ch.name}
                           </span>
+                          {ch.lang === 'bangla' && (
+                            <span className="text-[9px] font-mono font-bold px-1 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 shrink-0">
+                              BD
+                            </span>
+                          )}
+                          {ch.lang === 'hindi' && (
+                            <span className="text-[9px] font-mono font-bold px-1 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30 shrink-0">
+                              HI
+                            </span>
+                          )}
                           {ch.hd && (
                             <span className="text-[9px] font-mono font-bold px-1 rounded bg-sky-500/15 text-sky-400 border border-sky-500/25 shrink-0">
                               HD

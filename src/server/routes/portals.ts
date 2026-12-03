@@ -8,11 +8,19 @@ import {
   getPortalById,
   loadChannelsForPortal,
   loadPortalsState,
+  loadUserAccount,
+  sanitizePortalsStateForClient,
   saveChannelsForPortal,
   savePortalsState,
   updatePortalToken,
   upsertPortal,
 } from '../storage.js';
+import {
+  buildSortedGenreSummaries,
+  detectChannelLanguage,
+  isAdultChannel,
+  sortChannelsByLanguagePriority,
+} from '../contentClassifier.js';
 import { computeStalkerDeviceInfo, type DeviceExtras } from '../crypto.js';
 import { StalkerClient, type EpgEntry } from '../stalkerClient.js';
 import { DEMO_PORTAL_MAC, DEMO_PORTAL_URL } from '../demoPortal.js';
@@ -28,7 +36,7 @@ export function createPortalsRouter(): Router {
 
   router.get('/', (_req, res) => {
     const state = loadPortalsState();
-    res.json(state);
+    res.json(sanitizePortalsStateForClient(state));
   });
 
   router.post('/compute-device', (req, res) => {
@@ -112,7 +120,7 @@ export function createPortalsRouter(): Router {
         saveChannelsForPortal(portalId, channels);
       }
 
-      const updatedState = loadPortalsState();
+      const updatedState = sanitizePortalsStateForClient(loadPortalsState());
       res.json({
         success: true,
         portalId,
@@ -171,7 +179,7 @@ export function createPortalsRouter(): Router {
         success: true,
         portalId,
         syncedCount: channels.length,
-        state: loadPortalsState(),
+        state: sanitizePortalsStateForClient(loadPortalsState()),
       });
     })
   );
@@ -242,7 +250,7 @@ export function createPortalsRouter(): Router {
         success: true,
         portalId,
         syncedCount: channels.length,
-        state: loadPortalsState(),
+        state: sanitizePortalsStateForClient(loadPortalsState()),
       });
     })
   );
@@ -258,7 +266,7 @@ export function createPortalsRouter(): Router {
     }
     state.activePortalId = portalId;
     savePortalsState(state);
-    res.json({ success: true, state });
+    res.json({ success: true, state: sanitizePortalsStateForClient(state) });
   });
 
   // Resync Channels for Portal
@@ -286,7 +294,7 @@ export function createPortalsRouter(): Router {
         res.json({
           success: true,
           count: channels.length,
-          state: loadPortalsState(),
+          state: sanitizePortalsStateForClient(loadPortalsState()),
         });
         return;
       }
@@ -319,28 +327,72 @@ export function createPortalsRouter(): Router {
       res.json({
         success: true,
         count: channels.length,
-        state: loadPortalsState(),
+        state: sanitizePortalsStateForClient(loadPortalsState()),
       });
     })
   );
 
-  // Get Channels for Portal
+  // Get Channels for Portal (Enforces Adult Filter & Bangla -> Hindi Language Priority!)
   router.get('/:portalId/channels', (req, res) => {
     const portal = getPortalById(req.params.portalId);
     if (!portal) {
       res.status(404).json({ error: 'Portal not found.' });
       return;
     }
+
+    const user = loadUserAccount();
+    const adultFilterOn = user ? user.adultFilterEnabled : true;
+    const primaryLang = user?.primaryLanguage || 'bangla';
+    const secondaryLang = user?.secondaryLanguage || 'hindi';
+
     const store = loadChannelsForPortal(portal.id);
-    res.json(
-      store || {
+    if (!store) {
+      res.json({
         portalId: portal.id,
         fetched_at: null,
         count: 0,
+        adultBlockedCount: 0,
         genres: [],
         channels: [],
+      });
+      return;
+    }
+
+    let adultBlockedCount = 0;
+    const enriched: typeof store.channels = [];
+
+    for (const ch of store.channels) {
+      const adult = isAdultChannel(ch);
+      if (adult) {
+        adultBlockedCount++;
+        if (adultFilterOn) continue;
       }
+      enriched.push({
+        ...ch,
+        censored: adult,
+        lang: detectChannelLanguage(ch),
+      });
+    }
+
+    const sortedChannels = sortChannelsByLanguagePriority(
+      enriched,
+      primaryLang,
+      secondaryLang
     );
+    const sortedGenres = buildSortedGenreSummaries(
+      sortedChannels,
+      primaryLang,
+      secondaryLang
+    );
+
+    res.json({
+      portalId: portal.id,
+      fetched_at: store.fetched_at,
+      count: sortedChannels.length,
+      adultBlockedCount,
+      genres: sortedGenres,
+      channels: sortedChannels,
+    });
   });
 
   // Get Short EPG for Channel
@@ -384,7 +436,7 @@ export function createPortalsRouter(): Router {
   // Delete single portal
   router.delete('/:portalId', (req, res) => {
     const state = deletePortal(req.params.portalId);
-    res.json({ success: true, state });
+    res.json({ success: true, state: sanitizePortalsStateForClient(state) });
   });
 
   // Clear all portals

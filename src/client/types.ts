@@ -1,3 +1,6 @@
+export type DetectedLanguage = 'bangla' | 'hindi' | 'other';
+export type SupportedPriorityLang = 'bangla' | 'hindi' | 'english' | 'none';
+
 export interface ComputedDeviceInfo {
   mac: string;
   sn: string;
@@ -16,6 +19,7 @@ export interface PortalProfile {
   tariff: string;
   status?: string;
   maxConnections?: string;
+  hasParentPassword?: boolean;
 }
 
 export interface PortalConfig {
@@ -59,18 +63,22 @@ export interface ChannelItem {
   hd?: boolean;
   archive?: boolean;
   directHttps?: boolean;
+  censored?: boolean;
+  lang?: DetectedLanguage;
 }
 
 export interface GenreSummary {
   id: string;
   name: string;
   count: number;
+  lang?: DetectedLanguage;
 }
 
 export interface ChannelStore {
   portalId: string;
   fetched_at: string | null;
   count: number;
+  adultBlockedCount?: number;
   genres: GenreSummary[];
   channels: ChannelItem[];
 }
@@ -91,6 +99,9 @@ export interface UserState {
   xorKeyPreview: string;
   playlistTokenEnabled: boolean;
   playlistToken: string;
+  adultFilterEnabled: boolean;
+  primaryLanguage: SupportedPriorityLang;
+  secondaryLanguage: SupportedPriorityLang;
   idleTimeoutMinutes: number;
   favorites: Record<string, string[]>;
   recentChannels: Array<{ portalId: string; channelId: string; watchedAt: number }>;

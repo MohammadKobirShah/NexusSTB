@@ -5,6 +5,7 @@ import type {
   EpgEntry,
   PortalsState,
   ResolvedStreamInfo,
+  SupportedPriorityLang,
   UserState,
 } from './types';
 
@@ -58,9 +59,21 @@ export const api = {
       method: 'POST',
     }),
 
+  setAdultFilter: (payload: {
+    enabled: boolean;
+    password?: string;
+    portalId?: string;
+  }) =>
+    requestJson<{ success: boolean; user: UserState }>('/api/auth/adult-filter', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
   updateSettings: (payload: {
     streamProxy?: boolean;
     playlistTokenEnabled?: boolean;
+    primaryLanguage?: SupportedPriorityLang;
+    secondaryLanguage?: SupportedPriorityLang;
     idleTimeoutMinutes?: number;
     regenerateXorKey?: boolean;
     regeneratePlaylistToken?: boolean;

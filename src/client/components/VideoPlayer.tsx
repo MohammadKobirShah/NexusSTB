@@ -23,6 +23,7 @@ import {
   Tv,
   List,
   Ratio,
+  Languages,
   X,
   ArrowUpRight,
 } from 'lucide-react';
@@ -32,6 +33,7 @@ import type {
   ChannelItem,
   EpgEntry,
   ResolvedStreamInfo,
+  SupportedPriorityLang,
 } from '../types';
 
 export interface PlayerTelemetry {
@@ -67,6 +69,8 @@ interface VideoPlayerProps {
   onToggleMute: () => void;
   aspectRatio: AspectRatioMode;
   onCycleAspectRatio: () => void;
+  primaryLanguage?: SupportedPriorityLang;
+  secondaryLanguage?: SupportedPriorityLang;
   osdTrigger: number;
   reloadTrigger: number;
   hudMessage: string | null;
@@ -104,6 +108,8 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   onToggleMute,
   aspectRatio,
   onCycleAspectRatio,
+  primaryLanguage = 'bangla',
+  secondaryLanguage = 'hindi',
   osdTrigger,
   reloadTrigger,
   hudMessage,
@@ -125,6 +131,9 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   const [qualities, setQualities] = useState<QualityOption[]>([]);
   const [selectedQuality, setSelectedQuality] = useState<number>(-1);
   const [showQualityMenu, setShowQualityMenu] = useState(false);
+  const [audioTracks, setAudioTracks] = useState<Array<{ index: number; label: string }>>([]);
+  const [selectedAudioTrack, setSelectedAudioTrack] = useState<number>(0);
+  const [showAudioMenu, setShowAudioMenu] = useState(false);
   const [volumeHud, setVolumeHud] = useState<number | null>(null);
   const [telemetry, setTelemetry] = useState<PlayerTelemetry>({
     engine: 'Idle',
@@ -146,6 +155,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     osdTimerRef.current = window.setTimeout(() => {
       setShowOsd(false);
       setShowQualityMenu(false);
+      setShowAudioMenu(false);
     }, 4200);
   }, []);
 
@@ -243,6 +253,8 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       setStudioFallbackActive(false);
       setQualities([]);
       setSelectedQuality(-1);
+      setAudioTracks([]);
+      setSelectedAudioTrack(0);
 
       let info: ResolvedStreamInfo;
       try {
@@ -325,6 +337,35 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                 status: 'playing',
               }));
               attemptAutoplay(vid);
+            });
+
+            // Auto-select Primary (Bangla) -> Secondary (Hindi) HLS multi-audio track
+            hls.on(Hls.Events.AUDIO_TRACKS_UPDATED, (_evt, aData) => {
+              if (cancelled || !aData.audioTracks || aData.audioTracks.length === 0) return;
+              const tracks = aData.audioTracks.map((t, idx) => ({
+                index: idx,
+                label: t.name || t.lang || `Audio ${idx + 1}`,
+                haystack: `${t.lang || ''} ${t.name || ''}`.toLowerCase(),
+              }));
+              setAudioTracks(tracks.map(({ index, label }) => ({ index, label })));
+
+              const matchesPref = (hay: string, pref: SupportedPriorityLang) => {
+                if (pref === 'bangla') return /\b(bn|ben|bangla|bengali)\b/.test(hay);
+                if (pref === 'hindi') return /\b(hi|hin|hindi)\b/.test(hay);
+                if (pref === 'english') return /\b(en|eng|english)\b/.test(hay);
+                return false;
+              };
+
+              let preferredIdx = tracks.findIndex((t) => matchesPref(t.haystack, primaryLanguage));
+              if (preferredIdx < 0) {
+                preferredIdx = tracks.findIndex((t) => matchesPref(t.haystack, secondaryLanguage));
+              }
+              if (preferredIdx >= 0 && hls.audioTrack !== preferredIdx) {
+                hls.audioTrack = preferredIdx;
+                setSelectedAudioTrack(preferredIdx);
+              } else {
+                setSelectedAudioTrack(Math.max(0, hls.audioTrack));
+              }
             });
 
             hls.on(Hls.Events.LEVEL_SWITCHED, (_evt, data) => {
@@ -1269,6 +1310,52 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
               >
                 <RefreshCw className="w-4 h-4" />
               </button>
+
+      {/* HLS Multi-Audio Language Selector */}
+              {audioTracks.length > 1 && (
+                <div className="relative">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowQualityMenu(false);
+                      setShowAudioMenu((v) => !v);
+                    }}
+                    title="Audio Language Track (Auto-prefers Bangla, then Hindi)"
+                    className="px-2.5 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-xs font-mono text-slate-200 flex items-center gap-1 cursor-pointer"
+                  >
+                    <Languages className="w-3.5 h-3.5 text-emerald-400" />
+                    <span className="hidden sm:inline max-w-[70px] truncate">
+                      {audioTracks.find((t) => t.index === selectedAudioTrack)?.label ||
+                        'Audio'}
+                    </span>
+                  </button>
+
+                  {showAudioMenu && (
+                    <div className="absolute bottom-11 right-0 w-44 rounded-xl bg-slate-950/95 border border-slate-700 shadow-2xl py-1 z-40 text-xs">
+                      {audioTracks.map((t) => (
+                        <button
+                          key={t.index}
+                          type="button"
+                          onClick={() => {
+                            setSelectedAudioTrack(t.index);
+                            setShowAudioMenu(false);
+                            if (hlsRef.current) {
+                              hlsRef.current.audioTrack = t.index;
+                            }
+                          }}
+                          className={`w-full text-left px-3 py-2 hover:bg-slate-800 cursor-pointer ${
+                            selectedAudioTrack === t.index
+                              ? 'text-emerald-400 font-bold'
+                              : 'text-slate-300'
+                          }`}
+                        >
+                          {t.label}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
 
               {/* HLS Quality Selector */}
               {qualities.length > 1 && (

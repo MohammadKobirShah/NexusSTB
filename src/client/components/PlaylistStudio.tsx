@@ -6,6 +6,9 @@ import {
   Download,
   RefreshCw,
   Shield,
+  ShieldCheck,
+  LockOpen,
+  Languages,
   KeyRound,
   Lock,
   Clock,
@@ -15,6 +18,7 @@ import type {
   ChannelStore,
   PortalConfig,
   PortalsState,
+  SupportedPriorityLang,
   UserState,
 } from '../types';
 
@@ -25,6 +29,7 @@ interface PlaylistStudioProps {
   user: UserState;
   onUserUpdated: (user: UserState) => void;
   onStateUpdated: (state: PortalsState) => void;
+  onClickAdultFilter: () => void;
   showToast: (type: 'success' | 'error', msg: string) => void;
 }
 
@@ -35,6 +40,7 @@ export const PlaylistStudio: React.FC<PlaylistStudioProps> = ({
   user,
   onUserUpdated,
   onStateUpdated,
+  onClickAdultFilter,
   showToast,
 }) => {
   const [endpointStyle, setEndpointStyle] = useState<'m3u' | 'php'>('m3u');
@@ -262,6 +268,136 @@ export const PlaylistStudio: React.FC<PlaylistStudioProps> = ({
                   </span>
                 )
               )}
+            </div>
+          </div>
+        </div>
+
+        {/* Parental Control Adult Filter + Language Priority (Bangla -> Hindi) Card */}
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+          {/* Powerful 18+ Adult Filter */}
+          <div className="rounded-2xl bg-slate-900/90 border border-slate-800 p-5 flex flex-col justify-between gap-4">
+            <div className="space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2.5">
+                  <ShieldCheck
+                    className={`w-5 h-5 ${
+                      user.adultFilterEnabled ? 'text-emerald-400' : 'text-rose-400'
+                    }`}
+                  />
+                  <h3 className="text-sm font-bold text-white">
+                    Parental Control &amp; 18+ Adult Filter
+                  </h3>
+                </div>
+                <span
+                  className={`text-[10px] font-mono font-bold px-2 py-0.5 rounded-full border ${
+                    user.adultFilterEnabled
+                      ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35'
+                      : 'bg-rose-500/15 text-rose-300 border-rose-500/35'
+                  }`}
+                >
+                  {user.adultFilterEnabled ? 'PROTECTED' : 'UNLOCKED'}
+                </span>
+              </div>
+
+              <p className="text-xs text-slate-400 leading-relaxed">
+                Blocks Stalker <code className="text-slate-300">censored=1</code> flags, 18+
+                bouquets, and adult channels across Live TV, Smart TV Guide, and{' '}
+                <code className="text-slate-300">/playlist.m3u</code>. Turning it{' '}
+                <strong>OFF</strong> requires your Portal Account&apos;s Original Parental
+                Control Password.
+              </p>
+
+              {(channelStore?.adultBlockedCount ?? 0) > 0 && (
+                <p className="text-[11px] font-mono text-emerald-400">
+                  {user.adultFilterEnabled
+                    ? `Currently blocking ${channelStore?.adultBlockedCount} adult channels on ${activePortal?.name}.`
+                    : `${channelStore?.adultBlockedCount} adult channels currently visible while unlocked.`}
+                </p>
+              )}
+            </div>
+
+            <button
+              type="button"
+              onClick={onClickAdultFilter}
+              className={`w-full py-2.5 rounded-xl text-xs font-bold flex items-center justify-center gap-2 border transition cursor-pointer ${
+                user.adultFilterEnabled
+                  ? 'bg-slate-950 hover:bg-slate-800 border-slate-700 text-amber-300'
+                  : 'bg-emerald-500 hover:bg-emerald-400 border-emerald-400 text-slate-950 shadow-lg'
+              }`}
+            >
+              {user.adultFilterEnabled ? (
+                <>
+                  <LockOpen className="w-4 h-4" />
+                  <span>Turn Adult Filter OFF (Requires Password)</span>
+                </>
+              ) : (
+                <>
+                  <ShieldCheck className="w-4 h-4" />
+                  <span>Lock &amp; Enable 18+ Adult Filter Now</span>
+                </>
+              )}
+            </button>
+          </div>
+
+          {/* Primary & Secondary Channel Language Priority */}
+          <div className="rounded-2xl bg-slate-900/90 border border-slate-800 p-5 space-y-3.5">
+            <div className="flex items-center gap-2.5">
+              <Languages className="w-5 h-5 text-sky-400" />
+              <div>
+                <h3 className="text-sm font-bold text-white">
+                  Channel &amp; Audio Language Priority
+                </h3>
+                <p className="text-[11px] text-slate-400">
+                  Orders Bouquets, Live TV Channels, M3U exports &amp; HLS multi-audio tracks
+                </p>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+              <div>
+                <label className="block text-xs font-semibold text-emerald-300 mb-1">
+                  1st Primary Language
+                </label>
+                <select
+                  value={user.primaryLanguage}
+                  onChange={async (e) => {
+                    const primaryLanguage = e.target.value as SupportedPriorityLang;
+                    const res = await api.updateSettings({ primaryLanguage });
+                    onUserUpdated(res.user);
+                    showToast('success', `Primary language set to ${primaryLanguage.toUpperCase()}.`);
+                  }}
+                  className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs text-slate-100 outline-none focus:border-sky-500"
+                >
+                  <option value="bangla">🇧🇩 Bangla (Default)</option>
+                  <option value="hindi">🇮🇳 Hindi</option>
+                  <option value="english">🌐 English</option>
+                  <option value="none">Original Portal Order</option>
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-amber-300 mb-1">
+                  2nd Secondary Language
+                </label>
+                <select
+                  value={user.secondaryLanguage}
+                  onChange={async (e) => {
+                    const secondaryLanguage = e.target.value as SupportedPriorityLang;
+                    const res = await api.updateSettings({ secondaryLanguage });
+                    onUserUpdated(res.user);
+                    showToast(
+                      'success',
+                      `Secondary language set to ${secondaryLanguage.toUpperCase()}.`
+                    );
+                  }}
+                  className="w-full bg-slate-950 border border-slate-800 rounded-xl px-3 py-2 text-xs text-slate-100 outline-none focus:border-sky-500"
+                >
+                  <option value="hindi">🇮🇳 Hindi (Default)</option>
+                  <option value="bangla">🇧🇩 Bangla</option>
+                  <option value="english">🌐 English</option>
+                  <option value="none">None</option>
+                </select>
+              </div>
             </div>
           </div>
         </div>

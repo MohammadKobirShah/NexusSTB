@@ -14,6 +14,7 @@ import { StbWorkspace } from './components/StbWorkspace';
 import { PortalManager } from './components/PortalManager';
 import { PlaylistStudio } from './components/PlaylistStudio';
 import { VirtualRemote } from './components/VirtualRemote';
+import { ParentalUnlockModal } from './components/ParentalUnlockModal';
 
 export const App: React.FC = () => {
   const [booting, setBooting] = useState(true);
@@ -31,6 +32,7 @@ export const App: React.FC = () => {
   const [loadingChannels, setLoadingChannels] = useState(false);
 
   const [showRemote, setShowRemote] = useState(false);
+  const [showParentalModal, setShowParentalModal] = useState(false);
   const [isMuted, setIsMuted] = useState(false);
   const [toast, setToast] = useState<{ type: 'success' | 'error'; msg: string } | null>(
     null
@@ -130,7 +132,14 @@ export const App: React.FC = () => {
     return () => {
       cancelled = true;
     };
-  }, [user, activePortal?.id, activePortal?.lastSyncedAt]);
+  }, [
+    user?.username,
+    user?.adultFilterEnabled,
+    user?.primaryLanguage,
+    user?.secondaryLanguage,
+    activePortal?.id,
+    activePortal?.lastSyncedAt,
+  ]);
 
   // Keep session alive while active portal is playing; enforce idle timeout otherwise
   useEffect(() => {
@@ -173,6 +182,33 @@ export const App: React.FC = () => {
     } catch (err) {
       showToast('error', (err as Error).message || 'Could not switch portal');
     }
+  };
+
+  const handleClickAdultFilter = async () => {
+    if (!user) return;
+    if (user.adultFilterEnabled) {
+      // Require Parental Control Password to turn OFF
+      setShowParentalModal(true);
+      return;
+    }
+    // 1-Click instant Lock to turn Adult Filter BACK ON
+    try {
+      const res = await api.setAdultFilter({ enabled: true });
+      setUser(res.user);
+      showToast('success', '18+ Adult Filter locked & enabled!');
+    } catch (err) {
+      showToast('error', (err as Error).message || 'Failed to enable Adult Filter');
+    }
+  };
+
+  const handleUnlockAdultFilter = async (password: string) => {
+    const res = await api.setAdultFilter({
+      enabled: false,
+      password,
+      portalId: activePortal?.id,
+    });
+    setUser(res.user);
+    showToast('success', 'Parental Control verified — Adult Filter turned OFF.');
   };
 
   const handleToggleProxyQuick = async () => {
@@ -308,6 +344,8 @@ export const App: React.FC = () => {
           activePortal={activePortal}
           onSelectPortal={handleSelectPortal}
           user={user}
+          adultBlockedCount={channelStore?.adultBlockedCount || 0}
+          onClickAdultFilter={handleClickAdultFilter}
           onToggleProxy={handleToggleProxyQuick}
           showRemote={showRemote}
           onToggleRemote={() => setShowRemote((r) => !r)}
@@ -358,9 +396,19 @@ export const App: React.FC = () => {
           user={user}
           onUserUpdated={setUser}
           onStateUpdated={setPortalsState}
+          onClickAdultFilter={handleClickAdultFilter}
           showToast={showToast}
         />
       )}
+
+      {/* Parental Control Password Unlock Modal */}
+      <ParentalUnlockModal
+        open={showParentalModal}
+        activePortal={activePortal}
+        blockedCount={channelStore?.adultBlockedCount || 0}
+        onClose={() => setShowParentalModal(false)}
+        onSubmitPassword={handleUnlockAdultFilter}
+      />
 
       {/* Mobile Thumb-Friendly Bottom Tab Bar */}
       {!isTvMode && (
