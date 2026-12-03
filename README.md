@@ -10,11 +10,11 @@
 
 ## ✨ Key Highlights
 
-- **📺 Built-in Web STB Live TV Player**:
-  - **3-Pane Broadcast Interface**: Bouquet/Genre rail, instant searchable channel list (`Name` or `#Number`), and wide theater mode.
+- **📺 Adaptive Web STB Live TV Player (Mobile, Smart TV & PC)**:
+  - **Mobile Touch Experience**: Sticky top `16:9` video player, horizontal swipeable bouquet pills, floating `Tap to Unmute` autoplay recovery pill, centered touch transport controls, left/right swipe channel zapping, and thumb-friendly bottom navigation bar.
+  - **Smart TV 10-Foot Leanback Mode**: Dedicated `TV Mode` with translucent live-video **TV Guide Overlay** (`Bouquets` + `Channels`), high-contrast D-Pad spatial focus navigation (`▲/▼/◀/▶/OK/Back`), hardware TV remote keys (`ChannelUp/Down`, `GoBack`), and 10-foot readable OSD.
+  - **PC Workstation Experience**: Zero-scroll `100vh` viewport layout, collapsible Bouquet/Cinema modes, mouse-wheel volume adjustment with HUD, aspect ratio switcher (`Fit` / `16:9` / `Zoom` / `4:3`), draggable virtual MAG-STB remote, and persistent **Floating Mini-Player** while managing portals or playlists.
   - **Multi-Engine Playback**: Bundled **`hls.js`** (adaptive HLS `.m3u8` with quality selector) + **`mpegts.js`** (continuous live `.ts` streams) + native HLS fallback.
-  - **Authentic MAG STB On-Screen Display (OSD)**: Auto-hiding channel banner, live **Now & Next EPG** progress bar, resolution & proxy telemetry, numeric channel entry HUD (`0–9`), Recall last channel (`Backspace`), Favorites (`S`), Picture-in-Picture (`P`), and Fullscreen (`F`).
-  - **Virtual MAG Remote Control**: Interactive floating STB remote for mouse and touch devices.
 - **📟 Complete Stalker / Ministra Engine**:
   - Supports `MAG250`, `MAG254`, `MAG256`, `MAG322`, `MAG324`, `MAG349`, `MAG351`, `MAG420`, `MAG424`, `MAG520`, and `MAG524`.
   - Automatically computes `SN`, `SN Cut`, `Device ID 1`, `Device ID 2`, and `Signature` from your MAC address (with optional manual overrides).
@@ -56,18 +56,22 @@ Persistent configuration and channel caches are stored in `./data` (automaticall
 
 ---
 
-## 🎮 Web STB Keyboard Shortcuts
+## 🎮 Web STB Keyboard, Mouse & TV Remote Shortcuts
 
-| Key | Action |
+| Key / Input | Action |
 | --- | --- |
-| `↑` / `↓` or `PageUp` / `PageDown` | Zap Previous / Next Channel |
+| `↑` / `↓`, `PageUp` / `PageDown`, `ChannelUp` / `ChannelDown` | Zap Previous / Next Channel |
+| `G` or `Enter / OK` (in TV Mode / Fullscreen) | Open Translucent Live **TV Guide Overlay** |
+| `←` / `→` (in TV Mode / Fullscreen) or `Mouse Wheel` | Adjust Volume (`±5%`) with On-Screen HUD |
 | `0` – `9` (+ `Enter`) | Direct Numeric Channel Entry (`CH 102`) |
+| `A` | Cycle Video Aspect Ratio (`Fit` / `16:9` / `Zoom` / `4:3`) |
+| `T` | Toggle Wide Cinema Mode (PC) |
 | `Backspace` | Recall Last Watched Channel |
 | `S` | Add / Remove Current Channel from Favorites |
-| `I` | Show STB OSD Info & Live EPG Banner |
+| `I` / `Info` | Show STB OSD Info & Live EPG Banner |
 | `M` | Mute / Unmute Audio |
 | `R` | Reload / Reconnect Current Stream |
-| `F` | Toggle Fullscreen TV Mode |
+| `F` | Toggle Fullscreen |
 
 ---
 

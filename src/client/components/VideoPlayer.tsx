@@ -21,9 +21,18 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   Tv,
+  List,
+  Ratio,
+  X,
+  ArrowUpRight,
 } from 'lucide-react';
 import { api } from '../api';
-import type { ChannelItem, EpgEntry, ResolvedStreamInfo } from '../types';
+import type {
+  AspectRatioMode,
+  ChannelItem,
+  EpgEntry,
+  ResolvedStreamInfo,
+} from '../types';
 
 export interface PlayerTelemetry {
   engine: 'HLS.js' | 'MPEGTS.js' | 'Native' | 'StudioSignal' | 'Idle';
@@ -45,12 +54,22 @@ interface VideoPlayerProps {
   numericBuffer: string;
   theaterMode: boolean;
   onToggleTheater: () => void;
+  isTvMode: boolean;
+  onExitTvMode: () => void;
+  onOpenGuideOverlay: () => void;
+  isGuideOverlayOpen: boolean;
+  miniMode?: boolean;
+  onExpandFromMini?: () => void;
+  onCloseMini?: () => void;
   volume: number;
   onVolumeChange: (v: number) => void;
   isMuted: boolean;
   onToggleMute: () => void;
+  aspectRatio: AspectRatioMode;
+  onCycleAspectRatio: () => void;
   osdTrigger: number;
   reloadTrigger: number;
+  hudMessage: string | null;
   fullscreenContainerRef: React.RefObject<HTMLDivElement | null>;
   onTelemetryChange?: (telemetry: PlayerTelemetry) => void;
 }
@@ -72,12 +91,22 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   numericBuffer,
   theaterMode,
   onToggleTheater,
+  isTvMode,
+  onExitTvMode,
+  onOpenGuideOverlay,
+  isGuideOverlayOpen,
+  miniMode = false,
+  onExpandFromMini,
+  onCloseMini,
   volume,
   onVolumeChange,
   isMuted,
   onToggleMute,
+  aspectRatio,
+  onCycleAspectRatio,
   osdTrigger,
   reloadTrigger,
+  hudMessage,
   fullscreenContainerRef,
   onTelemetryChange,
 }) => {
@@ -88,6 +117,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
 
   const [loading, setLoading] = useState(false);
   const [isPlaying, setIsPlaying] = useState(false);
+  const [autoMutedByBrowser, setAutoMutedByBrowser] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [studioFallbackActive, setStudioFallbackActive] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
@@ -95,6 +125,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   const [qualities, setQualities] = useState<QualityOption[]>([]);
   const [selectedQuality, setSelectedQuality] = useState<number>(-1);
   const [showQualityMenu, setShowQualityMenu] = useState(false);
+  const [volumeHud, setVolumeHud] = useState<number | null>(null);
   const [telemetry, setTelemetry] = useState<PlayerTelemetry>({
     engine: 'Idle',
     deliveryMode: 'XOR Proxy',
@@ -104,6 +135,8 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   });
 
   const osdTimerRef = useRef<number | null>(null);
+  const volHudTimerRef = useRef<number | null>(null);
+  const touchStartRef = useRef<{ x: number; y: number; t: number } | null>(null);
 
   const revealOsd = useCallback(() => {
     setShowOsd(true);
@@ -113,7 +146,13 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     osdTimerRef.current = window.setTimeout(() => {
       setShowOsd(false);
       setShowQualityMenu(false);
-    }, 4500);
+    }, 4200);
+  }, []);
+
+  const flashVolumeHud = useCallback((pct: number) => {
+    setVolumeHud(pct);
+    if (volHudTimerRef.current) window.clearTimeout(volHudTimerRef.current);
+    volHudTimerRef.current = window.setTimeout(() => setVolumeHud(null), 1400);
   }, []);
 
   useEffect(() => {
@@ -129,8 +168,17 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     const video = videoRef.current;
     if (!video) return;
     video.volume = Math.max(0, Math.min(1, volume));
-    video.muted = isMuted;
-  }, [volume, isMuted]);
+    video.muted = isMuted || autoMutedByBrowser;
+  }, [volume, isMuted, autoMutedByBrowser]);
+
+  // Show volume HUD whenever volume changes via remote/keys/wheel
+  const prevVolRef = useRef(volume);
+  useEffect(() => {
+    if (prevVolRef.current !== volume) {
+      prevVolRef.current = volume;
+      flashVolumeHud(isMuted ? 0 : Math.round(volume * 100));
+    }
+  }, [volume, isMuted, flashVolumeHud]);
 
   // Fullscreen listener
   useEffect(() => {
@@ -141,7 +189,6 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     return () => document.removeEventListener('fullscreenchange', onFsChange);
   }, []);
 
-  // Cleanup active media engines
   const destroyEngines = useCallback(() => {
     if (hlsRef.current) {
       hlsRef.current.destroy();
@@ -162,6 +209,20 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       video.removeAttribute('src');
       video.load();
     }
+  }, []);
+
+  const attemptAutoplay = useCallback((vid: HTMLVideoElement) => {
+    vid
+      .play()
+      .then(() => {
+        setAutoMutedByBrowser(false);
+      })
+      .catch(() => {
+        // Browser blocked unmuted autoplay — start muted & surface "Tap to Unmute" pill!
+        vid.muted = true;
+        setAutoMutedByBrowser(true);
+        vid.play().catch(() => {});
+      });
   }, []);
 
   // Load & play resolved stream
@@ -197,8 +258,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       const video = videoRef.current;
       if (!video) return;
 
-      // Local Loopback XOR Diagnostic Channel (#107) uses synthetic PAT/null packets:
-      // verify XOR manifest + segment fetch, then display live Studio Calibration Monitor!
+      // Local Loopback XOR Diagnostic Channel (#107)
       if (info.directStreamUrl.includes('/demo-stalker/hls/local/')) {
         try {
           const masterRes = await fetch(info.proxyStreamUrl);
@@ -264,11 +324,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                 streamUrl: urlToPlay,
                 status: 'playing',
               }));
-              vid.play().catch(() => {
-                // Autoplay with sound may require mute in strict browsers
-                vid.muted = true;
-                vid.play().catch(() => {});
-              });
+              attemptAutoplay(vid);
             });
 
             hls.on(Hls.Events.LEVEL_SWITCHED, (_evt, data) => {
@@ -315,7 +371,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
             return;
           }
 
-          // Safari Native HLS
+          // Safari / iOS Native HLS
           if (vid.canPlayType('application/vnd.apple.mpegurl')) {
             vid.src = urlToPlay;
             vid.addEventListener(
@@ -330,7 +386,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                   streamUrl: urlToPlay,
                   status: 'playing',
                 });
-                vid.play().catch(() => {});
+                attemptAutoplay(vid);
               },
               { once: true }
             );
@@ -372,6 +428,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
             .play()
             ?.then(() => {
               if (!cancelled) {
+                setAutoMutedByBrowser(false);
                 setLoading(false);
                 setTelemetry({
                   engine: 'MPEGTS.js',
@@ -384,6 +441,8 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
             })
             .catch(() => {
               vid.muted = true;
+              setAutoMutedByBrowser(true);
+              setLoading(false);
               player.play()?.catch(() => {});
             });
 
@@ -402,30 +461,17 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
 
         // 3. Generic MP4 / Native video fallback
         vid.src = urlToPlay;
-        vid.play()
-          .then(() => {
-            if (!cancelled) {
-              setLoading(false);
-              setTelemetry({
-                engine: 'Native',
-                deliveryMode,
-                resolution: 'Auto',
-                streamUrl: urlToPlay,
-                status: 'playing',
-              });
-            }
-          })
-          .catch(() => {
-            if (!cancelled) {
-              setLoading(false);
-              setErrorMsg('Browser could not decode this stream format.');
-            }
-          });
+        attemptAutoplay(vid);
+        setLoading(false);
+        setTelemetry({
+          engine: 'Native',
+          deliveryMode,
+          resolution: 'Auto',
+          streamUrl: urlToPlay,
+          status: 'playing',
+        });
       };
 
-      // Choose initial playback route:
-      // - If user enabled Proxy OR stream is HTTP on an HTTPS page, try Server XOR Proxy first
-      //   (with automatic Direct HTTPS fallback if running in an outbound-restricted sandbox!)
       const pageIsHttps = window.location.protocol === 'https:';
       const mustTryProxyFirst = info.proxyEnabled || (pageIsHttps && !info.isDirectHttps);
 
@@ -446,9 +492,9 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       cancelled = true;
       destroyEngines();
     };
-  }, [portalId, channel?.id, reloadTrigger, destroyEngines]);
+  }, [portalId, channel?.id, reloadTrigger, destroyEngines, attemptAutoplay]);
 
-  // Draw animated Broadcast Calibration Signal when studioFallbackActive is true
+  // Studio Calibration Signal Canvas for loopback XOR test channel
   useEffect(() => {
     if (!studioFallbackActive || !studioCanvasRef.current) return;
     const canvas = studioCanvasRef.current;
@@ -471,17 +517,14 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       const h = canvas.height;
       const barW = w / bars.length;
 
-      // Top SMPTE HD Color Bars (68%)
       for (let i = 0; i < bars.length; i++) {
         ctx.fillStyle = bars[i];
         ctx.fillRect(i * barW, 0, barW + 1, h * 0.68);
       }
 
-      // Lower dark broadcast slate
       ctx.fillStyle = '#090d16';
       ctx.fillRect(0, h * 0.68, w, h * 0.32);
 
-      // Moving scanline sync bar
       const scanX = ((t * 0.22) % (w + 160)) - 80;
       const grad = ctx.createLinearGradient(scanX - 60, 0, scanX + 60, 0);
       grad.addColorStop(0, 'rgba(56, 189, 248, 0)');
@@ -490,7 +533,6 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       ctx.fillStyle = grad;
       ctx.fillRect(0, h * 0.68, w, 6);
 
-      // Center HUD Box
       ctx.fillStyle = 'rgba(6, 9, 19, 0.86)';
       ctx.fillRect(w / 2 - 250, h / 2 - 74, 500, 148);
       ctx.strokeStyle = '#38bdf8';
@@ -518,7 +560,8 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     return () => window.cancelAnimationFrame(animId);
   }, [studioFallbackActive, channel?.name]);
 
-  const handleTogglePlay = () => {
+  const handleTogglePlay = (e?: React.MouseEvent) => {
+    e?.stopPropagation();
     const video = videoRef.current;
     if (!video || studioFallbackActive) return;
     if (video.paused) {
@@ -536,7 +579,8 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     }
   };
 
-  const handleTogglePiP = async () => {
+  const handleTogglePiP = async (e: React.MouseEvent) => {
+    e.stopPropagation();
     const video = videoRef.current;
     if (!video) return;
     try {
@@ -550,7 +594,8 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     }
   };
 
-  const handleToggleFullscreen = async () => {
+  const handleToggleFullscreen = async (e?: React.MouseEvent) => {
+    e?.stopPropagation();
     const target = fullscreenContainerRef.current;
     if (!target) return;
     try {
@@ -563,6 +608,52 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       // ignore
     }
   };
+
+  // PC Mouse Wheel Volume Adjust
+  const handleWheel = (e: React.WheelEvent) => {
+    if (miniMode || isGuideOverlayOpen) return;
+    e.preventDefault();
+    const delta = e.deltaY < 0 ? 0.05 : -0.05;
+    const next = Math.max(0, Math.min(1, Number((volume + delta).toFixed(2))));
+    setAutoMutedByBrowser(false);
+    onVolumeChange(next);
+  };
+
+  // Mobile Touch Swipe Left/Right to Zap Channels + Tap to Toggle OSD
+  const handleTouchStart = (e: React.TouchEvent) => {
+    if (e.touches.length !== 1) return;
+    touchStartRef.current = {
+      x: e.touches[0].clientX,
+      y: e.touches[0].clientY,
+      t: Date.now(),
+    };
+  };
+
+  const handleTouchEnd = (e: React.TouchEvent) => {
+    if (!touchStartRef.current || e.changedTouches.length !== 1) return;
+    const dx = e.changedTouches[0].clientX - touchStartRef.current.x;
+    const dy = e.changedTouches[0].clientY - touchStartRef.current.y;
+    const dt = Date.now() - touchStartRef.current.t;
+    touchStartRef.current = null;
+
+    if (dt < 500 && Math.abs(dx) > 70 && Math.abs(dy) < 45) {
+      if (dx < 0) {
+        onNextChannel();
+      } else {
+        onPrevChannel();
+      }
+    }
+  };
+
+  // Video Aspect Ratio styling
+  const videoFitClass =
+    aspectRatio === 'fill'
+      ? 'object-fill w-full h-full'
+      : aspectRatio === 'cover'
+        ? 'object-cover w-full h-full'
+        : aspectRatio === '4:3'
+          ? 'object-fill h-full aspect-[4/3] mx-auto'
+          : 'object-contain w-full h-full';
 
   // Compute Now & Next EPG progress
   const nowSec = Math.floor(Date.now() / 1000);
@@ -589,25 +680,127 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   }
 
   if (!channel) {
+    if (miniMode) return null;
     return (
-      <div className="relative w-full aspect-video bg-slate-950 rounded-2xl border border-slate-800 flex flex-col items-center justify-center text-slate-400 p-6">
+      <div className="relative w-full aspect-video bg-slate-950 lg:rounded-2xl border-b lg:border border-slate-800 flex flex-col items-center justify-center text-slate-400 p-6">
         <Tv className="w-12 h-12 text-slate-700 mb-3" />
         <p className="text-sm font-medium text-slate-300">Select a channel to start watching</p>
-        <p className="text-xs text-slate-500 mt-1">
-          Use ↑/↓ arrows, type a channel number, or click any channel on the left
+        <p className="text-xs text-slate-500 mt-1 text-center">
+          Tap any channel below, press ↑/↓ arrows, or enter TV Mode
         </p>
       </div>
     );
   }
 
+  // ─── Floating Mini-Player Rendering (when user visits Portals or M3U tab) ───
+  if (miniMode) {
+    return (
+      <div className="fixed bottom-20 md:bottom-5 left-4 z-40 w-72 sm:w-80 aspect-video rounded-2xl bg-black border-2 border-slate-700/90 shadow-2xl shadow-black/80 overflow-hidden group">
+        <video
+          ref={videoRef}
+          playsInline
+          onPlay={() => setIsPlaying(true)}
+          onPause={() => setIsPlaying(false)}
+          onClick={onExpandFromMini}
+          className="w-full h-full object-contain bg-black cursor-pointer"
+        />
+        {studioFallbackActive && (
+          <canvas
+            ref={studioCanvasRef}
+            width={640}
+            height={360}
+            onClick={onExpandFromMini}
+            className="w-full h-full object-contain bg-black cursor-pointer"
+          />
+        )}
+
+        <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-slate-950/95 via-slate-950/75 to-transparent p-2.5 flex items-center justify-between gap-2">
+          <button
+            type="button"
+            onClick={onExpandFromMini}
+            className="min-w-0 flex-1 text-left cursor-pointer"
+          >
+            <div className="flex items-center gap-1.5">
+              <span className="w-1.5 h-1.5 rounded-full bg-rose-500 animate-pulse shrink-0" />
+              <span className="text-xs font-bold text-white truncate">
+                {channel.name}
+              </span>
+            </div>
+            <span className="text-[10px] text-sky-400 flex items-center gap-0.5">
+              Return to Live TV <ArrowUpRight className="w-3 h-3" />
+            </span>
+          </button>
+
+          <div className="flex items-center gap-1 shrink-0">
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                if (autoMutedByBrowser) {
+                  setAutoMutedByBrowser(false);
+                } else {
+                  onToggleMute();
+                }
+              }}
+              className="p-1.5 rounded-lg bg-slate-900/90 text-slate-200 hover:bg-slate-800 cursor-pointer"
+              title="Mute / Unmute"
+            >
+              {isMuted || autoMutedByBrowser ? (
+                <VolumeX className="w-3.5 h-3.5 text-rose-400" />
+              ) : (
+                <Volume2 className="w-3.5 h-3.5" />
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onNextChannel();
+              }}
+              className="p-1.5 rounded-lg bg-slate-900/90 text-slate-200 hover:bg-slate-800 cursor-pointer"
+              title="Next Channel"
+            >
+              <SkipForward className="w-3.5 h-3.5" />
+            </button>
+            {onCloseMini && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  destroyEngines();
+                  onCloseMini();
+                }}
+                className="p-1.5 rounded-lg bg-slate-900/90 text-slate-400 hover:text-rose-400 cursor-pointer"
+                title="Stop Stream"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  const isImmersive = isFullscreen || isTvMode;
+
   return (
     <div
       onMouseMove={revealOsd}
-      onClick={revealOsd}
-      className={`relative w-full bg-black overflow-hidden select-none group ${
-        isFullscreen
-          ? 'h-screen w-screen rounded-none'
-          : 'aspect-video rounded-2xl border border-slate-800/90 shadow-2xl shadow-black/60'
+      onWheel={handleWheel}
+      onTouchStart={handleTouchStart}
+      onTouchEnd={handleTouchEnd}
+      onClick={() => {
+        if (window.matchMedia('(pointer: coarse)').matches) {
+          setShowOsd((prev) => !prev);
+        } else {
+          revealOsd();
+        }
+      }}
+      className={`relative w-full bg-black overflow-hidden select-none group flex items-center justify-center ${
+        isImmersive
+          ? 'h-full w-full rounded-none'
+          : 'aspect-video lg:rounded-2xl border-b lg:border border-slate-800/90 shadow-2xl shadow-black/60 lg:max-h-[calc(100vh-12.5rem)]'
       }`}
     >
       {/* HTML5 Video Element */}
@@ -632,37 +825,165 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           }
         }}
         onDoubleClick={handleToggleFullscreen}
-        className={`w-full h-full object-contain bg-black ${
-          studioFallbackActive ? 'hidden' : 'block'
-        }`}
+        className={`bg-black ${videoFitClass} ${studioFallbackActive ? 'hidden' : 'block'}`}
       />
 
-      {/* Studio Calibration Signal Canvas (used for loopback XOR test channel) */}
+      {/* Studio Calibration Signal Canvas */}
       {studioFallbackActive && (
         <canvas
           ref={studioCanvasRef}
           width={1280}
           height={720}
           onDoubleClick={handleToggleFullscreen}
-          className="w-full h-full object-contain bg-black"
+          className={`bg-black ${videoFitClass}`}
         />
       )}
 
-      {/* Top-Right STB Numeric Channel Entry HUD (e.g. typing "102") */}
+      {/* Browser Forced-Mute Recovery Pill (Critical for Mobile & Smart TV Autoplay!) */}
+      {autoMutedByBrowser && (
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            setAutoMutedByBrowser(false);
+            if (videoRef.current) {
+              videoRef.current.muted = false;
+              videoRef.current.play().catch(() => {});
+            }
+          }}
+          className="absolute top-3 left-3 sm:top-4 sm:left-4 z-30 px-3.5 py-2 rounded-full bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs sm:text-sm shadow-xl flex items-center gap-2 cursor-pointer animate-bounce"
+        >
+          <VolumeX className="w-4 h-4" />
+          <span>Tap to Unmute Audio</span>
+        </button>
+      )}
+
+      {/* Top Bar Inside Immersive / Fullscreen / Smart TV Mode */}
+      {isImmersive && !isGuideOverlayOpen && (
+        <div
+          className={`absolute top-0 inset-x-0 z-30 p-4 bg-gradient-to-b from-slate-950/85 to-transparent flex items-center justify-between transition-opacity duration-300 ${
+            showOsd ? 'opacity-100' : 'opacity-0 pointer-events-none'
+          }`}
+        >
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              onOpenGuideOverlay();
+            }}
+            className="px-4 py-2 rounded-xl bg-slate-900/90 hover:bg-sky-500 hover:text-slate-950 text-white border border-slate-700 font-bold text-xs sm:text-sm flex items-center gap-2 shadow-lg cursor-pointer transition"
+          >
+            <List className="w-4 h-4" />
+            <span>Channel Guide (OK)</span>
+          </button>
+
+          {isTvMode && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                if (document.fullscreenElement) {
+                  document.exitFullscreen().catch(() => {});
+                }
+                onExitTvMode();
+              }}
+              className="px-3.5 py-2 rounded-xl bg-slate-900/90 hover:bg-rose-500/20 text-slate-200 hover:text-rose-200 border border-slate-700 text-xs sm:text-sm font-semibold flex items-center gap-1.5 cursor-pointer transition"
+            >
+              <X className="w-4 h-4" />
+              <span>Exit TV Mode</span>
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* Top-Center On-Screen Volume / Aspect Ratio HUD */}
+      {(volumeHud !== null || hudMessage) && (
+        <div className="absolute top-5 left-1/2 -translate-x-1/2 z-30 px-4 py-2 rounded-2xl bg-slate-950/90 backdrop-blur-md border border-slate-700 shadow-2xl flex items-center gap-3">
+          {hudMessage ? (
+            <span className="text-xs sm:text-sm font-bold text-sky-300 font-mono">
+              {hudMessage}
+            </span>
+          ) : (
+            <>
+              {volumeHud === 0 ? (
+                <VolumeX className="w-4 h-4 text-rose-400" />
+              ) : (
+                <Volume2 className="w-4 h-4 text-sky-400" />
+              )}
+              <div className="w-24 h-1.5 bg-slate-800 rounded-full overflow-hidden">
+                <div
+                  className="h-full bg-sky-400 rounded-full"
+                  style={{ width: `${volumeHud ?? 0}%` }}
+                />
+              </div>
+              <span className="text-xs font-mono font-bold text-white w-9 text-right">
+                {volumeHud}%
+              </span>
+            </>
+          )}
+        </div>
+      )}
+
+      {/* Top-Right STB Numeric Channel Entry HUD */}
       {numericBuffer && (
-        <div className="absolute top-5 right-5 z-30 px-4 py-2 rounded-xl bg-slate-950/90 backdrop-blur-md border-2 border-sky-400 shadow-lg shadow-sky-500/20 flex items-center gap-2 animate-pulse">
-          <span className="text-xs font-mono uppercase text-sky-400 font-bold">CH</span>
-          <span className="text-2xl font-mono font-extrabold tracking-widest text-white">
+        <div className="absolute top-5 right-5 z-30 px-5 py-2.5 rounded-2xl bg-slate-950/95 backdrop-blur-md border-2 border-sky-400 shadow-xl shadow-sky-500/25 flex items-center gap-2.5">
+          <span className="text-xs sm:text-sm font-mono uppercase text-sky-400 font-bold">
+            CH
+          </span>
+          <span className="text-2xl sm:text-4xl font-mono font-extrabold tracking-widest text-white">
             {numericBuffer}
           </span>
         </div>
       )}
 
+      {/* Mobile / Touch Centered Quick Transport Controls when OSD is visible */}
+      {showOsd && !loading && !errorMsg && !isGuideOverlayOpen && (
+        <div className="md:hidden absolute inset-0 z-20 flex items-center justify-center gap-7 pointer-events-none">
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              onPrevChannel();
+              revealOsd();
+            }}
+            className="pointer-events-auto w-11 h-11 rounded-full bg-slate-950/75 backdrop-blur-md border border-white/15 text-white flex items-center justify-center active:scale-90 transition"
+            aria-label="Previous Channel"
+          >
+            <SkipBack className="w-5 h-5" />
+          </button>
+
+          <button
+            type="button"
+            onClick={(e) => {
+              handleTogglePlay(e);
+              revealOsd();
+            }}
+            className="pointer-events-auto w-14 h-14 rounded-full bg-sky-500/90 text-slate-950 shadow-lg shadow-sky-500/30 flex items-center justify-center active:scale-90 transition"
+            aria-label="Play or Pause"
+          >
+            {isPlaying ? <Pause className="w-6 h-6" /> : <Play className="w-6 h-6 ml-0.5" />}
+          </button>
+
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              onNextChannel();
+              revealOsd();
+            }}
+            className="pointer-events-auto w-11 h-11 rounded-full bg-slate-950/75 backdrop-blur-md border border-white/15 text-white flex items-center justify-center active:scale-90 transition"
+            aria-label="Next Channel"
+          >
+            <SkipForward className="w-5 h-5" />
+          </button>
+        </div>
+      )}
+
       {/* Loading Spinner Overlay */}
       {loading && !errorMsg && (
-        <div className="absolute inset-0 z-20 flex flex-col items-center justify-center bg-slate-950/55 backdrop-blur-[2px]">
+        <div className="absolute inset-0 z-20 flex flex-col items-center justify-center bg-slate-950/55 backdrop-blur-[2px] pointer-events-none">
           <div className="w-11 h-11 border-3 border-sky-500/25 border-t-sky-400 rounded-full animate-spin mb-3" />
-          <span className="text-xs font-medium text-sky-200 tracking-wide">
+          <span className="text-xs sm:text-sm font-medium text-sky-200 tracking-wide px-4 text-center">
             Tuning {channel.name}...
           </span>
         </div>
@@ -670,29 +991,34 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
 
       {/* Stream Error Overlay */}
       {errorMsg && (
-        <div className="absolute inset-0 z-20 flex flex-col items-center justify-center bg-slate-950/85 p-6 text-center">
+        <div className="absolute inset-0 z-20 flex flex-col items-center justify-center bg-slate-950/90 p-6 text-center">
           <div className="w-12 h-12 rounded-full bg-rose-500/15 border border-rose-500/30 text-rose-400 flex items-center justify-center mb-3">
             <AlertTriangle className="w-6 h-6" />
           </div>
-          <h3 className="text-sm font-semibold text-white mb-1">Signal Unavailable</h3>
+          <h3 className="text-sm sm:text-base font-semibold text-white mb-1">
+            Signal Unavailable
+          </h3>
           <p className="text-xs text-slate-400 max-w-md mb-4">{errorMsg}</p>
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2.5">
             <button
               type="button"
-              onClick={() => {
+              onClick={(e) => {
+                e.stopPropagation();
                 setErrorMsg(null);
-                // Force re-trigger via play attempt or parent reload
                 window.dispatchEvent(new CustomEvent('nexus-reload-stream'));
               }}
-              className="px-3.5 py-1.5 rounded-lg bg-sky-500 hover:bg-sky-400 text-slate-950 font-semibold text-xs flex items-center gap-1.5 cursor-pointer"
+              className="px-4 py-2 rounded-xl bg-sky-500 hover:bg-sky-400 text-slate-950 font-bold text-xs flex items-center gap-1.5 cursor-pointer"
             >
               <RefreshCw className="w-3.5 h-3.5" />
               Retry Stream
             </button>
             <button
               type="button"
-              onClick={onNextChannel}
-              className="px-3.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold text-xs cursor-pointer"
+              onClick={(e) => {
+                e.stopPropagation();
+                onNextChannel();
+              }}
+              className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 font-semibold text-xs cursor-pointer"
             >
               Next Channel
             </button>
@@ -701,286 +1027,343 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       )}
 
       {/* Authentic STB On-Screen Display (OSD) Info Banner + Player Controls */}
-      <div
-        className={`absolute inset-x-0 bottom-0 z-20 transition-opacity duration-300 bg-gradient-to-t from-slate-950/95 via-slate-950/75 to-transparent pt-14 px-4 pb-3 ${
-          showOsd || !isPlaying ? 'opacity-100' : 'opacity-0 pointer-events-none'
-        }`}
-      >
-        {/* Channel OSD Card */}
-        <div className="mb-3 rounded-xl bg-slate-900/85 backdrop-blur-md border border-slate-700/70 p-3 shadow-xl">
-          <div className="flex items-center gap-3">
-            {/* Channel Number + Logo */}
-            <div className="flex items-center gap-2.5 shrink-0">
-              <span className="px-2 py-1 rounded-lg bg-sky-500/15 border border-sky-500/30 text-sky-300 font-mono font-bold text-xs">
-                {String(channel.number).padStart(3, '0')}
-              </span>
-              {channel.logo ? (
-                <img
-                  src={`/api/logo?portal=${encodeURIComponent(portalId)}&ch=${encodeURIComponent(channel.id)}`}
-                  alt=""
-                  onError={(e) => {
-                    e.currentTarget.style.display = 'none';
-                  }}
-                  className="w-9 h-9 rounded-lg object-contain bg-slate-950 p-0.5 border border-slate-800"
-                />
-              ) : null}
-            </div>
-
-            {/* Channel Title + EPG Now/Next */}
-            <div className="min-w-0 flex-1">
-              <div className="flex items-center gap-2 flex-wrap">
-                <h3 className="text-sm sm:text-base font-bold text-white truncate">
-                  {channel.name}
-                </h3>
-                <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-slate-800 text-slate-300 border border-slate-700">
-                  {channel.genre_name}
+      {!isGuideOverlayOpen && (
+        <div
+          onClick={(e) => e.stopPropagation()}
+          className={`absolute inset-x-0 bottom-0 z-20 transition-opacity duration-300 bg-gradient-to-t from-slate-950/95 via-slate-950/80 to-transparent pt-10 sm:pt-14 px-3 sm:px-5 pb-2.5 sm:pb-4 ${
+            showOsd || !isPlaying ? 'opacity-100' : 'opacity-0 pointer-events-none'
+          }`}
+        >
+          {/* Channel OSD Card (scales larger in Smart TV / Fullscreen mode for 10-foot viewing!) */}
+          <div
+            className={`mb-2 sm:mb-3 rounded-xl sm:rounded-2xl bg-slate-900/90 backdrop-blur-md border border-slate-700/75 shadow-xl ${
+              isImmersive ? 'p-3.5 sm:p-4 max-w-5xl mx-auto' : 'p-2.5 sm:p-3'
+            }`}
+          >
+            <div className="flex items-center gap-2.5 sm:gap-3.5">
+              {/* Channel Number + Logo */}
+              <div className="flex items-center gap-2 sm:gap-2.5 shrink-0">
+                <span
+                  className={`rounded-lg bg-sky-500/20 border border-sky-500/35 text-sky-300 font-mono font-extrabold ${
+                    isImmersive
+                      ? 'px-2.5 py-1.5 text-sm sm:text-base'
+                      : 'px-2 py-1 text-xs'
+                  }`}
+                >
+                  {String(channel.number).padStart(3, '0')}
                 </span>
+                {channel.logo ? (
+                  <img
+                    src={`/api/logo?portal=${encodeURIComponent(portalId)}&ch=${encodeURIComponent(channel.id)}`}
+                    alt=""
+                    onError={(e) => {
+                      e.currentTarget.style.display = 'none';
+                    }}
+                    className={`rounded-lg object-contain bg-slate-950 p-0.5 border border-slate-800 hidden xs:block sm:block ${
+                      isImmersive ? 'w-11 h-11' : 'w-8 h-8 sm:w-9 sm:h-9'
+                    }`}
+                  />
+                ) : null}
               </div>
 
-              {currentProgram ? (
-                <div className="mt-1">
-                  <div className="flex items-center justify-between gap-2 text-xs">
-                    <span className="text-sky-300 font-medium truncate">
-                      <span className="text-[10px] font-mono uppercase text-emerald-400 mr-1.5">
-                        NOW
+              {/* Channel Title + EPG Now/Next */}
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <h3
+                    className={`font-bold text-white truncate ${
+                      isImmersive ? 'text-base sm:text-xl' : 'text-xs sm:text-base'
+                    }`}
+                  >
+                    {channel.name}
+                  </h3>
+                  <span className="hidden sm:inline text-[10px] font-semibold px-2 py-0.5 rounded-full bg-slate-800 text-slate-300 border border-slate-700">
+                    {channel.genre_name}
+                  </span>
+                </div>
+
+                {currentProgram ? (
+                  <div className="mt-0.5 sm:mt-1">
+                    <div className="flex items-center justify-between gap-2 text-[11px] sm:text-xs">
+                      <span className="text-sky-300 font-medium truncate">
+                        <span className="text-[10px] font-mono uppercase text-emerald-400 mr-1.5">
+                          NOW
+                        </span>
+                        {currentProgram.time && (
+                          <span className="font-mono text-slate-400 mr-1.5">
+                            {currentProgram.time}
+                          </span>
+                        )}
+                        {currentProgram.name}
                       </span>
-                      {currentProgram.time && (
-                        <span className="font-mono text-slate-400 mr-1.5">
-                          {currentProgram.time}
+                      {nextProgram && (
+                        <span className="hidden md:inline text-[11px] text-slate-400 truncate shrink-0 max-w-[260px]">
+                          Next: {nextProgram.name}
                         </span>
                       )}
-                      {currentProgram.name}
-                    </span>
-                    {nextProgram && (
-                      <span className="hidden md:inline text-[11px] text-slate-400 truncate shrink-0 max-w-[240px]">
-                        Next: {nextProgram.name}
-                      </span>
-                    )}
+                    </div>
+                    <div className="w-full h-1 bg-slate-800 rounded-full overflow-hidden mt-1">
+                      <div
+                        className="h-full bg-gradient-to-r from-sky-400 to-indigo-500 rounded-full transition-all"
+                        style={{ width: `${epgProgress}%` }}
+                      />
+                    </div>
                   </div>
-                  <div className="w-full h-1 bg-slate-800 rounded-full overflow-hidden mt-1">
-                    <div
-                      className="h-full bg-gradient-to-r from-sky-400 to-indigo-500 rounded-full transition-all"
-                      style={{ width: `${epgProgress}%` }}
-                    />
-                  </div>
-                </div>
-              ) : (
-                <p className="text-[11px] text-slate-400 mt-0.5">
-                  Live Broadcast • {telemetry.engine}
-                </p>
-              )}
-            </div>
+                ) : (
+                  <p className="text-[11px] text-slate-400 mt-0.5 truncate">
+                    {channel.genre_name} • {telemetry.engine}
+                  </p>
+                )}
+              </div>
 
-            {/* Right Stream Badges */}
-            <div className="hidden sm:flex flex-col items-end gap-1 shrink-0">
-              <div className="flex items-center gap-1.5">
-                <span className="inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded bg-rose-500/20 text-rose-300 border border-rose-500/30">
-                  <span className="w-1.5 h-1.5 rounded-full bg-rose-500 animate-pulse" />
-                  LIVE
-                </span>
-                <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-slate-800 text-sky-300 border border-slate-700">
-                  {telemetry.resolution}
+              {/* Right Stream Badges */}
+              <div className="hidden sm:flex flex-col items-end gap-1 shrink-0">
+                <div className="flex items-center gap-1.5">
+                  <span className="inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded bg-rose-500/20 text-rose-300 border border-rose-500/30">
+                    <span className="w-1.5 h-1.5 rounded-full bg-rose-500 animate-pulse" />
+                    LIVE
+                  </span>
+                  <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-slate-800 text-sky-300 border border-slate-700">
+                    {telemetry.resolution}
+                  </span>
+                </div>
+                <span className="inline-flex items-center gap-1 text-[10px] font-medium text-slate-400">
+                  {telemetry.deliveryMode === 'XOR Proxy' ? (
+                    <>
+                      <Shield className="w-3 h-3 text-indigo-400" />
+                      XOR Proxy
+                    </>
+                  ) : (
+                    <>
+                      <Globe className="w-3 h-3 text-emerald-400" />
+                      {telemetry.deliveryMode}
+                    </>
+                  )}
                 </span>
               </div>
-              <span className="inline-flex items-center gap-1 text-[10px] font-medium text-slate-400">
-                {telemetry.deliveryMode === 'XOR Proxy' ? (
-                  <>
-                    <Shield className="w-3 h-3 text-indigo-400" />
-                    XOR Proxy
-                  </>
-                ) : (
-                  <>
-                    <Globe className="w-3 h-3 text-emerald-400" />
-                    {telemetry.deliveryMode}
-                  </>
-                )}
-              </span>
-            </div>
-          </div>
-        </div>
-
-        {/* Bottom Interactive Controls Row */}
-        <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-1.5 sm:gap-2">
-            <button
-              type="button"
-              onClick={handleTogglePlay}
-              title="Play / Pause (Space)"
-              className="p-2 rounded-lg bg-white/10 hover:bg-white/20 text-white transition cursor-pointer"
-            >
-              {isPlaying ? <Pause className="w-4 h-4" /> : <Play className="w-4 h-4" />}
-            </button>
-
-            <button
-              type="button"
-              onClick={onPrevChannel}
-              title="Previous Channel (↑)"
-              className="p-2 rounded-lg bg-white/5 hover:bg-white/15 text-slate-200 transition cursor-pointer"
-            >
-              <SkipBack className="w-4 h-4" />
-            </button>
-
-            <button
-              type="button"
-              onClick={onNextChannel}
-              title="Next Channel (↓)"
-              className="p-2 rounded-lg bg-white/5 hover:bg-white/15 text-slate-200 transition cursor-pointer"
-            >
-              <SkipForward className="w-4 h-4" />
-            </button>
-
-            <button
-              type="button"
-              onClick={onRecallChannel}
-              title="Recall Last Watched Channel (Backspace)"
-              className="p-2 rounded-lg bg-white/5 hover:bg-white/15 text-slate-300 transition cursor-pointer hidden sm:inline-flex"
-            >
-              <RotateCcw className="w-4 h-4" />
-            </button>
-
-            {/* Volume Control */}
-            <div className="flex items-center gap-1.5 pl-1">
-              <button
-                type="button"
-                onClick={onToggleMute}
-                title="Mute / Unmute (M)"
-                className="p-1.5 rounded-lg hover:bg-white/10 text-slate-200 cursor-pointer"
-              >
-                {isMuted || volume === 0 ? (
-                  <VolumeX className="w-4 h-4 text-rose-400" />
-                ) : (
-                  <Volume2 className="w-4 h-4" />
-                )}
-              </button>
-              <input
-                type="range"
-                aria-label="Volume"
-                min={0}
-                max={1}
-                step={0.05}
-                value={isMuted ? 0 : volume}
-                onChange={(e) => onVolumeChange(Number(e.target.value))}
-                className="w-16 sm:w-20 accent-sky-400 cursor-pointer hidden sm:block"
-              />
             </div>
           </div>
 
-          <div className="flex items-center gap-1.5">
-            {/* Favorite Star */}
-            <button
-              type="button"
-              onClick={onToggleFavorite}
-              title="Toggle Favorite (S)"
-              className={`p-2 rounded-lg transition cursor-pointer ${
-                isFavorite
-                  ? 'bg-amber-500/20 text-amber-400 border border-amber-500/40'
-                  : 'bg-white/5 hover:bg-white/15 text-slate-300'
-              }`}
-            >
-              <Star className={`w-4 h-4 ${isFavorite ? 'fill-amber-400' : ''}`} />
-            </button>
-
-            {/* Reload Stream */}
-            <button
-              type="button"
-              onClick={() => window.dispatchEvent(new CustomEvent('nexus-reload-stream'))}
-              title="Reload Stream (R)"
-              className="p-2 rounded-lg bg-white/5 hover:bg-white/15 text-slate-300 transition cursor-pointer"
-            >
-              <RefreshCw className="w-4 h-4" />
-            </button>
-
-            {/* HLS Quality Selector */}
-            {qualities.length > 1 && (
-              <div className="relative">
+          {/* Bottom Interactive Controls Row */}
+          <div
+            className={`flex items-center justify-between gap-2 ${
+              isImmersive ? 'max-w-5xl mx-auto' : ''
+            }`}
+          >
+            <div className="flex items-center gap-1 sm:gap-2">
+              {isImmersive && (
                 <button
                   type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    setShowQualityMenu((v) => !v);
-                  }}
-                  title="Stream Quality"
-                  className="px-2.5 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-xs font-mono text-slate-200 flex items-center gap-1 cursor-pointer"
+                  onClick={onOpenGuideOverlay}
+                  title="Open Channel Guide (Enter / G)"
+                  className="px-2.5 py-2 rounded-lg bg-sky-500/20 hover:bg-sky-500/35 text-sky-300 border border-sky-500/30 text-xs font-bold flex items-center gap-1.5 cursor-pointer"
                 >
-                  <Settings className="w-3.5 h-3.5 text-sky-400" />
-                  <span>
-                    {selectedQuality === -1
-                      ? 'Auto'
-                      : qualities.find((q) => q.index === selectedQuality)?.label.split(' ')[0] ||
-                        'HD'}
-                  </span>
+                  <List className="w-4 h-4" />
+                  <span className="hidden sm:inline">Guide</span>
                 </button>
+              )}
 
-                {showQualityMenu && (
-                  <div className="absolute bottom-10 right-0 w-40 rounded-xl bg-slate-950/95 border border-slate-700 shadow-2xl py-1 z-40 text-xs">
-                    <button
-                      type="button"
-                      onClick={() => handleSelectQuality(-1)}
-                      className={`w-full text-left px-3 py-1.5 hover:bg-slate-800 cursor-pointer ${
-                        selectedQuality === -1 ? 'text-sky-400 font-bold' : 'text-slate-300'
-                      }`}
-                    >
-                      Auto Adaptive
-                    </button>
-                    {qualities.map((q) => (
-                      <button
-                        key={q.index}
-                        type="button"
-                        onClick={() => handleSelectQuality(q.index)}
-                        className={`w-full text-left px-3 py-1.5 hover:bg-slate-800 cursor-pointer ${
-                          selectedQuality === q.index ? 'text-sky-400 font-bold' : 'text-slate-300'
-                        }`}
-                      >
-                        {q.label}
-                      </button>
-                    ))}
-                  </div>
-                )}
-              </div>
-            )}
-
-            {/* Theater Sidebar Toggle */}
-            {!isFullscreen && (
               <button
                 type="button"
-                onClick={onToggleTheater}
-                title="Toggle Wide Theater View"
-                className="p-2 rounded-lg bg-white/5 hover:bg-white/15 text-slate-300 transition cursor-pointer hidden lg:inline-flex"
+                onClick={handleTogglePlay}
+                title="Play / Pause (Space)"
+                className="p-2 rounded-lg bg-white/10 hover:bg-white/20 text-white transition cursor-pointer"
               >
-                {theaterMode ? (
-                  <PanelLeftOpen className="w-4 h-4 text-sky-400" />
+                {isPlaying ? <Pause className="w-4 h-4" /> : <Play className="w-4 h-4" />}
+              </button>
+
+              <button
+                type="button"
+                onClick={onPrevChannel}
+                title="Previous Channel (↑)"
+                className="p-2 rounded-lg bg-white/5 hover:bg-white/15 text-slate-200 transition cursor-pointer hidden md:inline-flex"
+              >
+                <SkipBack className="w-4 h-4" />
+              </button>
+
+              <button
+                type="button"
+                onClick={onNextChannel}
+                title="Next Channel (↓)"
+                className="p-2 rounded-lg bg-white/5 hover:bg-white/15 text-slate-200 transition cursor-pointer hidden md:inline-flex"
+              >
+                <SkipForward className="w-4 h-4" />
+              </button>
+
+              <button
+                type="button"
+                onClick={onRecallChannel}
+                title="Recall Last Watched Channel (Backspace)"
+                className="p-2 rounded-lg bg-white/5 hover:bg-white/15 text-slate-300 transition cursor-pointer"
+              >
+                <RotateCcw className="w-4 h-4" />
+              </button>
+
+              {/* Volume Control */}
+              <div className="flex items-center gap-1.5 pl-0.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (autoMutedByBrowser) {
+                      setAutoMutedByBrowser(false);
+                    } else {
+                      onToggleMute();
+                    }
+                  }}
+                  title="Mute / Unmute (M)"
+                  className="p-2 rounded-lg hover:bg-white/10 text-slate-200 cursor-pointer"
+                >
+                  {isMuted || autoMutedByBrowser || volume === 0 ? (
+                    <VolumeX className="w-4 h-4 text-rose-400" />
+                  ) : (
+                    <Volume2 className="w-4 h-4" />
+                  )}
+                </button>
+                <input
+                  type="range"
+                  aria-label="Volume"
+                  min={0}
+                  max={1}
+                  step={0.05}
+                  value={isMuted || autoMutedByBrowser ? 0 : volume}
+                  onChange={(e) => {
+                    setAutoMutedByBrowser(false);
+                    onVolumeChange(Number(e.target.value));
+                  }}
+                  className="w-16 sm:w-24 accent-sky-400 cursor-pointer hidden sm:block"
+                />
+              </div>
+            </div>
+
+            <div className="flex items-center gap-1 sm:gap-1.5">
+              {/* Favorite Star */}
+              <button
+                type="button"
+                onClick={onToggleFavorite}
+                title="Toggle Favorite (S)"
+                className={`p-2 rounded-lg transition cursor-pointer ${
+                  isFavorite
+                    ? 'bg-amber-500/20 text-amber-400 border border-amber-500/40'
+                    : 'bg-white/5 hover:bg-white/15 text-slate-300'
+                }`}
+              >
+                <Star className={`w-4 h-4 ${isFavorite ? 'fill-amber-400' : ''}`} />
+              </button>
+
+              {/* Aspect Ratio Switcher */}
+              <button
+                type="button"
+                onClick={onCycleAspectRatio}
+                title={`Aspect Ratio: ${aspectRatio.toUpperCase()} (Press A)`}
+                className="px-2 py-1.5 rounded-lg bg-white/5 hover:bg-white/15 text-[11px] font-mono text-slate-200 flex items-center gap-1 cursor-pointer"
+              >
+                <Ratio className="w-3.5 h-3.5 text-sky-400" />
+                <span className="hidden sm:inline uppercase">{aspectRatio}</span>
+              </button>
+
+              {/* Reload Stream */}
+              <button
+                type="button"
+                onClick={() => window.dispatchEvent(new CustomEvent('nexus-reload-stream'))}
+                title="Reload Stream (R)"
+                className="p-2 rounded-lg bg-white/5 hover:bg-white/15 text-slate-300 transition cursor-pointer"
+              >
+                <RefreshCw className="w-4 h-4" />
+              </button>
+
+              {/* HLS Quality Selector */}
+              {qualities.length > 1 && (
+                <div className="relative">
+                  <button
+                    type="button"
+                    onClick={() => setShowQualityMenu((v) => !v)}
+                    title="Stream Quality"
+                    className="px-2.5 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-xs font-mono text-slate-200 flex items-center gap-1 cursor-pointer"
+                  >
+                    <Settings className="w-3.5 h-3.5 text-sky-400" />
+                    <span>
+                      {selectedQuality === -1
+                        ? 'Auto'
+                        : qualities
+                            .find((q) => q.index === selectedQuality)
+                            ?.label.split(' ')[0] || 'HD'}
+                    </span>
+                  </button>
+
+                  {showQualityMenu && (
+                    <div className="absolute bottom-11 right-0 w-44 rounded-xl bg-slate-950/95 border border-slate-700 shadow-2xl py-1 z-40 text-xs">
+                      <button
+                        type="button"
+                        onClick={() => handleSelectQuality(-1)}
+                        className={`w-full text-left px-3 py-2 hover:bg-slate-800 cursor-pointer ${
+                          selectedQuality === -1
+                            ? 'text-sky-400 font-bold'
+                            : 'text-slate-300'
+                        }`}
+                      >
+                        Auto Adaptive
+                      </button>
+                      {qualities.map((q) => (
+                        <button
+                          key={q.index}
+                          type="button"
+                          onClick={() => handleSelectQuality(q.index)}
+                          className={`w-full text-left px-3 py-2 hover:bg-slate-800 cursor-pointer ${
+                            selectedQuality === q.index
+                              ? 'text-sky-400 font-bold'
+                              : 'text-slate-300'
+                          }`}
+                        >
+                          {q.label}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Desktop Sidebar Toggle */}
+              {!isImmersive && (
+                <button
+                  type="button"
+                  onClick={onToggleTheater}
+                  title="Toggle Wide Cinema View (T)"
+                  className="p-2 rounded-lg bg-white/5 hover:bg-white/15 text-slate-300 transition cursor-pointer hidden lg:inline-flex"
+                >
+                  {theaterMode ? (
+                    <PanelLeftOpen className="w-4 h-4 text-sky-400" />
+                  ) : (
+                    <PanelLeftClose className="w-4 h-4" />
+                  )}
+                </button>
+              )}
+
+              {/* Picture-in-Picture */}
+              <button
+                type="button"
+                onClick={handleTogglePiP}
+                title="Picture-in-Picture (P)"
+                className="p-2 rounded-lg bg-white/5 hover:bg-white/15 text-slate-300 transition cursor-pointer hidden sm:inline-flex"
+              >
+                <PictureInPicture2 className="w-4 h-4" />
+              </button>
+
+              {/* Fullscreen */}
+              <button
+                type="button"
+                onClick={handleToggleFullscreen}
+                title="Fullscreen (F)"
+                className="p-2 rounded-lg bg-sky-500/20 hover:bg-sky-500/35 text-sky-300 border border-sky-500/30 transition cursor-pointer"
+              >
+                {isFullscreen ? (
+                  <Minimize2 className="w-4 h-4" />
                 ) : (
-                  <PanelLeftClose className="w-4 h-4" />
+                  <Maximize2 className="w-4 h-4" />
                 )}
               </button>
-            )}
-
-            {/* Picture-in-Picture */}
-            <button
-              type="button"
-              onClick={handleTogglePiP}
-              title="Picture-in-Picture (P)"
-              className="p-2 rounded-lg bg-white/5 hover:bg-white/15 text-slate-300 transition cursor-pointer hidden sm:inline-flex"
-            >
-              <PictureInPicture2 className="w-4 h-4" />
-            </button>
-
-            {/* Fullscreen */}
-            <button
-              type="button"
-              onClick={handleToggleFullscreen}
-              title="Fullscreen (F)"
-              className="p-2 rounded-lg bg-sky-500/20 hover:bg-sky-500/35 text-sky-300 border border-sky-500/30 transition cursor-pointer"
-            >
-              {isFullscreen ? (
-                <Minimize2 className="w-4 h-4" />
-              ) : (
-                <Maximize2 className="w-4 h-4" />
-              )}
-            </button>
+            </div>
           </div>
         </div>
-      </div>
+      )}
     </div>
   );
 };
