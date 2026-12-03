@@ -51,9 +51,26 @@ export const TvGuideOverlay: React.FC<TvGuideOverlayProps> = ({
   const channelRefs = useRef<Array<HTMLDivElement | null>>([]);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
 
+  const banglaCount = useMemo(
+    () => channels.filter((c) => c.lang === 'bangla').length,
+    [channels]
+  );
+  const hindiCount = useMemo(
+    () => channels.filter((c) => c.lang === 'hindi').length,
+    [channels]
+  );
+
   const bouquetItems = useMemo(() => {
-    return [
-      { key: '__ALL__', label: 'All Channels', count: channels.length, icon: 'all' },
+    const base = [
+      { key: '__ALL__', label: 'All (Bangla → Hindi)', count: channels.length, icon: 'all' },
+    ];
+    if (banglaCount > 0) {
+      base.push({ key: '__BANGLA__', label: '🇧🇩 Bangla TV', count: banglaCount, icon: 'lang' });
+    }
+    if (hindiCount > 0) {
+      base.push({ key: '__HINDI__', label: '🇮🇳 Hindi TV', count: hindiCount, icon: 'lang' });
+    }
+    base.push(
       { key: '__FAV__', label: 'Favorites', count: favSet.size, icon: 'fav' },
       { key: '__RECENT__', label: 'Recently Watched', count: recentIds.length, icon: 'recent' },
       ...genres.map((g) => ({
@@ -61,13 +78,18 @@ export const TvGuideOverlay: React.FC<TvGuideOverlayProps> = ({
         label: g.name,
         count: g.count,
         icon: 'genre',
-      })),
-    ];
-  }, [channels.length, favSet.size, recentIds.length, genres]);
+      }))
+    );
+    return base;
+  }, [channels.length, banglaCount, hindiCount, favSet.size, recentIds.length, genres]);
 
   const filteredChannels = useMemo(() => {
     let list = channels;
-    if (selectedCategory === '__FAV__') {
+    if (selectedCategory === '__BANGLA__') {
+      list = channels.filter((c) => c.lang === 'bangla');
+    } else if (selectedCategory === '__HINDI__') {
+      list = channels.filter((c) => c.lang === 'hindi');
+    } else if (selectedCategory === '__FAV__') {
       list = channels.filter((c) => favSet.has(c.id));
     } else if (selectedCategory === '__RECENT__') {
       const byId = new Map(channels.map((c) => [c.id, c]));
@@ -455,6 +477,16 @@ export const TvGuideOverlay: React.FC<TvGuideOverlayProps> = ({
                           <span className="text-xs sm:text-sm font-semibold truncate">
                             {ch.name}
                           </span>
+                          {ch.lang === 'bangla' && (
+                            <span className="text-[9px] font-mono font-bold px-1.5 rounded bg-emerald-500/20 text-emerald-300 border border-emerald-500/35 shrink-0">
+                              BD
+                            </span>
+                          )}
+                          {ch.lang === 'hindi' && (
+                            <span className="text-[9px] font-mono font-bold px-1.5 rounded bg-amber-500/20 text-amber-300 border border-amber-500/35 shrink-0">
+                              HI
+                            </span>
+                          )}
                           {ch.hd && (
                             <span className="text-[10px] font-mono font-bold px-1.5 rounded bg-sky-500/20 text-sky-300 border border-sky-500/30 shrink-0">
                               HD

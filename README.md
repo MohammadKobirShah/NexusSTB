@@ -14,7 +14,11 @@
   - **Mobile Touch Experience**: Sticky top `16:9` video player, horizontal swipeable bouquet pills, floating `Tap to Unmute` autoplay recovery pill, centered touch transport controls, left/right swipe channel zapping, and thumb-friendly bottom navigation bar.
   - **Smart TV 10-Foot Leanback Mode**: Dedicated `TV Mode` with translucent live-video **TV Guide Overlay** (`Bouquets` + `Channels`), high-contrast D-Pad spatial focus navigation (`▲/▼/◀/▶/OK/Back`), hardware TV remote keys (`ChannelUp/Down`, `GoBack`), and 10-foot readable OSD.
   - **PC Workstation Experience**: Zero-scroll `100vh` viewport layout, collapsible Bouquet/Cinema modes, mouse-wheel volume adjustment with HUD, aspect ratio switcher (`Fit` / `16:9` / `Zoom` / `4:3`), draggable virtual MAG-STB remote, and persistent **Floating Mini-Player** while managing portals or playlists.
-  - **Multi-Engine Playback**: Bundled **`hls.js`** (adaptive HLS `.m3u8` with quality selector) + **`mpegts.js`** (continuous live `.ts` streams) + native HLS fallback.
+  - **Multi-Engine Playback**: Bundled **`hls.js`** (adaptive HLS `.m3u8` with quality & multi-audio track selector) + **`mpegts.js`** (continuous live `.ts` streams) + native HLS fallback.
+- **🛡️ Parental Control Adult Filter & Language Priority**:
+  - **Multi-Layer 18+ Adult Filter (ON by default)**: Blocks Stalker `censored=1` channels/genres, M3U adult flags, and 18+ bouquets/channels across Live TV, Smart TV Guide, stream resolver, and `/playlist.m3u` exports.
+  - **Original Parental Control Password Gate**: Turning the Adult Filter **OFF** requires verifying the Stalker Portal account's original `parent_password` (never exposed to client JSON, protected by brute-force rate limiting); re-locking back **ON** is instant in 1 click.
+  - **Primary Bangla (`#1`) & Secondary Hindi (`#2`) Priority**: Automatically prioritizes **Bangla** bouquets/channels first and **Hindi** second across channel lists, Smart TV Guide, `/playlist.m3u` exports, and multi-audio HLS stream selection.
 - **📟 Complete Stalker / Ministra Engine**:
   - Supports `MAG250`, `MAG254`, `MAG256`, `MAG322`, `MAG324`, `MAG349`, `MAG351`, `MAG420`, `MAG424`, `MAG520`, and `MAG524`.
   - Automatically computes `SN`, `SN Cut`, `Device ID 1`, `Device ID 2`, and `Signature` from your MAC address (with optional manual overrides).

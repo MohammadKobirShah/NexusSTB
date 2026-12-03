@@ -18,10 +18,13 @@ interface DemoChannelSpec {
 }
 
 const DEMO_GENRES = [
-  { id: '1', title: 'Cinema & Sci-Fi' },
-  { id: '2', title: 'Live Broadcast & Tech' },
-  { id: '3', title: 'Animation & Family' },
-  { id: '4', title: 'Action & Adventure' },
+  { id: '1', title: 'Cinema & Sci-Fi', censored: 0 },
+  { id: '2', title: 'Live Broadcast & Tech', censored: 0 },
+  { id: '3', title: 'Animation & Family', censored: 0 },
+  { id: '4', title: 'Action & Adventure', censored: 0 },
+  { id: '5', title: 'Bangla Live TV', censored: 0 },
+  { id: '6', title: 'Hindi & Bollywood', censored: 0 },
+  { id: '99', title: 'For Adults 18+', censored: 1 },
 ];
 
 function getDemoChannels(basePort: number): DemoChannelSpec[] {
@@ -111,21 +114,21 @@ function getDemoChannels(basePort: number): DemoChannelSpec[] {
     {
       id: '104',
       number: 104,
-      name: 'Akamai 24/7 Live Sync Broadcast',
-      genreId: '2',
+      name: 'BD | Nexus Bangla Live 24/7 HD',
+      genreId: '5',
       slug: 'akamai-live',
-      badge: 'LIVE',
-      accent: '#f59e0b',
+      badge: 'BD',
+      accent: '#10b981',
       streamUrl: 'https://cph-p2p-msl.akamaized.net/hls/live/2000341/test/master.m3u8',
       shows: [
         {
-          title: '24/7 Live Edge Telemetry Feed',
-          descr: 'Continuous real-time low-latency HLS live broadcast clock and frame-sync verification stream.',
+          title: 'Bangla Prime News & 24/7 Live Feed',
+          descr: 'Continuous real-time low-latency HLS live broadcast feed prioritized as Primary Language (Bangla).',
           durationMin: 60,
         },
         {
-          title: 'Global CDN Multi-Bitrate Calibration',
-          descr: 'Live adaptive bitrate ladder stress-test with frame-accurate timecode burn-in.',
+          title: 'Dhaka Studio Live Magazine',
+          descr: 'Live adaptive multi-bitrate broadcast showcase.',
           durationMin: 60,
         },
       ],
@@ -133,22 +136,22 @@ function getDemoChannels(basePort: number): DemoChannelSpec[] {
     {
       id: '105',
       number: 105,
-      name: 'Apple Multi-Track Broadcast Lab',
-      genreId: '2',
+      name: 'IN | Nexus Hindi Multi-Audio HD',
+      genreId: '6',
       slug: 'apple-lab',
-      badge: 'LAB',
-      accent: '#ec4899',
+      badge: 'HINDI',
+      accent: '#f59e0b',
       streamUrl:
         'https://devstreaming-cdn.apple.com/videos/streaming/examples/img_bipbop_adv_example_ts/master.m3u8',
       shows: [
         {
-          title: 'BipBop Advanced Multi-Bitrate Suite',
-          descr: 'Reference broadcast calibration stream featuring multiple video renditions, audio tracks, and closed captions.',
+          title: 'Hindi Cinema & Multi-Track Broadcast',
+          descr: 'Reference multi-audio and multi-bitrate HLS broadcast prioritized as Secondary Language (Hindi).',
           durationMin: 30,
         },
         {
-          title: 'HLS RFC 8216 Engineering Hour',
-          descr: 'Live transport stream diagnostics, audio sync pulse, and bitrate switching verification.',
+          title: 'Bollywood Evening Showcase',
+          descr: 'Adaptive HD entertainment and multi-track audio verification.',
           durationMin: 30,
         },
       ],
@@ -312,6 +315,9 @@ export function createDemoPortalRouter(): Router {
       return;
     }
 
+    const cookieHdr = decodeURIComponent(String(req.headers.cookie || '')).toUpperCase();
+    const isAdultTestMac = cookieHdr.includes('00:1A:79:AD:18:99');
+
     if (type === 'stb' && action === 'get_profile') {
       res.json({
         js: {
@@ -319,6 +325,7 @@ export function createDemoPortalRouter(): Router {
           name: 'NexusSTB Demo Subscriber',
           fname: 'NexusSTB Demo Subscriber',
           login: 'nexus_vip_stb',
+          parent_password: isAdultTestMac ? '4589' : '0000',
           expire_billing_date: '2027-12-31 23:59:59',
           status: 1,
           tariff_plan: { name: 'Nexus Platinum UHD + Live Sports' },
@@ -347,7 +354,7 @@ export function createDemoPortalRouter(): Router {
     const channels = getDemoChannels(PORT);
 
     if (type === 'itv' && action === 'get_all_channels') {
-      const data = channels.map((ch) => ({
+      const data: Array<Record<string, unknown>> = channels.map((ch) => ({
         id: ch.id,
         name: ch.name,
         number: String(ch.number),
@@ -355,8 +362,22 @@ export function createDemoPortalRouter(): Router {
         cmd: `ffrt http://localhost/ch/${ch.id}`,
         logo: `${ch.slug}.svg`,
         hd: 1,
+        censored: 0,
         enable_tv_archive: 1,
       }));
+      if (isAdultTestMac) {
+        data.push({
+          id: '199',
+          name: 'Redlight XXX 18+ Adult Club',
+          number: '199',
+          tv_genre_id: '99',
+          cmd: 'ffrt http://localhost/ch/107',
+          logo: 'nexus-local.svg',
+          hd: 1,
+          censored: 1,
+          enable_tv_archive: 0,
+        });
+      }
       res.json({ js: { total_items: data.length, data } });
       return;
     }

@@ -5,6 +5,8 @@ import {
   ListVideo,
   Shield,
   ShieldOff,
+  ShieldCheck,
+  LockOpen,
   Gamepad2,
   LogOut,
   ChevronDown,
@@ -20,6 +22,8 @@ interface TopNavProps {
   activePortal: PortalConfig | null;
   onSelectPortal: (portalId: string) => void;
   user: UserState;
+  adultBlockedCount: number;
+  onClickAdultFilter: () => void;
   onToggleProxy: () => void;
   showRemote: boolean;
   onToggleRemote: () => void;
@@ -34,6 +38,8 @@ export const TopNav: React.FC<TopNavProps> = ({
   activePortal,
   onSelectPortal,
   user,
+  adultBlockedCount,
+  onClickAdultFilter,
   onToggleProxy,
   showRemote,
   onToggleRemote,
@@ -43,7 +49,7 @@ export const TopNav: React.FC<TopNavProps> = ({
   return (
     <header className="h-13 sm:h-14 shrink-0 bg-slate-950/95 backdrop-blur-md border-b border-slate-800/90 px-3 sm:px-5 flex items-center justify-between gap-2 sm:gap-3 z-30">
       {/* Left: Brand + Active Portal Switcher */}
-      <div className="flex items-center gap-2.5 sm:gap-3 min-w-0 flex-1 sm:flex-initial">
+      <div className="flex items-center gap-2 sm:gap-3 min-w-0 flex-1 sm:flex-initial">
         <button
           type="button"
           onClick={() => setActiveTab('tv')}
@@ -54,11 +60,11 @@ export const TopNav: React.FC<TopNavProps> = ({
             alt="NexusSTB"
             className="w-8 h-8 rounded-lg ring-1 ring-sky-500/30 shadow-md group-hover:ring-sky-400 transition"
           />
-          <div className="text-left">
+          <div className="text-left hidden xs:block sm:block">
             <div className="flex items-center gap-1.5">
               <span className="font-bold text-sm tracking-tight text-white">NexusSTB</span>
               <span className="hidden xl:inline text-[10px] font-mono px-1.5 py-0.2 rounded bg-sky-500/15 text-sky-400 border border-sky-500/25">
-                v2.0
+                v2.1
               </span>
             </div>
           </div>
@@ -72,7 +78,7 @@ export const TopNav: React.FC<TopNavProps> = ({
               aria-label="Active Portal"
               value={activePortal?.id || ''}
               onChange={(e) => onSelectPortal(e.target.value)}
-              className="bg-slate-900 hover:bg-slate-800/90 text-xs font-medium text-slate-200 border border-slate-700/80 rounded-lg pl-6 pr-7 py-1.5 appearance-none outline-none focus:border-sky-500 max-w-[165px] sm:max-w-[230px] truncate cursor-pointer transition"
+              className="bg-slate-900 hover:bg-slate-800/90 text-xs font-medium text-slate-200 border border-slate-700/80 rounded-lg pl-6 pr-7 py-1.5 appearance-none outline-none focus:border-sky-500 max-w-[140px] sm:max-w-[220px] truncate cursor-pointer transition"
             >
               {portals.map((p) => (
                 <option key={p.id} value={p.id}>
@@ -94,7 +100,7 @@ export const TopNav: React.FC<TopNavProps> = ({
         )}
       </div>
 
-      {/* Center: Desktop / Tablet Navigation Tabs (Mobile uses thumb-friendly Bottom Bar) */}
+      {/* Center: Desktop / Tablet Navigation Tabs */}
       <nav className="hidden md:flex items-center bg-slate-900/90 p-1 rounded-xl border border-slate-800">
         <button
           type="button"
@@ -141,8 +147,41 @@ export const TopNav: React.FC<TopNavProps> = ({
         </button>
       </nav>
 
-      {/* Right: Smart TV Leanback Mode + Proxy Toggle + Virtual Remote + Logout */}
+      {/* Right: Adult Filter Shield + TV Mode + Proxy + Remote + Logout */}
       <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+        {/* Parental Control / Adult Filter Shield */}
+        <button
+          type="button"
+          onClick={onClickAdultFilter}
+          title={
+            user.adultFilterEnabled
+              ? `18+ Adult Filter ON${adultBlockedCount > 0 ? ` (${adultBlockedCount} blocked)` : ''} — Password required to turn OFF`
+              : '18+ Adult Filter is OFF — Click to immediately Lock & Turn ON'
+          }
+          className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-bold border transition cursor-pointer ${
+            user.adultFilterEnabled
+              ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35 hover:bg-emerald-500/25'
+              : 'bg-rose-500/15 text-rose-300 border-rose-500/35 hover:bg-rose-500/25'
+          }`}
+        >
+          {user.adultFilterEnabled ? (
+            <>
+              <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
+              <span className="hidden lg:inline">Safe 18+</span>
+              {adultBlockedCount > 0 && (
+                <span className="text-[10px] font-mono px-1 rounded bg-emerald-500/20 text-emerald-200 hidden xl:inline">
+                  {adultBlockedCount}
+                </span>
+              )}
+            </>
+          ) : (
+            <>
+              <LockOpen className="w-3.5 h-3.5 text-rose-400" />
+              <span className="hidden lg:inline">18+ OFF</span>
+            </>
+          )}
+        </button>
+
         {activePortal && (
           <button
             type="button"
@@ -172,12 +211,12 @@ export const TopNav: React.FC<TopNavProps> = ({
           {user.streamProxy ? (
             <>
               <Shield className="w-3.5 h-3.5 text-indigo-400" />
-              <span className="hidden lg:inline">XOR Proxy</span>
+              <span className="hidden xl:inline">XOR Proxy</span>
             </>
           ) : (
             <>
               <ShieldOff className="w-3.5 h-3.5 text-slate-500" />
-              <span className="hidden lg:inline">Direct 302</span>
+              <span className="hidden xl:inline">Direct 302</span>
             </>
           )}
         </button>
@@ -193,7 +232,7 @@ export const TopNav: React.FC<TopNavProps> = ({
           }`}
         >
           <Gamepad2 className="w-3.5 h-3.5" />
-          <span className="hidden xl:inline">Remote</span>
+          <span className="hidden 2xl:inline">Remote</span>
         </button>
 
         <button

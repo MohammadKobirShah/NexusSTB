@@ -21,6 +21,10 @@ import {
 import { requireAuth } from './auth.js';
 import { httpFetchBuffer } from '../httpHelper.js';
 import { asyncHandler } from '../asyncHandler.js';
+import {
+  isAdultChannel,
+  sortChannelsByLanguagePriority,
+} from '../contentClassifier.js';
 
 // Short-lived stream link cache (20s) so double-requests from HLS players don't trigger 429
 const resolvedLinkCache = new Map<string, { url: string; expiresAt: number }>();
@@ -177,6 +181,15 @@ export async function handlePlaylistAndProxy(req: Request, res: Response): Promi
       return;
     }
 
+    if (user.adultFilterEnabled) {
+      const chStore = loadChannelsForPortal(portal.id);
+      const chObj = chStore?.channels.find((c) => c.id === channelId);
+      if (chObj && isAdultChannel(chObj)) {
+        res.status(403).type('text/plain').send('Blocked by Parental Control / Adult Filter');
+        return;
+      }
+    }
+
     const resolved = await resolveChannelStreamUrl(portal, channelId);
     if (!resolved.url) {
       res.status(502).send(resolved.error || 'Could not resolve stream URL');
@@ -224,12 +237,19 @@ export async function handlePlaylistAndProxy(req: Request, res: Response): Promi
   const onlyFavorites = req.query.fav === '1';
   const favSet = new Set(user.favorites[portal.id] || []);
 
-  const filteredChannels = store.channels.filter((ch) => {
+  const baseFiltered = store.channels.filter((ch) => {
     if (!ch.cmd || !ch.id) return false;
+    if (user.adultFilterEnabled && isAdultChannel(ch)) return false;
     if (onlyFavorites && !favSet.has(ch.id)) return false;
     if (filterGroup && ch.genre_name.toLowerCase() !== filterGroup.toLowerCase()) return false;
     return true;
   });
+
+  const filteredChannels = sortChannelsByLanguagePriority(
+    baseFiltered,
+    user.primaryLanguage || 'bangla',
+    user.secondaryLanguage || 'hindi'
+  );
 
   const safeFilename = portal.name.replace(/[^a-z0-9_-]/gi, '_') || 'NexusSTB';
   if (req.query.dl === '1') {
@@ -356,6 +376,20 @@ export function createPlayerApiRouter(): Router {
       }
 
       const channelId = String(req.params.channelId || '');
+      const user = loadUserAccount();
+
+      if (user?.adultFilterEnabled) {
+        const chStore = loadChannelsForPortal(portal.id);
+        const chObj = chStore?.channels.find((c) => c.id === channelId);
+        if (chObj && isAdultChannel(chObj)) {
+          res.status(403).json({
+            success: false,
+            error: 'Blocked by Parental Control (18+ Adult Filter is active).',
+          });
+          return;
+        }
+      }
+
       const resolved = await resolveChannelStreamUrl(portal, channelId);
       if (!resolved.url) {
         res.status(502).json({
@@ -365,7 +399,6 @@ export function createPlayerApiRouter(): Router {
         return;
       }
 
-      const user = loadUserAccount();
       const proxyEnabled = user?.stream_proxy === 'active';
       const isDirectHttps = /^https:\/\//i.test(resolved.url);
       const streamKind = inferStreamKind(resolved.url);

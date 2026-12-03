@@ -18,6 +18,8 @@ import {
   computeStalkerDeviceInfo,
 } from './crypto.js';
 
+import type { DetectedLanguage, SupportedPriorityLang } from './contentClassifier.js';
+
 export interface UserAccount {
   username: string;
   passwordHash: string;
@@ -25,6 +27,9 @@ export interface UserAccount {
   xor_key: string;
   playlistTokenEnabled: boolean;
   playlistToken: string;
+  adultFilterEnabled: boolean;
+  primaryLanguage: SupportedPriorityLang;
+  secondaryLanguage: SupportedPriorityLang;
   idleTimeoutMinutes: number;
   favorites: Record<string, string[]>;
   recentChannels: Array<{ portalId: string; channelId: string; watchedAt: number }>;
@@ -40,6 +45,8 @@ export interface PortalProfile {
   status?: string;
   maxConnections?: string;
   password?: string;
+  parentPassword?: string;
+  hasParentPassword?: boolean;
 }
 
 export interface PortalConfig {
@@ -73,13 +80,16 @@ export interface ChannelItem {
   hd?: boolean;
   archive?: boolean;
   directHttps?: boolean;
+  censored?: boolean;
+  lang?: DetectedLanguage;
 }
 
 export interface ChannelStore {
   portalId: string;
   fetched_at: string;
   count: number;
-  genres: Array<{ id: string; name: string; count: number }>;
+  adultBlockedCount?: number;
+  genres: Array<{ id: string; name: string; count: number; lang?: DetectedLanguage }>;
   channels: ChannelItem[];
 }
 
@@ -131,6 +141,9 @@ export function loadUserAccount(): UserAccount | null {
       ? raw.playlistToken
       : ((mutated = true), generateRandomToken(18));
 
+  const validLang = (v: unknown, fallback: SupportedPriorityLang): SupportedPriorityLang =>
+    v === 'bangla' || v === 'hindi' || v === 'english' || v === 'none' ? v : fallback;
+
   const account: UserAccount = {
     username: raw.username.trim(),
     passwordHash: (raw.passwordHash as string) || (raw.password as string) || '',
@@ -138,6 +151,10 @@ export function loadUserAccount(): UserAccount | null {
     xor_key: xorKey,
     playlistTokenEnabled: Boolean(raw.playlistTokenEnabled),
     playlistToken,
+    adultFilterEnabled:
+      typeof raw.adultFilterEnabled === 'boolean' ? raw.adultFilterEnabled : true,
+    primaryLanguage: validLang(raw.primaryLanguage, 'bangla'),
+    secondaryLanguage: validLang(raw.secondaryLanguage, 'hindi'),
     idleTimeoutMinutes:
       typeof raw.idleTimeoutMinutes === 'number' ? raw.idleTimeoutMinutes : 15,
     favorites:
@@ -164,6 +181,9 @@ export function createInitialUserAccount(username: string, password: string): Us
     xor_key: generateXorKey(64),
     playlistTokenEnabled: false,
     playlistToken: generateRandomToken(18),
+    adultFilterEnabled: true, // Default ON: Powerful Adult Filter active until unlocked with Parental Control Password
+    primaryLanguage: 'bangla',
+    secondaryLanguage: 'hindi',
     idleTimeoutMinutes: 15,
     favorites: {},
     recentChannels: [],
@@ -171,6 +191,30 @@ export function createInitialUserAccount(username: string, password: string): Us
   };
   saveUserAccount(account);
   return account;
+}
+
+export function sanitizePortalsStateForClient(state: PortalsState): PortalsState {
+  return {
+    activePortalId: state.activePortalId,
+    portals: state.portals.map((p) => {
+      const { password, parentPassword, ...safeProfile } = p.profile || {
+        id: '',
+        login: '',
+        name: '',
+        expiry: null,
+        tariff: '',
+      };
+      return {
+        ...p,
+        profile: {
+          ...safeProfile,
+          hasParentPassword: Boolean(
+            (parentPassword && parentPassword.trim()) || (password && password.trim())
+          ),
+        },
+      };
+    }),
+  };
 }
 
 export function saveUserAccount(account: UserAccount): void {

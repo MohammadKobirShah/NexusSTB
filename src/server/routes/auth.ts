@@ -1,10 +1,14 @@
+import crypto from 'node:crypto';
 import { Router, type Request, type Response, type NextFunction } from 'express';
 import {
   SESSION_COOKIE_NAME,
   createInitialUserAccount,
   createSession,
   destroySession,
+  getPortalById,
+  loadPortalsState,
   loadUserAccount,
+  savePortalsState,
   saveUserAccount,
   validateSession,
 } from '../storage.js';
@@ -14,6 +18,18 @@ import {
   hashPassword,
   verifyPassword,
 } from '../crypto.js';
+import { StalkerClient } from '../stalkerClient.js';
+import { asyncHandler } from '../asyncHandler.js';
+import type { SupportedPriorityLang } from '../contentClassifier.js';
+
+// Rate-limiter for Parental Control password unlock attempts (protects 4-digit MAG PINs)
+const parentalAttemptTracker = new Map<string, { count: number; lockUntil: number }>();
+
+function timingSafeStringMatch(a: string, b: string): boolean {
+  const ha = crypto.createHash('sha256').update(a, 'utf8').digest();
+  const hb = crypto.createHash('sha256').update(b, 'utf8').digest();
+  return crypto.timingSafeEqual(ha, hb);
+}
 
 export function requireAuth(req: Request, res: Response, next: NextFunction): void {
   const sid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
@@ -31,13 +47,16 @@ export function requireAuth(req: Request, res: Response, next: NextFunction): vo
   next();
 }
 
-function formatSafeUser(user: NonNullable<ReturnType<typeof loadUserAccount>>) {
+export function formatSafeUser(user: NonNullable<ReturnType<typeof loadUserAccount>>) {
   return {
     username: user.username,
     streamProxy: user.stream_proxy === 'active',
     xorKeyPreview: `${user.xor_key.slice(0, 8)}••••••••••••••••${user.xor_key.slice(-6)}`,
     playlistTokenEnabled: user.playlistTokenEnabled,
     playlistToken: user.playlistToken,
+    adultFilterEnabled: user.adultFilterEnabled,
+    primaryLanguage: user.primaryLanguage,
+    secondaryLanguage: user.secondaryLanguage,
     idleTimeoutMinutes: user.idleTimeoutMinutes,
     favorites: user.favorites,
     recentChannels: user.recentChannels,
@@ -158,6 +177,145 @@ export function createAuthRouter(): Router {
     res.json({ ok: true, ts: Date.now() });
   });
 
+  // Parental Control / Adult Filter Lock & Password-Protected Unlock
+  router.post(
+    '/adult-filter',
+    requireAuth,
+    asyncHandler(async (req, res) => {
+      const user = loadUserAccount();
+      if (!user) {
+        res.status(404).json({ error: 'Account not found.' });
+        return;
+      }
+
+      const enabled = Boolean(req.body?.enabled);
+
+      // Re-enabling Adult Filter is always instant (1-click Safe Lock, no password needed)
+      if (enabled) {
+        user.adultFilterEnabled = true;
+        saveUserAccount(user);
+        res.json({
+          success: true,
+          user: formatSafeUser(user),
+        });
+        return;
+      }
+
+      // Turning Adult Filter OFF requires Parental Control Password verification
+      const clientKey =
+        (req.cookies?.[SESSION_COOKIE_NAME] as string) || req.ip || 'default';
+      const now = Date.now();
+      const attempt = parentalAttemptTracker.get(clientKey);
+      if (attempt && attempt.lockUntil > now) {
+        const waitSec = Math.ceil((attempt.lockUntil - now) / 1000);
+        res.status(429).json({
+          error: `Too many failed Parental Control attempts. Try again in ${waitSec}s.`,
+        });
+        return;
+      }
+
+      const submittedPassword = String(req.body?.password ?? '').trim();
+      if (!submittedPassword) {
+        res.status(400).json({
+          error: 'Parental Control password is required to turn off the Adult Filter.',
+        });
+        return;
+      }
+
+      const requestedPortalId =
+        typeof req.body?.portalId === 'string' ? req.body.portalId.trim() : '';
+      let targetPortal = getPortalById(requestedPortalId || undefined);
+      if (!targetPortal || targetPortal.type !== 'stalker') {
+        // Check if any Stalker portal exists in state
+        const allState = loadPortalsState();
+        const fallbackStalker = allState.portals.find((p) => p.type === 'stalker');
+        if (fallbackStalker && (!targetPortal || !requestedPortalId)) {
+          targetPortal = fallbackStalker;
+        }
+      }
+
+      let authorized = false;
+      let expectedSource: 'stalker' | 'account' = 'account';
+
+      if (targetPortal && targetPortal.type === 'stalker') {
+        expectedSource = 'stalker';
+        let stalkerParentPass = (
+          targetPortal.profile?.parentPassword ||
+          targetPortal.profile?.password ||
+          ''
+        ).trim();
+
+        // If portal was saved before parentPassword tracking, fetch fresh profile from Stalker server
+        if (!stalkerParentPass) {
+          const client = new StalkerClient(
+            targetPortal.url,
+            targetPortal.mac,
+            targetPortal.model,
+            targetPortal.extras || {},
+            targetPortal.token,
+            targetPortal.server_url,
+            targetPortal.portal_base
+          );
+          if (await client.ensureToken()) {
+            const freshProfile = await client.getProfile();
+            if (freshProfile) {
+              stalkerParentPass = (
+                freshProfile.parentPassword ||
+                freshProfile.password ||
+                ''
+              ).trim();
+              const state = loadPortalsState();
+              const pRef = state.portals.find((p) => p.id === targetPortal!.id);
+              if (pRef) {
+                pRef.profile = {
+                  ...pRef.profile,
+                  ...freshProfile,
+                };
+                savePortalsState(state);
+              }
+            }
+          }
+        }
+
+        if (stalkerParentPass) {
+          authorized = timingSafeStringMatch(submittedPassword, stalkerParentPass);
+        } else {
+          // Minimalist Stalker emulator with empty parent_password: accept MAG factory '0000' or account password
+          authorized =
+            timingSafeStringMatch(submittedPassword, '0000') ||
+            verifyPassword(submittedPassword, user.passwordHash);
+        }
+      } else {
+        // Custom M3U-only setup without a Stalker portal: verify NexusSTB account password
+        authorized = verifyPassword(submittedPassword, user.passwordHash);
+      }
+
+      if (!authorized) {
+        const nextCount = (attempt?.count || 0) + 1;
+        parentalAttemptTracker.set(clientKey, {
+          count: nextCount,
+          lockUntil: nextCount >= 5 ? now + 60_000 : 0,
+        });
+        res.status(403).json({
+          error:
+            expectedSource === 'stalker'
+              ? "Incorrect Parental Control password. Enter your Stalker account's original Parental Control password."
+              : 'Incorrect account password.',
+        });
+        return;
+      }
+
+      parentalAttemptTracker.delete(clientKey);
+      user.adultFilterEnabled = false;
+      saveUserAccount(user);
+
+      res.json({
+        success: true,
+        user: formatSafeUser(user),
+      });
+    })
+  );
+
   router.post('/settings', requireAuth, (req, res) => {
     const user = loadUserAccount();
     if (!user) {
@@ -168,6 +326,8 @@ export function createAuthRouter(): Router {
     const {
       streamProxy,
       playlistTokenEnabled,
+      primaryLanguage,
+      secondaryLanguage,
       idleTimeoutMinutes,
       regenerateXorKey,
       regeneratePlaylistToken,
@@ -175,13 +335,26 @@ export function createAuthRouter(): Router {
       newPassword,
     } = req.body || {};
 
+    const isValidLang = (v: unknown): v is SupportedPriorityLang =>
+      v === 'bangla' || v === 'hindi' || v === 'english' || v === 'none';
+
     if (typeof streamProxy === 'boolean') {
       user.stream_proxy = streamProxy ? 'active' : 'inactive';
     }
     if (typeof playlistTokenEnabled === 'boolean') {
       user.playlistTokenEnabled = playlistTokenEnabled;
     }
-    if (typeof idleTimeoutMinutes === 'number' && idleTimeoutMinutes >= 0 && idleTimeoutMinutes <= 1440) {
+    if (isValidLang(primaryLanguage)) {
+      user.primaryLanguage = primaryLanguage;
+    }
+    if (isValidLang(secondaryLanguage)) {
+      user.secondaryLanguage = secondaryLanguage;
+    }
+    if (
+      typeof idleTimeoutMinutes === 'number' &&
+      idleTimeoutMinutes >= 0 &&
+      idleTimeoutMinutes <= 1440
+    ) {
       user.idleTimeoutMinutes = idleTimeoutMinutes;
     }
     if (regenerateXorKey) {

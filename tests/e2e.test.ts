@@ -20,10 +20,10 @@ async function runFinalTests() {
   const baseUrl = 'http://127.0.0.1:3498';
   let sessionCookie = '';
 
-  const pass = (step: number, label: string) => console.log(`  ✅ [${String(step).padStart(2, '0')}/18] ${label}`);
+  const pass = (step: number, label: string) => console.log(`  ✅ [${String(step).padStart(2, '0')}/21] ${label}`);
 
   try {
-    console.log('\n🔬 Running NexusSTB Final Verification Suite (18 Checks)...\n');
+    console.log('\n🔬 Running NexusSTB Final Verification Suite (21 Checks)...\n');
 
     // 01. /data HTTP Protection
     for (const p of ['/data', '/data/', '/data/users_account.json', '/data/portals.json']) {
@@ -403,7 +403,161 @@ async function runFinalTests() {
     assert.equal(logoAsset.status, 200);
     pass(18, 'Password update, SPA asset bundle & X-Forwarded-Host/Proto URL generation verified');
 
-    console.log('\n🎉 ALL 18/18 FINAL TESTS PASSED SUCCESSFULLY!\n');
+    // 19. Powerful Multi-Layer Adult Filter + Zero False-Positive Safety
+    const mixedM3u = [
+      '#EXTM3U',
+      '#EXTINF:-1 group-title="UK Regional" tvg-chno="10",Sussex News HD',
+      'https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8',
+      '#EXTINF:-1 group-title="Animation" tvg-chno="11",Cartoon Adult Swim HD',
+      'https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8',
+      '#EXTINF:-1 group-title="Sports" tvg-chno="12",Star Plus HD',
+      'https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8',
+      '#EXTINF:-1 group-title="General" tvg-chno="13",Somoy TV Live',
+      'https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8',
+      '#EXTINF:-1 group-title="For Adults" tvg-chno="901",Playboy TV Europe',
+      'https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8',
+      '#EXTINF:-1 group-title="Entertainment" tvg-chno="902",Ullu Originals 18+ HD',
+      'https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8',
+    ].join('\n');
+
+    const adultM3uImp = await fetch(`${baseUrl}/api/portals/import-m3u`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: sessionCookie },
+      body: JSON.stringify({ name: 'Mixed Family & Adult Test', content: mixedM3u }),
+    });
+    assert.equal(adultM3uImp.status, 200);
+    const mixedPortalId = (await adultM3uImp.json()).portalId as string;
+
+    // Connect Stalker portal with custom parent_password='4589' & censored=1 channel #199
+    const adultStalkerConn = await fetch(`${baseUrl}/api/portals/connect`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: sessionCookie },
+      body: JSON.stringify({
+        name: 'Parental Stalker STB',
+        url: `${baseUrl}/demo-stalker/stalker_portal/c/`,
+        mac: '00:1A:79:AD:18:99',
+        model: 'MAG254',
+      }),
+    });
+    assert.equal(adultStalkerConn.status, 200);
+    const adultStalkerJson = await adultStalkerConn.json();
+    const parentalPortalId = adultStalkerJson.portalId as string;
+
+    // Ensure GET /api/portals NEVER leaks parentPassword or password in JSON!
+    const portalsDump = JSON.stringify(
+      await (await fetch(`${baseUrl}/api/portals`, { headers: { Cookie: sessionCookie } })).json()
+    );
+    assert.ok(!portalsDump.includes('4589'), 'Stalker parent_password must never leak to client JSON');
+
+    // Verify Adult Filter is ON by default & blocks channel #199 + adult M3U entries while keeping Sussex & Adult Swim
+    const chProtected = await (
+      await fetch(`${baseUrl}/api/portals/${parentalPortalId}/channels`, {
+        headers: { Cookie: sessionCookie },
+      })
+    ).json();
+    assert.equal(chProtected.adultBlockedCount, 1);
+    assert.ok(!chProtected.channels.some((c: { id: string }) => c.id === '199'));
+
+    const mixedProtected = await (
+      await fetch(`${baseUrl}/api/portals/${mixedPortalId}/channels`, {
+        headers: { Cookie: sessionCookie },
+      })
+    ).json();
+    assert.equal(mixedProtected.adultBlockedCount, 2);
+    assert.equal(mixedProtected.channels.length, 4);
+    assert.ok(mixedProtected.channels.some((c: { name: string }) => c.name === 'Sussex News HD'));
+    assert.ok(mixedProtected.channels.some((c: { name: string }) => c.name === 'Cartoon Adult Swim HD'));
+    assert.ok(!mixedProtected.channels.some((c: { name: string }) => c.name.includes('Playboy')));
+    assert.ok(!mixedProtected.channels.some((c: { name: string }) => c.name.includes('Ullu')));
+
+    // Direct stream resolve & M3U stream of censored channel #199 must return 403 Forbidden!
+    assert.equal(
+      (
+        await fetch(`${baseUrl}/api/player/resolve/${parentalPortalId}/199`, {
+          headers: { Cookie: sessionCookie },
+        })
+      ).status,
+      403
+    );
+    assert.equal(
+      (await fetch(`${baseUrl}/playlist.m3u?id=199&portal=${parentalPortalId}`)).status,
+      403
+    );
+    const protectedM3uExport = await (
+      await fetch(`${baseUrl}/playlist.m3u?portal=${parentalPortalId}`)
+    ).text();
+    assert.ok(!protectedM3uExport.includes('Redlight XXX'));
+    pass(19, 'Multi-layer Adult Filter blocks Stalker censored=1 & 18+ channels across API, Player & M3U');
+
+    // 20. Parental Control Password Verification (Stalker Original parent_password Required to Turn OFF)
+    // Wrong PIN -> 403
+    const wrongPin = await fetch(`${baseUrl}/api/auth/adult-filter`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: sessionCookie },
+      body: JSON.stringify({ enabled: false, password: '0000', portalId: parentalPortalId }),
+    });
+    assert.equal(wrongPin.status, 403);
+
+    // Web login password must ALSO be rejected when Stalker account has its own parent_password ('4589')!
+    const webPassAttempt = await fetch(`${baseUrl}/api/auth/adult-filter`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: sessionCookie },
+      body: JSON.stringify({
+        enabled: false,
+        password: 'UpdatedPass#2026',
+        portalId: parentalPortalId,
+      }),
+    });
+    assert.equal(webPassAttempt.status, 403);
+
+    // Exact Stalker Original Parental Control Password ('4589') -> 200 Unlocked!
+    const rightPin = await fetch(`${baseUrl}/api/auth/adult-filter`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: sessionCookie },
+      body: JSON.stringify({ enabled: false, password: '4589', portalId: parentalPortalId }),
+    });
+    assert.equal(rightPin.status, 200);
+    assert.equal((await rightPin.json()).user.adultFilterEnabled, false);
+
+    // Now channel #199 is visible when unlocked
+    const chUnlocked = await (
+      await fetch(`${baseUrl}/api/portals/${parentalPortalId}/channels`, {
+        headers: { Cookie: sessionCookie },
+      })
+    ).json();
+    assert.ok(chUnlocked.channels.some((c: { id: string }) => c.id === '199'));
+
+    // Re-locking back ON works in 1 click without needing a password
+    const relockRes = await fetch(`${baseUrl}/api/auth/adult-filter`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: sessionCookie },
+      body: JSON.stringify({ enabled: true }),
+    });
+    assert.equal(relockRes.status, 200);
+    assert.equal((await relockRes.json()).user.adultFilterEnabled, true);
+    pass(20, 'Stalker account Original Parental Control Password verified to turn Adult Filter OFF & 1-click re-lock');
+
+    // 21. Language Priority Ordering (1st: Bangla, 2nd: Hindi, 3rd: Others) in Channels & M3U
+    assert.equal(mixedProtected.channels[0].name, 'Somoy TV Live');
+    assert.equal(mixedProtected.channels[0].lang, 'bangla');
+    assert.equal(mixedProtected.channels[1].name, 'Star Plus HD');
+    assert.equal(mixedProtected.channels[1].lang, 'hindi');
+    assert.equal(mixedProtected.channels[2].lang, 'other');
+
+    // Check Stalker Demo portal ordering: #104 (Bangla) -> #105 (Hindi) -> International
+    assert.equal(chProtected.channels[0].id, '104');
+    assert.equal(chProtected.channels[0].lang, 'bangla');
+    assert.equal(chProtected.channels[1].id, '105');
+    assert.equal(chProtected.channels[1].lang, 'hindi');
+
+    // Check exported /playlist.m3u order also puts Bangla before Hindi before Others!
+    const banglaIdx = protectedM3uExport.indexOf('BD | Nexus Bangla Live 24/7 HD');
+    const hindiIdx = protectedM3uExport.indexOf('IN | Nexus Hindi Multi-Audio HD');
+    const otherIdx = protectedM3uExport.indexOf('Nexus Cinema 4K');
+    assert.ok(banglaIdx > 0 && hindiIdx > banglaIdx && otherIdx > hindiIdx);
+    pass(21, 'Primary Bangla -> Secondary Hindi channel & bouquet priority verified across API & M3U');
+
+    console.log('\n🎉 ALL 21/21 FINAL TESTS PASSED SUCCESSFULLY!\n');
   } finally {
     server.close();
     fs.rmSync(tmpDataDir, { recursive: true, force: true });

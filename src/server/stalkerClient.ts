@@ -7,6 +7,11 @@ import {
 } from './crypto.js';
 import { httpFetchBuffer } from './httpHelper.js';
 import type { ChannelItem, PortalProfile } from './storage.js';
+import {
+  detectChannelLanguage,
+  isAdultChannel,
+  isAdultGenreName,
+} from './contentClassifier.js';
 
 export interface EpgEntry {
   id: string;
@@ -260,6 +265,11 @@ export class StalkerClient {
       }
     }
 
+    const parentPassword =
+      js.parent_password !== undefined && js.parent_password !== null
+        ? String(js.parent_password).trim()
+        : '';
+
     return {
       id: String(js.id ?? ''),
       login: String(js.login ?? ''),
@@ -268,7 +278,9 @@ export class StalkerClient {
       tariff: String(tariff || ''),
       status: js.status !== undefined ? (Number(js.status) === 0 ? 'Blocked' : 'Active') : 'Active',
       maxConnections: js.storages ? String(Object.keys(js.storages).length) : undefined,
-      password: String(js.parent_password || js.password || ''),
+      password: String(parentPassword || js.password || ''),
+      parentPassword,
+      hasParentPassword: Boolean(parentPassword),
     };
   }
 
@@ -344,7 +356,9 @@ export class StalkerClient {
     };
   }
 
-  public async getGenres(verify = true): Promise<Record<string, string>> {
+  public async getGenreDetails(
+    verify = true
+  ): Promise<Record<string, { title: string; censored: boolean }>> {
     if (verify && !(await this.ensureToken())) return {};
 
     const endpoints = [
@@ -360,13 +374,19 @@ export class StalkerClient {
       const parsed = this.parseJsonLoose(res.body);
       const list = parsed?.js?.data ?? parsed?.js ?? parsed?.data;
       if (Array.isArray(list) && list.length > 0) {
-        const out: Record<string, string> = {};
+        const out: Record<string, { title: string; censored: boolean }> = {};
         for (const g of list) {
           if (!g || typeof g !== 'object') continue;
           const id = String(g.id ?? g.genre_id ?? '0');
-          const title = String(g.title ?? g.name ?? 'General').trim();
+          const title = String(g.title ?? g.name ?? 'General').trim() || 'General';
           if (id === '*' || title.toLowerCase() === 'all') continue;
-          out[id] = title || 'General';
+          const alias = String(g.alias ?? '').trim();
+          const censored =
+            Boolean(Number(g.censored ?? 0)) ||
+            g.censored === true ||
+            isAdultGenreName(title) ||
+            isAdultGenreName(alias);
+          out[id] = { title, censored };
         }
         return out;
       }
@@ -374,10 +394,19 @@ export class StalkerClient {
     return {};
   }
 
+  public async getGenres(verify = true): Promise<Record<string, string>> {
+    const details = await this.getGenreDetails(verify);
+    const out: Record<string, string> = {};
+    for (const [id, info] of Object.entries(details)) {
+      out[id] = info.title;
+    }
+    return out;
+  }
+
   public async getChannels(): Promise<ChannelItem[]> {
     if (!(await this.ensureToken())) return [];
 
-    const genreMap = await this.getGenres(false);
+    const genreDetails = await this.getGenreDetails(false);
 
     const res = await httpFetchBuffer(
       `${this.serverUrl}?type=itv&action=get_all_channels&JsHttpRequest=1-xml`,
@@ -417,16 +446,32 @@ export class StalkerClient {
       const cmd = String(ch.cmd ?? '').trim();
       if (!cmd) continue;
 
+      const name = String(ch.name ?? ch.title ?? `Channel ${i + 1}`).trim();
+      const gInfo = genreDetails[gid];
+      const genre_name = gInfo?.title || 'General';
+      const protocolCensored =
+        Boolean(Number(ch.censored ?? 0)) ||
+        ch.censored === true ||
+        Boolean(Number(ch.is_adult ?? ch.adult ?? ch.for_adults ?? 0)) ||
+        Number(ch.age_limit ?? 0) >= 18 ||
+        Boolean(gInfo?.censored);
+
+      const censored =
+        protocolCensored || isAdultChannel({ name, genre_name, cmd, censored: false });
+      const lang = detectChannelLanguage({ name, genre_name });
+
       channels.push({
         id: String(ch.id ?? ch.channel_id ?? i + 1),
-        name: String(ch.name ?? ch.title ?? `Channel ${i + 1}`).trim(),
+        name,
         cmd,
         logo: this.buildLogoUrl(String(ch.logo ?? '')),
         genre_id: gid,
-        genre_name: genreMap[gid] || 'General',
+        genre_name,
         number: Number(ch.number ?? i + 1) || i + 1,
-        hd: Boolean(Number(ch.hd ?? 0)) || /\b(HD|FHD|4K|UHD)\b/i.test(String(ch.name ?? '')),
+        hd: Boolean(Number(ch.hd ?? 0)) || /\b(HD|FHD|4K|UHD)\b/i.test(name),
         archive: Boolean(Number(ch.enable_tv_archive ?? 0)),
+        censored,
+        lang,
       });
     }
 
