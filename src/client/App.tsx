@@ -1,0 +1,371 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { CheckCircle2, AlertCircle } from 'lucide-react';
+import { api, ApiError } from './api';
+import type {
+  ActiveTab,
+  ChannelStore,
+  PortalsState,
+  UserState,
+} from './types';
+import { AuthScreen } from './components/AuthScreen';
+import { TopNav } from './components/TopNav';
+import { StbWorkspace } from './components/StbWorkspace';
+import { PortalManager } from './components/PortalManager';
+import { PlaylistStudio } from './components/PlaylistStudio';
+import { VirtualRemote } from './components/VirtualRemote';
+
+export const App: React.FC = () => {
+  const [booting, setBooting] = useState(true);
+  const [isSetupRequired, setIsSetupRequired] = useState(false);
+  const [expiredNotice, setExpiredNotice] = useState(false);
+  const [user, setUser] = useState<UserState | null>(null);
+
+  const [activeTab, setActiveTab] = useState<ActiveTab>('tv');
+  const [portalsState, setPortalsState] = useState<PortalsState>({
+    activePortalId: null,
+    portals: [],
+  });
+  const [channelStore, setChannelStore] = useState<ChannelStore | null>(null);
+  const [loadingChannels, setLoadingChannels] = useState(false);
+
+  const [showRemote, setShowRemote] = useState(false);
+  const [isMuted, setIsMuted] = useState(false);
+  const [toast, setToast] = useState<{ type: 'success' | 'error'; msg: string } | null>(
+    null
+  );
+
+  const remoteActionsRef = useRef<{
+    digit: (d: number) => void;
+    stepChannel: (delta: 1 | -1) => void;
+    stepVolume: (delta: number) => void;
+    toggleMute: () => void;
+    recall: () => void;
+    toggleFavorite: () => void;
+    toggleInfo: () => void;
+    reload: () => void;
+    fullscreen: () => void;
+    toggleTheater: () => void;
+  } | null>(null);
+
+  const showToast = useCallback((type: 'success' | 'error', msg: string) => {
+    setToast({ type, msg });
+  }, []);
+
+  useEffect(() => {
+    if (!toast) return;
+    const t = window.setTimeout(() => setToast(null), 3800);
+    return () => window.clearTimeout(t);
+  }, [toast]);
+
+  // Initial auth check
+  useEffect(() => {
+    api
+      .getAuthStatus()
+      .then((res) => {
+        setIsSetupRequired(res.isSetupRequired);
+        setExpiredNotice(Boolean(res.expired));
+        if (res.authenticated && res.user) {
+          setUser(res.user);
+        }
+      })
+      .catch(() => {})
+      .finally(() => setBooting(false));
+  }, []);
+
+  // Load portals when user logs in
+  const refreshPortals = useCallback(async () => {
+    try {
+      const state = await api.getPortals();
+      setPortalsState(state);
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        setUser(null);
+        setExpiredNotice(true);
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    if (user) {
+      refreshPortals();
+    }
+  }, [user, refreshPortals]);
+
+  const activePortal = useMemo(() => {
+    if (!portalsState.activePortalId) return portalsState.portals[0] || null;
+    return (
+      portalsState.portals.find((p) => p.id === portalsState.activePortalId) ||
+      portalsState.portals[0] ||
+      null
+    );
+  }, [portalsState]);
+
+  // Load channels whenever active portal or its sync timestamp changes
+  useEffect(() => {
+    if (!user || !activePortal) {
+      setChannelStore(null);
+      return;
+    }
+
+    let cancelled = false;
+    setLoadingChannels(true);
+    api
+      .getChannels(activePortal.id)
+      .then((store) => {
+        if (!cancelled) setChannelStore(store);
+      })
+      .catch((err) => {
+        if (err instanceof ApiError && err.status === 401) {
+          setUser(null);
+          setExpiredNotice(true);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingChannels(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [user, activePortal?.id, activePortal?.lastSyncedAt]);
+
+  // Keep session alive while watching Live TV; enforce idle timeout on other tabs
+  useEffect(() => {
+    if (!user) return;
+
+    if (activeTab === 'tv' && activePortal) {
+      const hb = window.setInterval(() => {
+        api.heartbeat().catch(() => {});
+      }, 120_000);
+      return () => window.clearInterval(hb);
+    }
+
+    if (user.idleTimeoutMinutes <= 0) return;
+    const timeoutMs = user.idleTimeoutMinutes * 60 * 1000;
+    let idleTimer: number;
+
+    const resetIdle = () => {
+      window.clearTimeout(idleTimer);
+      idleTimer = window.setTimeout(async () => {
+        await api.logout().catch(() => {});
+        setUser(null);
+        setExpiredNotice(true);
+      }, timeoutMs);
+    };
+
+    const events = ['click', 'keydown', 'mousemove', 'scroll', 'touchstart'];
+    events.forEach((ev) => window.addEventListener(ev, resetIdle, { passive: true }));
+    resetIdle();
+
+    return () => {
+      window.clearTimeout(idleTimer);
+      events.forEach((ev) => window.removeEventListener(ev, resetIdle));
+    };
+  }, [user, activeTab, activePortal]);
+
+  const handleSelectPortal = async (portalId: string) => {
+    try {
+      const res = await api.activatePortal(portalId);
+      setPortalsState(res.state);
+    } catch (err) {
+      showToast('error', (err as Error).message || 'Could not switch portal');
+    }
+  };
+
+  const handleToggleProxyQuick = async () => {
+    if (!user) return;
+    try {
+      const res = await api.updateSettings({ streamProxy: !user.streamProxy });
+      setUser(res.user);
+      showToast(
+        'success',
+        res.user.streamProxy
+          ? 'XOR Stream Proxy enabled.'
+          : 'Switched to Direct 302 CDN mode.'
+      );
+    } catch (err) {
+      showToast('error', (err as Error).message || 'Failed to toggle proxy');
+    }
+  };
+
+  const handleToggleFavorite = useCallback(
+    async (channelId: string) => {
+      if (!activePortal) return;
+      try {
+        const res = await api.toggleFavorite(activePortal.id, channelId);
+        setUser((prev) => (prev ? { ...prev, favorites: res.favorites } : prev));
+      } catch {
+        // ignore
+      }
+    },
+    [activePortal]
+  );
+
+  const handleRecordRecent = useCallback(
+    async (channelId: string) => {
+      if (!activePortal) return;
+      try {
+        const res = await api.recordRecent(activePortal.id, channelId);
+        setUser((prev) =>
+          prev ? { ...prev, recentChannels: res.recentChannels } : prev
+        );
+      } catch {
+        // ignore
+      }
+    },
+    [activePortal]
+  );
+
+  const handleLaunchDemo = async () => {
+    try {
+      const res = await api.connectDemoPortal();
+      setPortalsState(res.state);
+      setActiveTab('tv');
+      showToast(
+        'success',
+        `Demo STB Bouquet ready — ${res.syncedCount} channels synced!`
+      );
+    } catch (err) {
+      showToast('error', (err as Error).message || 'Demo portal launch failed');
+    }
+  };
+
+  const handleResyncActive = async () => {
+    if (!activePortal) return;
+    try {
+      const res = await api.syncPortal(activePortal.id);
+      setPortalsState(res.state);
+      showToast('success', `Synced ${res.count.toLocaleString()} channels!`);
+    } catch (err) {
+      showToast('error', (err as Error).message || 'Channel sync failed');
+    }
+  };
+
+  const handleLogout = async () => {
+    await api.logout().catch(() => {});
+    setUser(null);
+    setExpiredNotice(false);
+    setIsSetupRequired(false);
+  };
+
+  if (booting) {
+    return (
+      <div className="min-h-screen nexus-grid-bg flex flex-col items-center justify-center gap-3">
+        <img src="/logo.png" alt="NexusSTB" className="w-14 h-14 rounded-2xl animate-pulse" />
+        <span className="text-xs font-mono text-sky-400 tracking-widest uppercase">
+          Booting NexusSTB...
+        </span>
+      </div>
+    );
+  }
+
+  if (!user) {
+    return (
+      <AuthScreen
+        isSetup={isSetupRequired}
+        expiredNotice={expiredNotice}
+        onAuthenticated={(authedUser) => {
+          setUser(authedUser);
+          setIsSetupRequired(false);
+          setExpiredNotice(false);
+        }}
+      />
+    );
+  }
+
+  return (
+    <div className="h-screen flex flex-col nexus-grid-bg overflow-hidden">
+      {/* Toast Notification */}
+      {toast && (
+        <div className="fixed top-16 left-1/2 -translate-x-1/2 z-50 max-w-md w-max px-4 py-2.5 rounded-xl bg-slate-900/95 backdrop-blur-md border border-slate-700 shadow-2xl flex items-center gap-2.5 text-xs font-semibold text-white">
+          {toast.type === 'success' ? (
+            <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+          ) : (
+            <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
+          )}
+          <span>{toast.msg}</span>
+        </div>
+      )}
+
+      {/* Top Navigation Bar */}
+      <TopNav
+        activeTab={activeTab}
+        setActiveTab={setActiveTab}
+        portals={portalsState.portals}
+        activePortal={activePortal}
+        onSelectPortal={handleSelectPortal}
+        user={user}
+        onToggleProxy={handleToggleProxyQuick}
+        showRemote={showRemote}
+        onToggleRemote={() => setShowRemote((r) => !r)}
+        onLogout={handleLogout}
+      />
+
+      {/* Main View Content */}
+      {activeTab === 'tv' && (
+        <StbWorkspace
+          activePortal={activePortal}
+          channelStore={channelStore}
+          loadingChannels={loadingChannels}
+          user={user}
+          onToggleFavorite={handleToggleFavorite}
+          onRecordRecent={handleRecordRecent}
+          onLaunchDemo={handleLaunchDemo}
+          onGoToPortals={() => setActiveTab('portals')}
+          onResyncActive={handleResyncActive}
+          remoteActionsRef={remoteActionsRef}
+          isMuted={isMuted}
+          setIsMuted={setIsMuted}
+        />
+      )}
+
+      {activeTab === 'portals' && (
+        <PortalManager
+          portalsState={portalsState}
+          activePortal={activePortal}
+          onStateUpdated={(nextState, openTv) => {
+            setPortalsState(nextState);
+            if (openTv) setActiveTab('tv');
+          }}
+          showToast={showToast}
+        />
+      )}
+
+      {activeTab === 'playlist' && (
+        <PlaylistStudio
+          portalsState={portalsState}
+          activePortal={activePortal}
+          channelStore={channelStore}
+          user={user}
+          onUserUpdated={setUser}
+          onStateUpdated={setPortalsState}
+          showToast={showToast}
+        />
+      )}
+
+      {/* Virtual MAG-STB Remote Overlay */}
+      {showRemote && (
+        <VirtualRemote
+          onClose={() => setShowRemote(false)}
+          onDigit={(d) => {
+            if (activeTab !== 'tv') setActiveTab('tv');
+            remoteActionsRef.current?.digit(d);
+          }}
+          onChannelStep={(delta) => {
+            if (activeTab !== 'tv') setActiveTab('tv');
+            remoteActionsRef.current?.stepChannel(delta);
+          }}
+          onVolumeStep={(delta) => remoteActionsRef.current?.stepVolume(delta)}
+          onToggleMute={() => remoteActionsRef.current?.toggleMute()}
+          isMuted={isMuted}
+          onRecall={() => remoteActionsRef.current?.recall()}
+          onToggleFavorite={() => remoteActionsRef.current?.toggleFavorite()}
+          onToggleInfo={() => remoteActionsRef.current?.toggleInfo()}
+          onReloadStream={() => remoteActionsRef.current?.reload()}
+          onFullscreen={() => remoteActionsRef.current?.fullscreen()}
+          onToggleTheater={() => remoteActionsRef.current?.toggleTheater()}
+        />
+      )}
+    </div>
+  );
+};

@@ -1,0 +1,20 @@
+# Dependencies
+node_modules/
+
+# Build output
+dist/
+build/
+
+# Runtime user secrets & cached Stalker data (never commit MACs, tokens, or passwords!)
+data/*.json
+data/*.tmp
+data/logos_cache/
+!data/.gitkeep
+
+# Logs & OS files
+*.log
+npm-debug.log*
+.DS_Store
+.env
+.env.*
+!.env.example

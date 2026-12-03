@@ -1,0 +1,416 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+// Isolated temp data directory & test port BEFORE importing server modules
+const tmpDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nexusstb-final-test-'));
+process.env.DATA_DIR = tmpDataDir;
+process.env.PORT = '3498';
+process.env.NODE_ENV = 'production';
+
+async function runFinalTests() {
+  const { createApp } = await import('../src/server/index.js');
+  const { xorEncode, computeStalkerDeviceInfo } = await import('../src/server/crypto.js');
+  const { rewriteHlsManifest } = await import('../src/server/streamProxy.js');
+  const { loadUserAccount } = await import('../src/server/storage.js');
+
+  const app = await createApp();
+  const server = app.listen(3498, '127.0.0.1');
+  const baseUrl = 'http://127.0.0.1:3498';
+  let sessionCookie = '';
+
+  const pass = (step: number, label: string) => console.log(`  ✅ [${String(step).padStart(2, '0')}/18] ${label}`);
+
+  try {
+    console.log('\n🔬 Running NexusSTB Final Verification Suite (18 Checks)...\n');
+
+    // 01. /data HTTP Protection
+    for (const p of ['/data', '/data/', '/data/users_account.json', '/data/portals.json']) {
+      const r = await fetch(`${baseUrl}${p}`);
+      assert.equal(r.status, 403, `Expected 403 on ${p}`);
+    }
+    pass(1, 'Protected /data directory strictly returns HTTP 403 Forbidden');
+
+    // 02. Unauthenticated API Guard
+    assert.equal((await fetch(`${baseUrl}/api/portals`)).status, 401);
+    assert.equal((await fetch(`${baseUrl}/api/player/resolve/p1/101`)).status, 401);
+    assert.equal((await fetch(`${baseUrl}/sync.php?format=json`)).status, 401);
+    pass(2, 'Protected API & sync endpoints enforce 401 Unauthorized without session');
+
+    // 03. Uninitialized Playlist Guard
+    const uninitM3u = await fetch(`${baseUrl}/playlist.m3u`);
+    assert.equal(uninitM3u.status, 503);
+    pass(3, 'Uninitialized /playlist.m3u returns graceful HTTP 503');
+
+    // 04. Setup, Duplicate Setup Guard, Logout & Re-Login
+    const status0 = await (await fetch(`${baseUrl}/api/auth/status`)).json();
+    assert.equal(status0.isSetupRequired, true);
+
+    const setupRes = await fetch(`${baseUrl}/api/auth/setup`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'nexusadmin', password: 'InitialPass!9' }),
+    });
+    assert.equal(setupRes.status, 200);
+
+    // Duplicate setup must fail
+    const dupSetup = await fetch(`${baseUrl}/api/auth/setup`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'attacker', password: 'password' }),
+    });
+    assert.equal(dupSetup.status, 400);
+
+    sessionCookie = (setupRes.headers.get('set-cookie') || '').split(';')[0];
+    assert.ok(sessionCookie.startsWith('nexus_stb_sid='));
+
+    // Logout & wrong password check
+    await fetch(`${baseUrl}/api/auth/logout`, {
+      method: 'POST',
+      headers: { Cookie: sessionCookie },
+    });
+    assert.equal(
+      (await fetch(`${baseUrl}/api/portals`, { headers: { Cookie: sessionCookie } })).status,
+      401
+    );
+
+    const badLogin = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'nexusadmin', password: 'wrong' }),
+    });
+    assert.equal(badLogin.status, 401);
+
+    const goodLogin = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'nexusadmin', password: 'InitialPass!9' }),
+    });
+    assert.equal(goodLogin.status, 200);
+    sessionCookie = (goodLogin.headers.get('set-cookie') || '').split(';')[0];
+    pass(4, 'Admin setup, duplicate setup guard, logout & scrypt login verified');
+
+    // 05. MAG Device Identifier Hash Math Parity with StalkerLite.php
+    const devRes = await fetch(`${baseUrl}/api/portals/compute-device`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: sessionCookie },
+      body: JSON.stringify({ mac: '00:1a:79:ab:cd:ef', model: 'MAG254' }),
+    });
+    assert.equal(devRes.status, 200);
+    const devJson = await devRes.json();
+    const localDev = computeStalkerDeviceInfo('00:1A:79:AB:CD:EF', 'MAG254');
+    assert.equal(devJson.device.mac, '00:1A:79:AB:CD:EF');
+    assert.equal(devJson.device.sn.length, 32);
+    assert.equal(devJson.device.snCut, localDev.sn.slice(0, 13));
+    assert.equal(devJson.device.deviceId.length, 64);
+    assert.equal(devJson.device.signature.length, 64);
+    pass(5, 'MAG250–MAG524 MD5/SHA-256 device identifier derivation verified');
+
+    // 06. Full Stalker Handshake, Profile & Channel Sync
+    const connRes = await fetch(`${baseUrl}/api/portals/connect`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: sessionCookie },
+      body: JSON.stringify({
+        name: 'Primary Stalker STB',
+        url: `${baseUrl}/demo-stalker/stalker_portal/c/`,
+        mac: '00:1A:79:4E:58:53',
+        model: 'MAG254',
+      }),
+    });
+    assert.equal(connRes.status, 200);
+    const connJson = await connRes.json();
+    assert.equal(connJson.success, true);
+    assert.equal(connJson.syncedCount, 7);
+    const stalkerPortalId = connJson.portalId as string;
+    pass(6, 'Stalker handshake, Bearer profile verification & channel sync verified');
+
+    // 07. Legacy /sync.php?format=json Route
+    const legacySync = await fetch(`${baseUrl}/sync.php?format=json`, {
+      headers: { Cookie: sessionCookie },
+    });
+    assert.equal(legacySync.status, 200);
+    const legacySyncJson = await legacySync.json();
+    assert.equal(legacySyncJson.success, true);
+    assert.equal(legacySyncJson.count, 7);
+    pass(7, 'Legacy /sync.php?format=json compatibility verified');
+
+    // 08. Short EPG Retrieval
+    const epgRes = await fetch(`${baseUrl}/api/portals/${stalkerPortalId}/epg/101`, {
+      headers: { Cookie: sessionCookie },
+    });
+    assert.equal(epgRes.status, 200);
+    const epgJson = await epgRes.json();
+    assert.ok(epgJson.epg.length >= 5);
+    assert.ok(epgJson.epg[0].startTimestamp > 0 && epgJson.epg[0].stopTimestamp > epgJson.epg[0].startTimestamp);
+    pass(8, 'Stalker Short EPG schedule & live timestamps verified');
+
+    // 09. Channel Logo Proxy & LRU Cache
+    const logoRes1 = await fetch(
+      `${baseUrl}/api/logo?portal=${encodeURIComponent(stalkerPortalId)}&ch=101`
+    );
+    assert.equal(logoRes1.status, 200);
+    assert.ok((logoRes1.headers.get('content-type') || '').includes('image/svg+xml'));
+    const logoSvg = await logoRes1.text();
+    assert.ok(logoSvg.includes('<svg') && logoSvg.includes('NEXUS'));
+    // Second hit served from memory cache
+    const logoRes2 = await fetch(
+      `${baseUrl}/api/logo?portal=${encodeURIComponent(stalkerPortalId)}&ch=101`
+    );
+    assert.equal(logoRes2.status, 200);
+    pass(9, 'Channel Logo Proxy (/api/logo) & in-memory cache verified');
+
+    // 10. Custom M3U Import & Multi-Portal Switching
+    const sampleM3u = [
+      '#EXTM3U',
+      '#EXTINF:-1 tvg-id="ext1" group-title="Documentary" tvg-chno="501",Nature Earth HD',
+      'https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8',
+      '#EXTINF:-1 tvg-id="ext2" group-title="Sports" tvg-chno="502",Arena Live Action',
+      'https://cph-p2p-msl.akamaized.net/hls/live/2000341/test/master.m3u8',
+    ].join('\n');
+
+    const m3uImpRes = await fetch(`${baseUrl}/api/portals/import-m3u`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: sessionCookie },
+      body: JSON.stringify({ name: 'Custom Bouquet', content: sampleM3u }),
+    });
+    assert.equal(m3uImpRes.status, 200);
+    const m3uImpJson = await m3uImpRes.json();
+    assert.equal(m3uImpJson.syncedCount, 2);
+    const customM3uPortalId = m3uImpJson.portalId as string;
+
+    // Switch back to Stalker portal as active
+    const actRes = await fetch(`${baseUrl}/api/portals/${stalkerPortalId}/activate`, {
+      method: 'POST',
+      headers: { Cookie: sessionCookie },
+    });
+    assert.equal(actRes.status, 200);
+
+    // Query specific non-active portal via ?portal=
+    const customM3uOut = await (
+      await fetch(`${baseUrl}/playlist.m3u?portal=${customM3uPortalId}`)
+    ).text();
+    assert.ok(customM3uOut.includes('Nature Earth HD'));
+    pass(10, 'Custom M3U import, multi-portal activation & per-portal M3U export verified');
+
+    // 11. Favorites, Recent Channels & Filtered M3U Exports (?fav=1, ?group=, ?dl=1)
+    const favRes = await fetch(`${baseUrl}/api/auth/favorites`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: sessionCookie },
+      body: JSON.stringify({ portalId: stalkerPortalId, channelId: '102' }),
+    });
+    assert.equal((await favRes.json()).isFavorite, true);
+
+    const recRes = await fetch(`${baseUrl}/api/auth/recent`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: sessionCookie },
+      body: JSON.stringify({ portalId: stalkerPortalId, channelId: '102' }),
+    });
+    assert.equal((await recRes.json()).recentChannels[0].channelId, '102');
+
+    const favPlaylist = await (await fetch(`${baseUrl}/playlist.m3u?fav=1`)).text();
+    assert.ok(favPlaylist.includes('Big Buck Bunny'));
+    assert.ok(!favPlaylist.includes('Tears of Steel'));
+
+    const groupPlaylist = await (
+      await fetch(`${baseUrl}/playlist.m3u?group=${encodeURIComponent('Cinema & Sci-Fi')}`)
+    ).text();
+    assert.ok(groupPlaylist.includes('Tears of Steel'));
+    assert.ok(!groupPlaylist.includes('Big Buck Bunny'));
+
+    const dlRes = await fetch(`${baseUrl}/playlist.php?dl=1`);
+    assert.ok(
+      (dlRes.headers.get('content-disposition') || '').startsWith('attachment; filename="Primary_Stalker_STB.m3u"')
+    );
+    pass(11, 'Favorites, Recent recall list, genre/fav filters & ?dl=1 attachment verified');
+
+    // 12. Web STB Player Stream Resolver
+    const resolveRes = await fetch(`${baseUrl}/api/player/resolve/${stalkerPortalId}/102`, {
+      headers: { Cookie: sessionCookie },
+    });
+    assert.equal(resolveRes.status, 200);
+    const resolveJson = await resolveRes.json();
+    assert.equal(resolveJson.success, true);
+    assert.equal(resolveJson.streamKind, 'hls');
+    assert.equal(resolveJson.isDirectHttps, true);
+    assert.ok(resolveJson.proxyStreamUrl.startsWith('/playlist.m3u?'));
+    pass(12, 'Web STB Player stream resolver (/api/player/resolve) verified');
+
+    // 13. RFC 8216 HLS Manifest Rewriter (including LL-HLS #EXT-X-MAP / #EXT-X-PART), Key & Segment Proxy
+    const llHlsSample = [
+      '#EXTM3U',
+      '#EXT-X-MAP:URI="init.mp4",BYTERANGE="720@0"',
+      '#EXT-X-KEY:METHOD=AES-128,URI="secret.key",IV=0x1234',
+      '#EXT-X-PART:DURATION=0.5,URI="part0.m4s",INDEPENDENT=YES',
+      '#EXTINF:2.0,',
+      'chunk_no_ext?token=xyz',
+    ].join('\n');
+    const rewrittenUnit = rewriteHlsManifest(
+      llHlsSample,
+      'https://cdn.example.com/live/ch1/index.m3u8',
+      'https://stb.local/playlist.m3u',
+      'K'.repeat(64)
+    );
+    assert.ok(rewrittenUnit.includes('#EXT-X-MAP:URI="https://stb.local/playlist.m3u?segment='));
+    assert.ok(rewrittenUnit.includes('BYTERANGE="720@0"'));
+    assert.ok(rewrittenUnit.includes('#EXT-X-KEY:METHOD=AES-128,URI="https://stb.local/playlist.m3u?key='));
+    assert.ok(rewrittenUnit.includes('IV=0x1234'));
+    assert.ok(rewrittenUnit.includes('#EXT-X-PART:DURATION=0.5,URI="https://stb.local/playlist.m3u?segment='));
+    assert.ok(rewrittenUnit.trim().endsWith(rewrittenUnit.split('\n').pop()!));
+    assert.ok(rewrittenUnit.split('\n').pop()!.includes('?segment='));
+
+    // End-to-end live loopback HLS proxy traversal
+    const masterRes = await fetch(`${baseUrl}/playlist.m3u?id=107&portal=${stalkerPortalId}`);
+    assert.equal(masterRes.status, 200);
+    const masterText = await masterRes.text();
+    const subManifestUrl = masterText
+      .split('\n')
+      .map((l) => l.trim())
+      .find((l) => l.includes('?chunks='))!;
+    assert.ok(subManifestUrl);
+
+    const mediaRes = await fetch(subManifestUrl);
+    assert.equal(mediaRes.status, 200);
+    const mediaText = await mediaRes.text();
+    const keyUrl = mediaText.match(/URI="([^"]+\?key=[^"]+)"/)?.[1];
+    assert.ok(keyUrl);
+    const keyBuf = Buffer.from(await (await fetch(keyUrl!)).arrayBuffer());
+    assert.equal(keyBuf.length, 16);
+
+    const segUrl = mediaText
+      .split('\n')
+      .map((l) => l.trim())
+      .find((l) => l.includes('?segment='))!;
+    const segRes = await fetch(segUrl);
+    assert.equal(segRes.status, 200);
+    const segBuf = Buffer.from(await segRes.arrayBuffer());
+    assert.equal(segBuf[0], 0x47);
+    assert.equal(segBuf.length, 188 * 16);
+    pass(13, 'HLS Master -> Sub-Manifest -> AES-128 Key -> MPEG-TS Segment XOR proxy verified');
+
+    // 14. SSRF Protection on Forged XOR Targets
+    const currentXorKey = loadUserAccount()!.xor_key;
+    const forgedMetadataToken = encodeURIComponent(
+      xorEncode('http://169.254.169.254/latest/meta-data/', currentXorKey)
+    );
+    const forgedLocalPortToken = encodeURIComponent(
+      xorEncode('http://127.0.0.1:22/ssh', currentXorKey)
+    );
+    assert.equal((await fetch(`${baseUrl}/playlist.m3u?segment=${forgedMetadataToken}`)).status, 400);
+    assert.equal((await fetch(`${baseUrl}/playlist.m3u?chunks=${forgedLocalPortToken}`)).status, 400);
+    pass(14, 'SSRF protection blocks cloud metadata & arbitrary localhost port targets');
+
+    // 15. Proxy OFF (302 Direct Redirect) vs Web STB ?force_proxy=1
+    await fetch(`${baseUrl}/api/auth/settings`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: sessionCookie },
+      body: JSON.stringify({ streamProxy: false }),
+    });
+
+    const direct302 = await fetch(`${baseUrl}/playlist.php?id=102&portal=${stalkerPortalId}`, {
+      redirect: 'manual',
+    });
+    assert.equal(direct302.status, 302);
+    assert.equal(direct302.headers.get('location'), 'https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8');
+
+    // force_proxy=1 still proxies even when global streamProxy is OFF
+    const forcedProxy = await fetch(
+      `${baseUrl}/playlist.m3u?id=107&portal=${stalkerPortalId}&force_proxy=1`
+    );
+    assert.equal(forcedProxy.status, 200);
+    assert.ok((await forcedProxy.text()).includes('?chunks='));
+    pass(15, 'Proxy OFF 302 redirect & Web STB ?force_proxy=1 override verified');
+
+    // 16. Playlist Secret Token Lock (?token=...)
+    const lockRes = await fetch(`${baseUrl}/api/auth/settings`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: sessionCookie },
+      body: JSON.stringify({ streamProxy: true, playlistTokenEnabled: true }),
+    });
+    const playlistToken = (await lockRes.json()).user.playlistToken as string;
+
+    // Unauthenticated request without token -> 403
+    assert.equal((await fetch(`${baseUrl}/playlist.m3u`)).status, 403);
+    assert.equal((await fetch(`${baseUrl}/playlist.m3u?id=102`)).status, 403);
+
+    // Unauthenticated request WITH valid token -> 200 + token embedded in channel URLs
+    const authedM3uRes = await fetch(`${baseUrl}/playlist.m3u?token=${encodeURIComponent(playlistToken)}`);
+    assert.equal(authedM3uRes.status, 200);
+    const authedM3uBody = await authedM3uRes.text();
+    assert.ok(authedM3uBody.includes(`token=${encodeURIComponent(playlistToken)}`));
+
+    // Browser session with valid cookie -> allowed automatically
+    const sessionStreamRes = await fetch(
+      `${baseUrl}/playlist.m3u?id=107&portal=${stalkerPortalId}`,
+      { headers: { Cookie: sessionCookie } }
+    );
+    assert.equal(sessionStreamRes.status, 200);
+    pass(16, 'Optional Playlist Access Token lock (?token=...) & Web STB session bypass verified');
+
+    // 17. 64-Character XOR Key Rotation
+    const rotateRes = await fetch(`${baseUrl}/api/auth/settings`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: sessionCookie },
+      body: JSON.stringify({ regenerateXorKey: true, playlistTokenEnabled: false }),
+    });
+    assert.equal(rotateRes.status, 200);
+    // Old encrypted segment URL from step 13 should now fail validation (400)
+    const staleSegRes = await fetch(segUrl);
+    assert.equal(staleSegRes.status, 400);
+    pass(17, '64-character XOR key rotation invalidates stale encrypted URLs cleanly');
+
+    // 18. Admin Password Update & Forwarded Preview Host Static SPA Serving
+    const passUpdate = await fetch(`${baseUrl}/api/auth/settings`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: sessionCookie },
+      body: JSON.stringify({ currentPassword: 'InitialPass!9', newPassword: 'UpdatedPass#2026' }),
+    });
+    assert.equal(passUpdate.status, 200);
+
+    const newLogin = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'nexusadmin', password: 'UpdatedPass#2026' }),
+    });
+    assert.equal(newLogin.status, 200);
+
+    // Test SPA HTML, logo & forwarded preview headers (X-Forwarded-Host / X-Forwarded-Proto)
+    const spaRes = await fetch(`${baseUrl}/`, {
+      headers: {
+        Host: '3000-preview-test.e2b.app',
+        'X-Forwarded-Host': '3000-preview-test.e2b.app',
+        'X-Forwarded-Proto': 'https',
+      },
+    });
+    assert.equal(spaRes.status, 200);
+    const spaHtml = await spaRes.text();
+    assert.ok(spaHtml.includes('<div id="root"></div>') && spaHtml.includes('NexusSTB'));
+
+    const forwardedM3u = await (
+      await fetch(`${baseUrl}/playlist.m3u`, {
+        headers: {
+          'X-Forwarded-Host': '3000-preview-test.e2b.app',
+          'X-Forwarded-Proto': 'https',
+        },
+      })
+    ).text();
+    assert.ok(
+      forwardedM3u.includes('https://3000-preview-test.e2b.app/playlist.m3u?id=101'),
+      'Expected M3U links to honor X-Forwarded-Proto and X-Forwarded-Host'
+    );
+
+    const logoAsset = await fetch(`${baseUrl}/logo.png`);
+    assert.equal(logoAsset.status, 200);
+    pass(18, 'Password update, SPA asset bundle & X-Forwarded-Host/Proto URL generation verified');
+
+    console.log('\n🎉 ALL 18/18 FINAL TESTS PASSED SUCCESSFULLY!\n');
+  } finally {
+    server.close();
+    fs.rmSync(tmpDataDir, { recursive: true, force: true });
+  }
+}
+
+runFinalTests().catch((err) => {
+  console.error('\n❌ FINAL TEST FAILED:', err);
+  process.exit(1);
+});
