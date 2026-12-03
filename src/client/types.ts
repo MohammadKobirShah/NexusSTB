@@ -118,3 +118,5 @@ export interface ResolvedStreamInfo {
 }
 
 export type ActiveTab = 'tv' | 'portals' | 'playlist';
+
+export type AspectRatioMode = 'contain' | 'fill' | 'cover' | '4:3';

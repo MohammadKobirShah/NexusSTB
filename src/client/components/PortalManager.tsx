@@ -240,7 +240,7 @@ export const PortalManager: React.FC<PortalManagerProps> = ({
   };
 
   return (
-    <div className="flex-1 overflow-y-auto p-4 sm:p-6">
+    <div className="flex-1 overflow-y-auto p-4 sm:p-6 pb-24 md:pb-8">
       <div className="max-w-5xl mx-auto space-y-6">
         {/* Demo Quick-Start Banner */}
         <div className="rounded-2xl bg-gradient-to-r from-sky-500/15 via-indigo-500/15 to-purple-500/15 border border-sky-500/30 p-4 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">

@@ -13,9 +13,13 @@ import {
   Check,
   ExternalLink,
   RefreshCw,
+  ArrowUpDown,
+  PanelLeft,
+  MonitorPlay,
 } from 'lucide-react';
 import { api } from '../api';
 import type {
+  AspectRatioMode,
   ChannelItem,
   ChannelStore,
   EpgEntry,
@@ -23,12 +27,19 @@ import type {
   UserState,
 } from '../types';
 import { VideoPlayer, type PlayerTelemetry } from './VideoPlayer';
+import { TvGuideOverlay } from './TvGuideOverlay';
+
+const ASPECT_MODES: AspectRatioMode[] = ['contain', 'fill', 'cover', '4:3'];
 
 interface StbWorkspaceProps {
   activePortal: PortalConfig | null;
   channelStore: ChannelStore | null;
   loadingChannels: boolean;
   user: UserState;
+  isBackgroundTab: boolean;
+  onReturnToTvTab: () => void;
+  isTvMode: boolean;
+  setIsTvMode: React.Dispatch<React.SetStateAction<boolean>>;
   onToggleFavorite: (channelId: string) => void;
   onRecordRecent: (channelId: string) => void;
   onLaunchDemo: () => Promise<void>;
@@ -42,6 +53,8 @@ interface StbWorkspaceProps {
     recall: () => void;
     toggleFavorite: () => void;
     toggleInfo: () => void;
+    toggleGuide: () => void;
+    cycleAspect: () => void;
     reload: () => void;
     fullscreen: () => void;
     toggleTheater: () => void;
@@ -55,6 +68,10 @@ export const StbWorkspace: React.FC<StbWorkspaceProps> = ({
   channelStore,
   loadingChannels,
   user,
+  isBackgroundTab,
+  onReturnToTvTab,
+  isTvMode,
+  setIsTvMode,
   onToggleFavorite,
   onRecordRecent,
   onLaunchDemo,
@@ -66,13 +83,22 @@ export const StbWorkspace: React.FC<StbWorkspaceProps> = ({
 }) => {
   const [selectedCategory, setSelectedCategory] = useState<string>('__ALL__');
   const [searchQuery, setSearchQuery] = useState('');
+  const [sortBy, setSortBy] = useState<'number' | 'name' | 'fav'>('number');
   const [visibleLimit, setVisibleLimit] = useState(120);
   const [selectedChannelId, setSelectedChannelId] = useState<string | null>(null);
   const [previousChannelId, setPreviousChannelId] = useState<string | null>(null);
+  const [miniDismissed, setMiniDismissed] = useState(false);
+
   const [epg, setEpg] = useState<EpgEntry[]>([]);
-  const [bottomPanel, setBottomPanel] = useState<'epg' | 'diagnostics'>('epg');
+  const [mobileSubTab, setMobileSubTab] = useState<'channels' | 'epg' | 'info'>('channels');
+  const [desktopBottomTab, setDesktopBottomTab] = useState<'epg' | 'diagnostics' | 'closed'>('epg');
+  const [showBouquetRailDesktop, setShowBouquetRailDesktop] = useState(true);
   const [theaterMode, setTheaterMode] = useState(false);
+  const [guideOverlayOpen, setGuideOverlayOpen] = useState(false);
+
   const [volume, setVolume] = useState(0.85);
+  const [aspectRatio, setAspectRatio] = useState<AspectRatioMode>('contain');
+  const [hudMessage, setHudMessage] = useState<string | null>(null);
   const [numericBuffer, setNumericBuffer] = useState('');
   const [osdTrigger, setOsdTrigger] = useState(0);
   const [reloadTrigger, setReloadTrigger] = useState(0);
@@ -82,6 +108,27 @@ export const StbWorkspace: React.FC<StbWorkspaceProps> = ({
 
   const fullscreenContainerRef = useRef<HTMLDivElement | null>(null);
   const numericTimerRef = useRef<number | null>(null);
+  const hudTimerRef = useRef<number | null>(null);
+
+  const flashHud = useCallback((msg: string) => {
+    setHudMessage(msg);
+    if (hudTimerRef.current) window.clearTimeout(hudTimerRef.current);
+    hudTimerRef.current = window.setTimeout(() => setHudMessage(null), 1500);
+  }, []);
+
+  const cycleAspectRatio = useCallback(() => {
+    setAspectRatio((curr) => {
+      const next = ASPECT_MODES[(ASPECT_MODES.indexOf(curr) + 1) % ASPECT_MODES.length];
+      const labels: Record<AspectRatioMode, string> = {
+        contain: 'Aspect: Fit (Original)',
+        fill: 'Aspect: 16:9 Stretch',
+        cover: 'Aspect: Zoom Fill',
+        '4:3': 'Aspect: 4:3 Classic',
+      };
+      flashHud(labels[next]);
+      return next;
+    });
+  }, [flashHud]);
 
   const channels = channelStore?.channels || [];
   const favSet = useMemo(
@@ -96,7 +143,7 @@ export const StbWorkspace: React.FC<StbWorkspaceProps> = ({
       .map((r) => r.channelId);
   }, [activePortal, user.recentChannels]);
 
-  // Select first channel automatically when portal channels load
+  // Select initial channel when portal channels load
   useEffect(() => {
     if (channels.length === 0) {
       setSelectedChannelId(null);
@@ -107,10 +154,18 @@ export const StbWorkspace: React.FC<StbWorkspaceProps> = ({
         recentIdsForPortal.find((id) => channels.some((c) => c.id === id)) ||
         channels[0].id;
       setSelectedChannelId(initial);
+      setMiniDismissed(false);
     }
   }, [activePortal?.id, channels, selectedChannelId, recentIdsForPortal]);
 
-  // Filtered channels based on category & instant search
+  // Re-enable mini-player whenever user returns to TV tab
+  useEffect(() => {
+    if (!isBackgroundTab) {
+      setMiniDismissed(false);
+    }
+  }, [isBackgroundTab]);
+
+  // Filtered & Sorted Channels
   const filteredChannels = useMemo(() => {
     let base: ChannelItem[] = channels;
 
@@ -124,20 +179,36 @@ export const StbWorkspace: React.FC<StbWorkspaceProps> = ({
     }
 
     const q = searchQuery.trim().toLowerCase();
-    if (!q) return base;
+    if (q) {
+      const cleanNum = q.replace(/^#/, '');
+      base = base.filter(
+        (c) =>
+          c.name.toLowerCase().includes(q) ||
+          String(c.number) === cleanNum ||
+          c.genre_name.toLowerCase().includes(q)
+      );
+    }
 
-    const cleanNum = q.replace(/^#/, '');
-    return base.filter(
-      (c) =>
-        c.name.toLowerCase().includes(q) ||
-        String(c.number) === cleanNum ||
-        c.genre_name.toLowerCase().includes(q)
-    );
-  }, [channels, selectedCategory, searchQuery, favSet, recentIdsForPortal]);
+    if (selectedCategory === '__RECENT__') return base;
+
+    const copy = [...base];
+    if (sortBy === 'name') {
+      copy.sort((a, b) => a.name.localeCompare(b.name));
+    } else if (sortBy === 'fav') {
+      copy.sort((a, b) => {
+        const af = favSet.has(a.id) ? 0 : 1;
+        const bf = favSet.has(b.id) ? 0 : 1;
+        return af - bf || a.number - b.number;
+      });
+    } else {
+      copy.sort((a, b) => a.number - b.number);
+    }
+    return copy;
+  }, [channels, selectedCategory, searchQuery, sortBy, favSet, recentIdsForPortal]);
 
   useEffect(() => {
     setVisibleLimit(120);
-  }, [selectedCategory, searchQuery, activePortal?.id]);
+  }, [selectedCategory, searchQuery, sortBy, activePortal?.id]);
 
   const activeChannel = useMemo(
     () => channels.find((c) => c.id === selectedChannelId) || null,
@@ -146,6 +217,7 @@ export const StbWorkspace: React.FC<StbWorkspaceProps> = ({
 
   const selectChannel = useCallback(
     (ch: ChannelItem) => {
+      setMiniDismissed(false);
       setSelectedChannelId((prev) => {
         if (prev && prev !== ch.id) {
           setPreviousChannelId(prev);
@@ -177,7 +249,6 @@ export const StbWorkspace: React.FC<StbWorkspaceProps> = ({
     };
   }, [activePortal?.id, activeChannel?.id]);
 
-  // Listen for custom reload stream events from VideoPlayer
   useEffect(() => {
     const onReload = () => setReloadTrigger((v) => v + 1);
     window.addEventListener('nexus-reload-stream', onReload);
@@ -189,8 +260,7 @@ export const StbWorkspace: React.FC<StbWorkspaceProps> = ({
       const list = filteredChannels.length > 0 ? filteredChannels : channels;
       if (list.length === 0) return;
       const idx = list.findIndex((c) => c.id === selectedChannelId);
-      const nextIdx =
-        idx < 0 ? 0 : (idx + delta + list.length) % list.length;
+      const nextIdx = idx < 0 ? 0 : (idx + delta + list.length) % list.length;
       selectChannel(list[nextIdx]);
     },
     [filteredChannels, channels, selectedChannelId, selectChannel]
@@ -224,7 +294,7 @@ export const StbWorkspace: React.FC<StbWorkspaceProps> = ({
     [channels, selectChannel]
   );
 
-  // Expose remote actions to App/VirtualRemote
+  // Expose remote actions to App & VirtualRemote
   useEffect(() => {
     remoteActionsRef.current = {
       digit: pushDigit,
@@ -239,6 +309,13 @@ export const StbWorkspace: React.FC<StbWorkspaceProps> = ({
         if (activeChannel) onToggleFavorite(activeChannel.id);
       },
       toggleInfo: () => setOsdTrigger((n) => n + 1),
+      toggleGuide: () => {
+        if (!isTvMode && !document.fullscreenElement) {
+          setIsTvMode(true);
+        }
+        setGuideOverlayOpen((o) => !o);
+      },
+      cycleAspect: cycleAspectRatio,
       reload: () => setReloadTrigger((n) => n + 1),
       fullscreen: () => {
         const el = fullscreenContainerRef.current;
@@ -259,10 +336,16 @@ export const StbWorkspace: React.FC<StbWorkspaceProps> = ({
     activeChannel,
     onToggleFavorite,
     setIsMuted,
+    isTvMode,
+    setIsTvMode,
+    cycleAspectRatio,
   ]);
 
-  // Global STB Keyboard Shortcuts while on Live TV tab
+  // Global PC + Smart TV Remote Keyboard Handler (active when on Live TV or in TV Mode)
   useEffect(() => {
+    if (isBackgroundTab && !isTvMode) return;
+    if (guideOverlayOpen) return; // TvGuideOverlay handles its own D-Pad events when open!
+
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
       if (
@@ -280,31 +363,83 @@ export const StbWorkspace: React.FC<StbWorkspaceProps> = ({
         return;
       }
 
-      if (e.key === 'Enter' && numericBuffer) {
-        e.preventDefault();
-        if (numericTimerRef.current) window.clearTimeout(numericTimerRef.current);
-        const targetNum = Number(numericBuffer);
-        const match =
-          channels.find((c) => c.number === targetNum) || channels[targetNum - 1];
-        if (match) selectChannel(match);
-        setNumericBuffer('');
-        return;
+      if (e.key === 'Enter') {
+        if (numericBuffer) {
+          e.preventDefault();
+          if (numericTimerRef.current) window.clearTimeout(numericTimerRef.current);
+          const targetNum = Number(numericBuffer);
+          const match =
+            channels.find((c) => c.number === targetNum) || channels[targetNum - 1];
+          if (match) selectChannel(match);
+          setNumericBuffer('');
+          return;
+        }
+        // In Smart TV Mode or Fullscreen, pressing OK / Enter opens the Live TV Guide Overlay!
+        if (isTvMode || document.fullscreenElement) {
+          e.preventDefault();
+          setGuideOverlayOpen(true);
+          return;
+        }
       }
 
       switch (e.key) {
         case 'ArrowUp':
         case 'PageUp':
+        case 'ChannelUp':
           e.preventDefault();
           stepChannel(-1);
           break;
         case 'ArrowDown':
         case 'PageDown':
+        case 'ChannelDown':
           e.preventDefault();
           stepChannel(1);
+          break;
+        case 'ArrowLeft':
+          if (isTvMode || document.fullscreenElement) {
+            e.preventDefault();
+            setIsMuted(false);
+            setVolume((v) => Math.max(0, Math.min(1, Number((v - 0.05).toFixed(2)))));
+          }
+          break;
+        case 'ArrowRight':
+          if (isTvMode || document.fullscreenElement) {
+            e.preventDefault();
+            setIsMuted(false);
+            setVolume((v) => Math.max(0, Math.min(1, Number((v + 0.05).toFixed(2)))));
+          }
+          break;
+        case 'g':
+        case 'G':
+          e.preventDefault();
+          if (!isTvMode && !document.fullscreenElement) {
+            setIsTvMode(true);
+          }
+          setGuideOverlayOpen((o) => !o);
+          break;
+        case 'Escape':
+        case 'BrowserBack':
+        case 'GoBack':
+          if (isTvMode && !document.fullscreenElement) {
+            e.preventDefault();
+            setIsTvMode(false);
+          }
           break;
         case 'Backspace':
           e.preventDefault();
           recallLastChannel();
+          break;
+        case 'a':
+        case 'A':
+          e.preventDefault();
+          cycleAspectRatio();
+          break;
+        case 't':
+        case 'T':
+          if (!isTvMode && !document.fullscreenElement) {
+            e.preventDefault();
+            setTheaterMode((v) => !v);
+          }
           break;
         case 'm':
         case 'M':
@@ -325,6 +460,7 @@ export const StbWorkspace: React.FC<StbWorkspaceProps> = ({
           break;
         case 'i':
         case 'I':
+        case 'Info':
           e.preventDefault();
           setOsdTrigger((n) => n + 1);
           break;
@@ -341,33 +477,75 @@ export const StbWorkspace: React.FC<StbWorkspaceProps> = ({
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
+    isBackgroundTab,
+    isTvMode,
+    setIsTvMode,
+    guideOverlayOpen,
     pushDigit,
     numericBuffer,
     channels,
     selectChannel,
     stepChannel,
     recallLastChannel,
+    cycleAspectRatio,
     activeChannel,
     onToggleFavorite,
     remoteActionsRef,
     setIsMuted,
   ]);
 
+  // If user is on Portals or M3U tab, render ONLY the persistent Floating Mini-Player!
+  if (isBackgroundTab) {
+    if (!activePortal || !activeChannel || miniDismissed) return null;
+    return (
+      <VideoPlayer
+        portalId={activePortal.id}
+        channel={activeChannel}
+        epg={epg}
+        isFavorite={favSet.has(activeChannel.id)}
+        onToggleFavorite={() => onToggleFavorite(activeChannel.id)}
+        onPrevChannel={() => stepChannel(-1)}
+        onNextChannel={() => stepChannel(1)}
+        onRecallChannel={recallLastChannel}
+        numericBuffer=""
+        theaterMode={false}
+        onToggleTheater={() => {}}
+        isTvMode={false}
+        onExitTvMode={() => {}}
+        onOpenGuideOverlay={() => {}}
+        isGuideOverlayOpen={false}
+        miniMode={true}
+        onExpandFromMini={onReturnToTvTab}
+        onCloseMini={() => setMiniDismissed(true)}
+        volume={volume}
+        onVolumeChange={setVolume}
+        isMuted={isMuted}
+        onToggleMute={() => setIsMuted((m) => !m)}
+        aspectRatio={aspectRatio}
+        onCycleAspectRatio={cycleAspectRatio}
+        osdTrigger={osdTrigger}
+        reloadTrigger={reloadTrigger}
+        hudMessage={null}
+        fullscreenContainerRef={fullscreenContainerRef}
+      />
+    );
+  }
+
   // Empty State when no portal is connected yet
   if (!activePortal) {
     return (
-      <div className="flex-1 flex items-center justify-center p-6">
-        <div className="max-w-xl w-full rounded-3xl bg-slate-900/90 border border-slate-800 p-8 text-center shadow-2xl">
+      <div className="flex-1 flex items-center justify-center p-4 sm:p-6 overflow-y-auto">
+        <div className="max-w-xl w-full rounded-3xl bg-slate-900/90 border border-slate-800 p-6 sm:p-8 text-center shadow-2xl">
           <div className="w-16 h-16 rounded-2xl bg-gradient-to-br from-sky-500/20 to-indigo-500/20 border border-sky-500/30 flex items-center justify-center mx-auto mb-5">
             <Tv className="w-8 h-8 text-sky-400" />
           </div>
-          <h2 className="text-xl font-bold text-white mb-2">
+          <h2 className="text-lg sm:text-xl font-bold text-white mb-2">
             Welcome to NexusSTB Live TV
           </h2>
-          <p className="text-sm text-slate-400 leading-relaxed mb-6">
-            Connect any MAG / Ministra Stalker Portal (MAC &amp; URL) or import an M3U
-            playlist to watch live channels with EPG, OSD zapping, and XOR stream
-            proxying — or launch the built-in Demo STB Bouquet instantly.
+          <p className="text-xs sm:text-sm text-slate-400 leading-relaxed mb-6">
+            Adaptive Live TV Player optimized for <strong>Mobile Touch</strong>,{' '}
+            <strong>Smart TV D-Pad</strong>, and <strong>PC Workstation</strong>. Connect
+            your Stalker Portal or launch the built-in Demo STB Bouquet instantly.
           </p>
 
           <div className="flex flex-col sm:flex-row items-center justify-center gap-3">
@@ -382,7 +560,7 @@ export const StbWorkspace: React.FC<StbWorkspaceProps> = ({
                   setDemoLoading(false);
                 }
               }}
-              className="w-full sm:w-auto px-5 py-2.5 rounded-xl bg-gradient-to-r from-sky-500 to-indigo-600 hover:from-sky-400 hover:to-indigo-500 text-white font-semibold text-sm shadow-lg shadow-sky-500/25 flex items-center justify-center gap-2 cursor-pointer transition"
+              className="w-full sm:w-auto px-5 py-3 rounded-xl bg-gradient-to-r from-sky-500 to-indigo-600 hover:from-sky-400 hover:to-indigo-500 text-white font-bold text-sm shadow-lg shadow-sky-500/25 flex items-center justify-center gap-2 cursor-pointer transition"
             >
               {demoLoading ? (
                 <span className="w-4 h-4 border-2 border-white/30 border-t-white rounded-full animate-spin" />
@@ -395,7 +573,7 @@ export const StbWorkspace: React.FC<StbWorkspaceProps> = ({
             <button
               type="button"
               onClick={onGoToPortals}
-              className="w-full sm:w-auto px-5 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-100 border border-slate-700 font-semibold text-sm flex items-center justify-center gap-2 cursor-pointer transition"
+              className="w-full sm:w-auto px-5 py-3 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-100 border border-slate-700 font-semibold text-sm flex items-center justify-center gap-2 cursor-pointer transition"
             >
               <Plug className="w-4 h-4 text-sky-400" />
               <span>Connect Stalker Portal</span>
@@ -410,109 +588,586 @@ export const StbWorkspace: React.FC<StbWorkspaceProps> = ({
     ? `${window.location.origin}/playlist.m3u?id=${encodeURIComponent(activeChannel.id)}&portal=${encodeURIComponent(activePortal.id)}`
     : '';
 
+  const mobileCategoryPills = [
+    { key: '__ALL__', label: `All (${channels.length})` },
+    { key: '__FAV__', label: `★ Favs (${favSet.size})` },
+    { key: '__RECENT__', label: `↺ Recent (${recentIdsForPortal.length})` },
+    ...(channelStore?.genres || []).map((g) => ({
+      key: g.name,
+      label: `${g.name} (${g.count})`,
+    })),
+  ];
+
+  // ─── Adaptive 3-Form-Factor Layout ──────────────────────────────────────────
+  // Mobile (< lg): flex-col -> Sticky Video at TOP, Swipeable Chips + Channels BELOW!
+  // Desktop (>= lg): lg:flex-row-reverse -> Video Stage on RIGHT, Bouquet/Channel Dock on LEFT!
+  // Smart TV Mode (isTvMode): fixed inset-0 full-bleed 10-foot leanback mode with TvGuideOverlay!
   return (
-    <div className="flex-1 flex flex-col lg:flex-row min-h-0 overflow-hidden">
-      {/* Left Sidebars (Bouquet Categories + Channel List) */}
-      {!theaterMode && (
-        <div className="w-full lg:w-[460px] xl:w-[500px] shrink-0 flex border-b lg:border-b-0 lg:border-r border-slate-800/90 bg-slate-950/65 max-h-[44vh] lg:max-h-none min-h-0">
-          {/* Column 1: Bouquet / Genre Rail */}
-          <aside className="w-40 sm:w-44 shrink-0 border-r border-slate-800/80 flex flex-col min-h-0 bg-slate-950/80">
-            <div className="px-3 py-2.5 border-b border-slate-800/80 text-[11px] font-bold uppercase tracking-wider text-slate-400 flex items-center gap-1.5">
-              <Layers className="w-3.5 h-3.5 text-sky-400" />
-              <span>Bouquets</span>
-            </div>
+    <div
+      className={
+        isTvMode
+          ? 'fixed inset-0 z-50 bg-black flex flex-col overflow-hidden'
+          : 'flex-1 flex flex-col lg:flex-row-reverse min-h-0 overflow-hidden'
+      }
+    >
+      {/* ── STAGE 1: Video Player + Fullscreen/SmartTV Guide Overlay + Desktop EPG Dock ── */}
+      <main
+        className={
+          isTvMode
+            ? 'w-full h-full flex-1 min-h-0 relative'
+            : 'w-full shrink-0 lg:shrink lg:flex-1 flex flex-col min-w-0 lg:min-h-0 lg:p-3 xl:p-4 lg:gap-3 lg:overflow-hidden'
+        }
+      >
+        {/* Fullscreen Container wraps BOTH VideoPlayer AND TvGuideOverlay so Guide works inside Fullscreen! */}
+        <div
+          ref={fullscreenContainerRef}
+          className={`relative w-full ${
+            isTvMode
+              ? 'h-full flex-1'
+              : 'lg:flex-1 lg:min-h-0 flex items-center justify-center'
+          }`}
+        >
+          <VideoPlayer
+            portalId={activePortal.id}
+            channel={activeChannel}
+            epg={epg}
+            isFavorite={activeChannel ? favSet.has(activeChannel.id) : false}
+            onToggleFavorite={() => {
+              if (activeChannel) onToggleFavorite(activeChannel.id);
+            }}
+            onPrevChannel={() => stepChannel(-1)}
+            onNextChannel={() => stepChannel(1)}
+            onRecallChannel={recallLastChannel}
+            numericBuffer={numericBuffer}
+            theaterMode={theaterMode}
+            onToggleTheater={() => setTheaterMode((v) => !v)}
+            isTvMode={isTvMode}
+            onExitTvMode={() => {
+              setGuideOverlayOpen(false);
+              setIsTvMode(false);
+            }}
+            onOpenGuideOverlay={() => setGuideOverlayOpen(true)}
+            isGuideOverlayOpen={guideOverlayOpen}
+            volume={volume}
+            onVolumeChange={(v) => {
+              setIsMuted(false);
+              setVolume(v);
+            }}
+            isMuted={isMuted}
+            onToggleMute={() => setIsMuted((m) => !m)}
+            aspectRatio={aspectRatio}
+            onCycleAspectRatio={cycleAspectRatio}
+            osdTrigger={osdTrigger}
+            reloadTrigger={reloadTrigger}
+            hudMessage={hudMessage}
+            fullscreenContainerRef={fullscreenContainerRef}
+            onTelemetryChange={setTelemetry}
+          />
 
-            <div className="flex-1 overflow-y-auto p-1.5 space-y-0.5">
-              <button
-                type="button"
-                onClick={() => setSelectedCategory('__ALL__')}
-                className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg text-xs font-medium transition cursor-pointer ${
-                  selectedCategory === '__ALL__'
-                    ? 'bg-sky-500/15 text-sky-300 border border-sky-500/30 font-semibold'
-                    : 'text-slate-300 hover:bg-slate-900'
-                }`}
-              >
-                <span className="truncate">All Channels</span>
-                <span className="text-[10px] font-mono text-slate-400">
-                  {channels.length}
-                </span>
-              </button>
+          {/* Translucent 10-Foot Smart TV & Fullscreen Live Guide Overlay */}
+          <TvGuideOverlay
+            open={guideOverlayOpen}
+            onClose={() => setGuideOverlayOpen(false)}
+            portalId={activePortal.id}
+            portalName={activePortal.name}
+            channels={channels}
+            genres={channelStore?.genres || []}
+            favSet={favSet}
+            recentIds={recentIdsForPortal}
+            selectedCategory={selectedCategory}
+            onSelectCategory={setSelectedCategory}
+            selectedChannelId={selectedChannelId}
+            onSelectChannel={(ch) => {
+              selectChannel(ch);
+            }}
+            onToggleFavorite={onToggleFavorite}
+          />
+        </div>
 
-              <button
-                type="button"
-                onClick={() => setSelectedCategory('__FAV__')}
-                className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg text-xs font-medium transition cursor-pointer ${
-                  selectedCategory === '__FAV__'
-                    ? 'bg-amber-500/15 text-amber-300 border border-amber-500/30 font-semibold'
-                    : 'text-slate-300 hover:bg-slate-900'
-                }`}
-              >
-                <span className="flex items-center gap-1.5 truncate">
-                  <Star className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-                  Favorites
-                </span>
-                <span className="text-[10px] font-mono text-slate-400">
-                  {favSet.size}
-                </span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setSelectedCategory('__RECENT__')}
-                className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg text-xs font-medium transition cursor-pointer ${
-                  selectedCategory === '__RECENT__'
-                    ? 'bg-indigo-500/15 text-indigo-300 border border-indigo-500/30 font-semibold'
-                    : 'text-slate-300 hover:bg-slate-900'
-                }`}
-              >
-                <span className="flex items-center gap-1.5 truncate">
-                  <History className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
-                  Recent
-                </span>
-                <span className="text-[10px] font-mono text-slate-400">
-                  {recentIdsForPortal.length}
-                </span>
-              </button>
-
-              <div className="my-1.5 border-t border-slate-800/80" />
-
-              {(channelStore?.genres || []).map((g) => (
+        {/* Desktop Compact Bottom EPG & Stream Bar (Zero page scroll!) */}
+        {!isTvMode && activeChannel && (
+          <div className="hidden lg:flex flex-col shrink-0 rounded-2xl bg-slate-900/85 border border-slate-800/90 overflow-hidden">
+            <div className="px-3.5 py-2 bg-slate-950/65 flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5">
                 <button
-                  key={g.name}
                   type="button"
-                  onClick={() => setSelectedCategory(g.name)}
-                  className={`w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg text-xs transition cursor-pointer ${
-                    selectedCategory === g.name
-                      ? 'bg-sky-500/15 text-sky-300 border border-sky-500/30 font-semibold'
-                      : 'text-slate-400 hover:text-slate-200 hover:bg-slate-900'
+                  onClick={() =>
+                    setDesktopBottomTab((t) => (t === 'epg' ? 'closed' : 'epg'))
+                  }
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-semibold transition cursor-pointer ${
+                    desktopBottomTab === 'epg'
+                      ? 'bg-sky-500/15 text-sky-300 border border-sky-500/30'
+                      : 'text-slate-400 hover:text-slate-200'
                   }`}
                 >
-                  <span className="truncate text-left">{g.name}</span>
-                  <span className="text-[10px] font-mono text-slate-500 shrink-0">
-                    {g.count}
+                  <CalendarClock className="w-3.5 h-3.5" />
+                  <span>Live EPG</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() =>
+                    setDesktopBottomTab((t) =>
+                      t === 'diagnostics' ? 'closed' : 'diagnostics'
+                    )
+                  }
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-semibold transition cursor-pointer ${
+                    desktopBottomTab === 'diagnostics'
+                      ? 'bg-indigo-500/15 text-indigo-300 border border-indigo-500/30'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  <Activity className="w-3.5 h-3.5" />
+                  <span>Stream Info &amp; Hotkeys</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIsTvMode(true);
+                    setGuideOverlayOpen(true);
+                  }}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-semibold text-slate-300 hover:bg-slate-800 transition cursor-pointer"
+                >
+                  <MonitorPlay className="w-3.5 h-3.5 text-sky-400" />
+                  <span>Leanback Guide (G)</span>
+                </button>
+              </div>
+
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    navigator.clipboard?.writeText(m3uStreamDirectLink);
+                    setCopiedStream(true);
+                    setTimeout(() => setCopiedStream(false), 1800);
+                  }}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700/80 text-[11px] font-medium text-slate-300 cursor-pointer"
+                >
+                  {copiedStream ? (
+                    <>
+                      <Check className="w-3 h-3 text-emerald-400" />
+                      <span className="text-emerald-300">Copied</span>
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="w-3 h-3 text-sky-400" />
+                      <span>Copy Stream URL</span>
+                    </>
+                  )}
+                </button>
+
+                <a
+                  href={`vlc://${m3uStreamDirectLink}`}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-500/10 hover:bg-amber-500/20 border border-amber-500/30 text-[11px] font-semibold text-amber-300"
+                  title="Open stream in VLC Media Player"
+                >
+                  <ExternalLink className="w-3 h-3" />
+                  <span>VLC</span>
+                </a>
+              </div>
+            </div>
+
+            {desktopBottomTab === 'epg' && (
+              <div className="px-3.5 py-2.5 border-t border-slate-800/80 overflow-x-auto">
+                {epg.length === 0 ? (
+                  <p className="text-xs text-slate-400">
+                    No EPG schedule reported for{' '}
+                    <strong className="text-slate-200">{activeChannel.name}</strong>.
+                  </p>
+                ) : (
+                  <div className="flex gap-2.5 min-w-max">
+                    {epg.slice(0, 5).map((prog, idx) => (
+                      <div
+                        key={prog.id}
+                        className={`w-64 p-2.5 rounded-xl border shrink-0 ${
+                          idx === 0
+                            ? 'bg-sky-500/10 border-sky-500/30'
+                            : 'bg-slate-950/60 border-slate-800/80'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between gap-2 mb-0.5">
+                          <span className="text-[10px] font-mono text-sky-400 font-semibold">
+                            {prog.time} {prog.timeTo ? `– ${prog.timeTo}` : ''}
+                          </span>
+                          {idx === 0 && (
+                            <span className="text-[9px] font-bold uppercase px-1.5 py-0.2 rounded bg-emerald-500/20 text-emerald-300">
+                              LIVE
+                            </span>
+                          )}
+                        </div>
+                        <h4 className="text-xs font-bold text-slate-100 truncate">
+                          {prog.name}
+                        </h4>
+                        {prog.descr && (
+                          <p className="text-[11px] text-slate-400 mt-0.5 line-clamp-1">
+                            {prog.descr}
+                          </p>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {desktopBottomTab === 'diagnostics' && (
+              <div className="px-3.5 py-2.5 border-t border-slate-800/80 flex items-center justify-between gap-4 flex-wrap text-xs">
+                <div className="flex items-center gap-4">
+                  <span>
+                    <span className="text-slate-500">Engine:</span>{' '}
+                    <strong className="font-mono text-sky-300">
+                      {telemetry?.engine || 'Auto'}
+                    </strong>
+                  </span>
+                  <span>
+                    <span className="text-slate-500">Delivery:</span>{' '}
+                    <strong className="font-mono text-indigo-300">
+                      {telemetry?.deliveryMode || 'XOR Proxy'}
+                    </strong>
+                  </span>
+                  <span>
+                    <span className="text-slate-500">Resolution:</span>{' '}
+                    <strong className="font-mono text-emerald-300">
+                      {telemetry?.resolution || 'Adaptive'}
+                    </strong>
+                  </span>
+                </div>
+
+                <div className="flex items-center gap-2 text-[11px] text-slate-400">
+                  <span>
+                    <kbd className="px-1.5 py-0.5 rounded bg-slate-800 text-slate-200 font-mono">
+                      ↑/↓
+                    </kbd>{' '}
+                    Zap
+                  </span>
+                  <span>
+                    <kbd className="px-1.5 py-0.5 rounded bg-slate-800 text-slate-200 font-mono">
+                      0-9
+                    </kbd>{' '}
+                    CH#
+                  </span>
+                  <span>
+                    <kbd className="px-1.5 py-0.5 rounded bg-slate-800 text-slate-200 font-mono">
+                      Wheel
+                    </kbd>{' '}
+                    Vol
+                  </span>
+                  <span>
+                    <kbd className="px-1.5 py-0.5 rounded bg-slate-800 text-slate-200 font-mono">
+                      A
+                    </kbd>{' '}
+                    Aspect
+                  </span>
+                  <span>
+                    <kbd className="px-1.5 py-0.5 rounded bg-slate-800 text-slate-200 font-mono">
+                      G
+                    </kbd>{' '}
+                    TV Guide
+                  </span>
+                  <span>
+                    <kbd className="px-1.5 py-0.5 rounded bg-slate-800 text-slate-200 font-mono">
+                      F
+                    </kbd>{' '}
+                    Fullscreen
+                  </span>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+      </main>
+
+      {/* ── STAGE 2: Channel & Bouquet Browser (Below Video on Mobile, Left Dock on PC!) ── */}
+      {!isTvMode && !theaterMode && (
+        <div
+          className={`flex-1 lg:flex-initial flex flex-col lg:flex-row min-h-0 overflow-hidden bg-slate-950/75 lg:border-r border-slate-800/90 ${
+            showBouquetRailDesktop
+              ? 'lg:w-[440px] xl:w-[480px]'
+              : 'lg:w-[300px] xl:w-[320px]'
+          }`}
+        >
+          {/* Mobile Sub-Navigation Bar (Channels | Live EPG | Stream Info) */}
+          <div className="lg:hidden shrink-0 border-b border-slate-800/90 bg-slate-950">
+            <div className="grid grid-cols-3 p-1.5 gap-1">
+              <button
+                type="button"
+                onClick={() => setMobileSubTab('channels')}
+                className={`py-2 rounded-xl text-xs font-bold transition cursor-pointer ${
+                  mobileSubTab === 'channels'
+                    ? 'bg-sky-500/20 text-sky-300 border border-sky-500/35'
+                    : 'text-slate-400'
+                }`}
+              >
+                Channels ({filteredChannels.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => setMobileSubTab('epg')}
+                className={`py-2 rounded-xl text-xs font-bold transition cursor-pointer ${
+                  mobileSubTab === 'epg'
+                    ? 'bg-sky-500/20 text-sky-300 border border-sky-500/35'
+                    : 'text-slate-400'
+                }`}
+              >
+                Live EPG ({epg.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => setMobileSubTab('info')}
+                className={`py-2 rounded-xl text-xs font-bold transition cursor-pointer ${
+                  mobileSubTab === 'info'
+                    ? 'bg-sky-500/20 text-sky-300 border border-sky-500/35'
+                    : 'text-slate-400'
+                }`}
+              >
+                Stream &amp; VLC
+              </button>
+            </div>
+
+            {/* Mobile Horizontal Swipeable Bouquet Chips */}
+            {mobileSubTab === 'channels' && (
+              <div className="flex items-center gap-1.5 px-2.5 pb-2 overflow-x-auto no-scrollbar">
+                {mobileCategoryPills.map((pill) => {
+                  const active = selectedCategory === pill.key;
+                  return (
+                    <button
+                      key={pill.key}
+                      type="button"
+                      onClick={() => setSelectedCategory(pill.key)}
+                      className={`shrink-0 px-3 py-1.5 rounded-full text-xs font-semibold border transition cursor-pointer ${
+                        active
+                          ? 'bg-sky-500 text-slate-950 border-sky-400 font-bold'
+                          : 'bg-slate-900 text-slate-300 border-slate-800'
+                      }`}
+                    >
+                      {pill.label}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+
+          {/* Mobile EPG View */}
+          {mobileSubTab === 'epg' && (
+            <div className="lg:hidden flex-1 overflow-y-auto p-3 space-y-2.5">
+              {epg.length === 0 ? (
+                <div className="py-10 text-center text-xs text-slate-400">
+                  No EPG program schedule available for this channel.
+                </div>
+              ) : (
+                epg.map((prog, idx) => (
+                  <div
+                    key={prog.id}
+                    className={`p-3.5 rounded-2xl border ${
+                      idx === 0
+                        ? 'bg-sky-500/10 border-sky-500/35'
+                        : 'bg-slate-900/80 border-slate-800'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between mb-1">
+                      <span className="text-xs font-mono font-bold text-sky-400">
+                        {prog.time} {prog.timeTo ? `– ${prog.timeTo}` : ''}
+                      </span>
+                      {idx === 0 && (
+                        <span className="text-[10px] font-bold uppercase px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300">
+                          Now Playing
+                        </span>
+                      )}
+                    </div>
+                    <h4 className="text-sm font-bold text-white">{prog.name}</h4>
+                    {prog.descr && (
+                      <p className="text-xs text-slate-400 mt-1 leading-relaxed">
+                        {prog.descr}
+                      </p>
+                    )}
+                  </div>
+                ))
+              )}
+            </div>
+          )}
+
+          {/* Mobile Stream Info & External Player View */}
+          {mobileSubTab === 'info' && activeChannel && (
+            <div className="lg:hidden flex-1 overflow-y-auto p-4 space-y-3">
+              <div className="grid grid-cols-2 gap-2.5 text-xs">
+                <div className="p-3 rounded-xl bg-slate-900 border border-slate-800">
+                  <div className="text-[10px] uppercase text-slate-500 font-bold">Engine</div>
+                  <div className="font-mono text-sky-300 font-bold mt-0.5">
+                    {telemetry?.engine || 'Auto'}
+                  </div>
+                </div>
+                <div className="p-3 rounded-xl bg-slate-900 border border-slate-800">
+                  <div className="text-[10px] uppercase text-slate-500 font-bold">
+                    Resolution
+                  </div>
+                  <div className="font-mono text-emerald-300 font-bold mt-0.5">
+                    {telemetry?.resolution || 'Adaptive'}
+                  </div>
+                </div>
+              </div>
+
+              <div className="flex gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => {
+                    navigator.clipboard?.writeText(m3uStreamDirectLink);
+                    setCopiedStream(true);
+                    setTimeout(() => setCopiedStream(false), 1800);
+                  }}
+                  className="flex-1 py-3 rounded-xl bg-sky-500 text-slate-950 font-bold text-xs flex items-center justify-center gap-2 cursor-pointer"
+                >
+                  {copiedStream ? <Check className="w-4 h-4" /> : <Copy className="w-4 h-4" />}
+                  <span>{copiedStream ? 'Copied Stream Link' : 'Copy Stream URL'}</span>
+                </button>
+
+                <a
+                  href={`vlc://${m3uStreamDirectLink}`}
+                  className="px-4 py-3 rounded-xl bg-amber-500/15 border border-amber-500/35 text-amber-300 font-bold text-xs flex items-center justify-center gap-1.5"
+                >
+                  <ExternalLink className="w-4 h-4" />
+                  <span>Open in VLC</span>
+                </a>
+              </div>
+
+              <p className="text-[11px] text-slate-400 text-center pt-1">
+                Tip: Swipe left/right on the video player to switch channels!
+              </p>
+            </div>
+          )}
+
+          {/* Desktop Column 1: Collapsible Bouquet / Genre Rail */}
+          {showBouquetRailDesktop && (
+            <aside className="hidden lg:flex w-44 shrink-0 border-r border-slate-800/80 flex-col min-h-0 bg-slate-950/80">
+              <div className="px-3 py-2.5 border-b border-slate-800/80 text-[11px] font-bold uppercase tracking-wider text-slate-400 flex items-center justify-between">
+                <span className="flex items-center gap-1.5">
+                  <Layers className="w-3.5 h-3.5 text-sky-400" />
+                  <span>Bouquets</span>
+                </span>
+              </div>
+
+              <div className="flex-1 overflow-y-auto p-1.5 space-y-0.5">
+                <button
+                  type="button"
+                  onClick={() => setSelectedCategory('__ALL__')}
+                  className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg text-xs font-medium transition cursor-pointer ${
+                    selectedCategory === '__ALL__'
+                      ? 'bg-sky-500/15 text-sky-300 border border-sky-500/30 font-semibold'
+                      : 'text-slate-300 hover:bg-slate-900'
+                  }`}
+                >
+                  <span className="truncate">All Channels</span>
+                  <span className="text-[10px] font-mono text-slate-400">
+                    {channels.length}
                   </span>
                 </button>
-              ))}
-            </div>
-          </aside>
 
-          {/* Column 2: Fast Searchable Channel List */}
-          <div className="flex-1 flex flex-col min-w-0 min-h-0">
-            <div className="p-2 border-b border-slate-800/80 bg-slate-950/50">
-              <div className="relative">
+                <button
+                  type="button"
+                  onClick={() => setSelectedCategory('__FAV__')}
+                  className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg text-xs font-medium transition cursor-pointer ${
+                    selectedCategory === '__FAV__'
+                      ? 'bg-amber-500/15 text-amber-300 border border-amber-500/30 font-semibold'
+                      : 'text-slate-300 hover:bg-slate-900'
+                  }`}
+                >
+                  <span className="flex items-center gap-1.5 truncate">
+                    <Star className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                    Favorites
+                  </span>
+                  <span className="text-[10px] font-mono text-slate-400">
+                    {favSet.size}
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setSelectedCategory('__RECENT__')}
+                  className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg text-xs font-medium transition cursor-pointer ${
+                    selectedCategory === '__RECENT__'
+                      ? 'bg-indigo-500/15 text-indigo-300 border border-indigo-500/30 font-semibold'
+                      : 'text-slate-300 hover:bg-slate-900'
+                  }`}
+                >
+                  <span className="flex items-center gap-1.5 truncate">
+                    <History className="w-3.5 h-3.5 text-indigo-400 shrink-0" />
+                    Recent
+                  </span>
+                  <span className="text-[10px] font-mono text-slate-400">
+                    {recentIdsForPortal.length}
+                  </span>
+                </button>
+
+                <div className="my-1.5 border-t border-slate-800/80" />
+
+                {(channelStore?.genres || []).map((g) => (
+                  <button
+                    key={g.name}
+                    type="button"
+                    onClick={() => setSelectedCategory(g.name)}
+                    className={`w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg text-xs transition cursor-pointer ${
+                      selectedCategory === g.name
+                        ? 'bg-sky-500/15 text-sky-300 border border-sky-500/30 font-semibold'
+                        : 'text-slate-400 hover:text-slate-200 hover:bg-slate-900'
+                    }`}
+                  >
+                    <span className="truncate text-left">{g.name}</span>
+                    <span className="text-[10px] font-mono text-slate-500 shrink-0">
+                      {g.count}
+                    </span>
+                  </button>
+                ))}
+              </div>
+            </aside>
+          )}
+
+          {/* Channel Search + Sort + Scrollable Channel List (Desktop Always, Mobile when mobileSubTab === 'channels') */}
+          <div
+            className={`flex-1 flex flex-col min-w-0 min-h-0 ${
+              mobileSubTab !== 'channels' ? 'hidden lg:flex' : 'flex'
+            }`}
+          >
+            <div className="p-2 border-b border-slate-800/80 bg-slate-950/60 flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => setShowBouquetRailDesktop((v) => !v)}
+                title={showBouquetRailDesktop ? 'Collapse Bouquet Column' : 'Show Bouquet Column'}
+                className="hidden lg:inline-flex p-2 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-800 text-slate-400 hover:text-sky-400 cursor-pointer shrink-0"
+              >
+                <PanelLeft className="w-3.5 h-3.5" />
+              </button>
+
+              <div className="relative flex-1 min-w-0">
                 <Search className="w-3.5 h-3.5 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
                 <input
                   type="text"
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder="Search channel or #number..."
-                  className="w-full bg-slate-900 border border-slate-800 focus:border-sky-500 rounded-lg py-1.5 pl-8 pr-3 text-xs text-slate-100 placeholder:text-slate-500 outline-none"
+                  placeholder="Search channel or #..."
+                  className="w-full bg-slate-900 border border-slate-800 focus:border-sky-500 rounded-lg py-2 lg:py-1.5 pl-8 pr-2.5 text-xs text-slate-100 placeholder:text-slate-500 outline-none"
                 />
               </div>
+
+              <button
+                type="button"
+                onClick={() =>
+                  setSortBy((s) =>
+                    s === 'number' ? 'name' : s === 'name' ? 'fav' : 'number'
+                  )
+                }
+                title={`Sort: ${sortBy === 'number' ? 'Channel #' : sortBy === 'name' ? 'A-Z' : 'Favorites First'}`}
+                className="px-2.5 py-2 lg:py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-800 text-[11px] font-mono text-slate-300 flex items-center gap-1 cursor-pointer shrink-0"
+              >
+                <ArrowUpDown className="w-3 h-3 text-sky-400" />
+                <span>
+                  {sortBy === 'number' ? '#' : sortBy === 'name' ? 'A-Z' : '★'}
+                </span>
+              </button>
             </div>
 
             <div
-              className="flex-1 overflow-y-auto p-1.5 space-y-1"
+              className="flex-1 overflow-y-auto p-2 lg:p-1.5 space-y-1"
               onScroll={(e) => {
                 const el = e.currentTarget;
                 if (el.scrollTop + el.clientHeight >= el.scrollHeight - 160) {
@@ -537,7 +1192,7 @@ export const StbWorkspace: React.FC<StbWorkspaceProps> = ({
                     <button
                       type="button"
                       onClick={onResyncActive}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-sky-500 text-slate-950 font-semibold text-xs cursor-pointer"
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-sky-500 text-slate-950 font-bold text-xs cursor-pointer"
                     >
                       <RefreshCw className="w-3.5 h-3.5" />
                       Sync Channels Now
@@ -553,21 +1208,21 @@ export const StbWorkspace: React.FC<StbWorkspaceProps> = ({
                     <div
                       key={ch.id}
                       onClick={() => selectChannel(ch)}
-                      className={`group flex items-center gap-2.5 px-2.5 py-2 rounded-xl cursor-pointer transition border ${
+                      className={`group flex items-center gap-2.5 px-3 lg:px-2.5 py-2.5 lg:py-2 rounded-xl cursor-pointer transition border ${
                         isSelected
-                          ? 'bg-gradient-to-r from-sky-500/20 to-indigo-500/15 border-sky-500/40 text-white shadow-sm'
-                          : 'bg-transparent border-transparent hover:bg-slate-900/90 text-slate-200'
+                          ? 'bg-gradient-to-r from-sky-500/20 to-indigo-500/15 border-sky-500/45 text-white shadow-sm'
+                          : 'bg-slate-900/35 lg:bg-transparent border-slate-800/40 lg:border-transparent hover:bg-slate-900/90 text-slate-200 active:bg-slate-800'
                       }`}
                     >
                       <span
-                        className={`w-8 text-center font-mono text-[11px] font-bold shrink-0 ${
+                        className={`w-8 text-center font-mono text-xs lg:text-[11px] font-bold shrink-0 ${
                           isSelected ? 'text-sky-300' : 'text-slate-500'
                         }`}
                       >
                         {ch.number}
                       </span>
 
-                      <div className="w-8 h-8 rounded-lg bg-slate-900 border border-slate-800 flex items-center justify-center overflow-hidden shrink-0">
+                      <div className="w-9 h-9 lg:w-8 lg:h-8 rounded-lg bg-slate-900 border border-slate-800 flex items-center justify-center overflow-hidden shrink-0">
                         {ch.logo ? (
                           <img
                             src={`/api/logo?portal=${encodeURIComponent(activePortal.id)}&ch=${encodeURIComponent(ch.id)}`}
@@ -587,7 +1242,7 @@ export const StbWorkspace: React.FC<StbWorkspaceProps> = ({
 
                       <div className="min-w-0 flex-1">
                         <div className="flex items-center gap-1.5">
-                          <span className="text-xs font-semibold truncate">
+                          <span className="text-sm lg:text-xs font-semibold truncate">
                             {ch.name}
                           </span>
                           {ch.hd && (
@@ -596,12 +1251,11 @@ export const StbWorkspace: React.FC<StbWorkspaceProps> = ({
                             </span>
                           )}
                         </div>
-                        <p className="text-[10px] text-slate-500 truncate">
+                        <p className="text-[11px] lg:text-[10px] text-slate-500 truncate">
                           {ch.genre_name}
                         </p>
                       </div>
 
-                      {/* Active Equalizer Indicator */}
                       {isSelected && (
                         <div className="flex items-end gap-0.5 h-4 px-1 shrink-0">
                           <span className="w-0.5 bg-sky-400 rounded-full eq-bar-1" />
@@ -610,6 +1264,7 @@ export const StbWorkspace: React.FC<StbWorkspaceProps> = ({
                         </div>
                       )}
 
+                      {/* Always touch-accessible on mobile, subtle on desktop hover */}
                       <button
                         type="button"
                         onClick={(e) => {
@@ -617,13 +1272,13 @@ export const StbWorkspace: React.FC<StbWorkspaceProps> = ({
                           onToggleFavorite(ch.id);
                         }}
                         title="Toggle Favorite"
-                        className={`p-1 rounded-md transition cursor-pointer shrink-0 ${
+                        className={`p-1.5 lg:p-1 rounded-lg transition cursor-pointer shrink-0 ${
                           isFav
                             ? 'text-amber-400'
-                            : 'text-slate-600 opacity-0 group-hover:opacity-100 hover:text-amber-300'
+                            : 'text-slate-600 lg:opacity-0 lg:group-hover:opacity-100 hover:text-amber-300'
                         }`}
                       >
-                        <Star className={`w-3.5 h-3.5 ${isFav ? 'fill-amber-400' : ''}`} />
+                        <Star className={`w-4 h-4 lg:w-3.5 lg:h-3.5 ${isFav ? 'fill-amber-400' : ''}`} />
                       </button>
                     </div>
                   );
@@ -633,228 +1288,6 @@ export const StbWorkspace: React.FC<StbWorkspaceProps> = ({
           </div>
         </div>
       )}
-
-      {/* Right / Main Stage: Live Video Player + EPG & Stream Diagnostics */}
-      <main className="flex-1 flex flex-col min-w-0 min-h-0 overflow-y-auto p-3 sm:p-4 lg:p-5 space-y-4">
-        <div ref={fullscreenContainerRef} className="w-full max-w-6xl mx-auto">
-          <VideoPlayer
-            portalId={activePortal.id}
-            channel={activeChannel}
-            epg={epg}
-            isFavorite={activeChannel ? favSet.has(activeChannel.id) : false}
-            onToggleFavorite={() => {
-              if (activeChannel) onToggleFavorite(activeChannel.id);
-            }}
-            onPrevChannel={() => stepChannel(-1)}
-            onNextChannel={() => stepChannel(1)}
-            onRecallChannel={recallLastChannel}
-            numericBuffer={numericBuffer}
-            theaterMode={theaterMode}
-            onToggleTheater={() => setTheaterMode((v) => !v)}
-            volume={volume}
-            onVolumeChange={(v) => {
-              setIsMuted(false);
-              setVolume(v);
-            }}
-            isMuted={isMuted}
-            onToggleMute={() => setIsMuted((m) => !m)}
-            osdTrigger={osdTrigger}
-            reloadTrigger={reloadTrigger}
-            fullscreenContainerRef={fullscreenContainerRef}
-            onTelemetryChange={setTelemetry}
-          />
-        </div>
-
-        {/* Lower EPG Guide & Stream Diagnostics Card */}
-        {activeChannel && (
-          <div className="w-full max-w-6xl mx-auto rounded-2xl bg-slate-900/80 border border-slate-800/90 overflow-hidden">
-            <div className="px-4 py-2.5 bg-slate-950/60 border-b border-slate-800 flex items-center justify-between gap-2 flex-wrap">
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => setBottomPanel('epg')}
-                  className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-lg text-xs font-semibold transition cursor-pointer ${
-                    bottomPanel === 'epg'
-                      ? 'bg-sky-500/15 text-sky-300 border border-sky-500/30'
-                      : 'text-slate-400 hover:text-slate-200'
-                  }`}
-                >
-                  <CalendarClock className="w-3.5 h-3.5" />
-                  <span>Program Guide (EPG)</span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => setBottomPanel('diagnostics')}
-                  className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-lg text-xs font-semibold transition cursor-pointer ${
-                    bottomPanel === 'diagnostics'
-                      ? 'bg-indigo-500/15 text-indigo-300 border border-indigo-500/30'
-                      : 'text-slate-400 hover:text-slate-200'
-                  }`}
-                >
-                  <Activity className="w-3.5 h-3.5" />
-                  <span>Stream &amp; STB Hotkeys</span>
-                </button>
-              </div>
-
-              {/* Quick External Player Actions */}
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => {
-                    navigator.clipboard?.writeText(m3uStreamDirectLink);
-                    setCopiedStream(true);
-                    setTimeout(() => setCopiedStream(false), 1800);
-                  }}
-                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700/80 text-[11px] font-medium text-slate-300 cursor-pointer"
-                >
-                  {copiedStream ? (
-                    <>
-                      <Check className="w-3 h-3 text-emerald-400" />
-                      <span className="text-emerald-300">Copied Link</span>
-                    </>
-                  ) : (
-                    <>
-                      <Copy className="w-3 h-3 text-sky-400" />
-                      <span>Copy Channel URL</span>
-                    </>
-                  )}
-                </button>
-
-                <a
-                  href={`vlc://${m3uStreamDirectLink}`}
-                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-500/10 hover:bg-amber-500/20 border border-amber-500/30 text-[11px] font-semibold text-amber-300"
-                  title="Open stream in VLC Media Player"
-                >
-                  <ExternalLink className="w-3 h-3" />
-                  <span>VLC</span>
-                </a>
-              </div>
-            </div>
-
-            {bottomPanel === 'epg' ? (
-              <div className="p-4">
-                {epg.length === 0 ? (
-                  <p className="text-xs text-slate-400 py-2">
-                    No EPG schedule reported by portal for{' '}
-                    <strong className="text-slate-200">{activeChannel.name}</strong>.
-                  </p>
-                ) : (
-                  <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2.5">
-                    {epg.slice(0, 6).map((prog, idx) => (
-                      <div
-                        key={prog.id}
-                        className={`p-3 rounded-xl border ${
-                          idx === 0
-                            ? 'bg-sky-500/10 border-sky-500/30'
-                            : 'bg-slate-950/60 border-slate-800/80'
-                        }`}
-                      >
-                        <div className="flex items-center justify-between gap-2 mb-1">
-                          <span className="text-[11px] font-mono text-sky-400 font-semibold">
-                            {prog.time} {prog.timeTo ? `– ${prog.timeTo}` : ''}
-                          </span>
-                          {idx === 0 && (
-                            <span className="text-[9px] font-bold uppercase px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300">
-                              Now Playing
-                            </span>
-                          )}
-                        </div>
-                        <h4 className="text-xs font-bold text-slate-100 line-clamp-1">
-                          {prog.name}
-                        </h4>
-                        {prog.descr && (
-                          <p className="text-[11px] text-slate-400 mt-1 line-clamp-2 leading-relaxed">
-                            {prog.descr}
-                          </p>
-                        )}
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </div>
-            ) : (
-              <div className="p-4 space-y-3 text-xs">
-                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
-                  <div className="p-2.5 rounded-xl bg-slate-950/70 border border-slate-800">
-                    <div className="text-[10px] uppercase text-slate-500 font-bold">
-                      Media Engine
-                    </div>
-                    <div className="font-mono text-sky-300 font-semibold mt-0.5">
-                      {telemetry?.engine || 'Auto'}
-                    </div>
-                  </div>
-                  <div className="p-2.5 rounded-xl bg-slate-950/70 border border-slate-800">
-                    <div className="text-[10px] uppercase text-slate-500 font-bold">
-                      Stream Delivery
-                    </div>
-                    <div className="font-mono text-indigo-300 font-semibold mt-0.5">
-                      {telemetry?.deliveryMode || 'XOR Proxy'}
-                    </div>
-                  </div>
-                  <div className="p-2.5 rounded-xl bg-slate-950/70 border border-slate-800">
-                    <div className="text-[10px] uppercase text-slate-500 font-bold">
-                      Video Resolution
-                    </div>
-                    <div className="font-mono text-emerald-300 font-semibold mt-0.5">
-                      {telemetry?.resolution || 'Adaptive'}
-                    </div>
-                  </div>
-                  <div className="p-2.5 rounded-xl bg-slate-950/70 border border-slate-800">
-                    <div className="text-[10px] uppercase text-slate-500 font-bold">
-                      STB Device Profile
-                    </div>
-                    <div className="font-mono text-slate-200 font-semibold mt-0.5">
-                      {activePortal.model}
-                    </div>
-                  </div>
-                </div>
-
-                {/* Keyboard Shortcuts Strip */}
-                <div className="flex flex-wrap items-center gap-2 pt-1 text-[11px] text-slate-400">
-                  <span className="font-semibold text-slate-300 mr-1">STB Keys:</span>
-                  <span>
-                    <kbd className="px-1.5 py-0.5 rounded bg-slate-800 text-slate-200 font-mono">
-                      ↑ / ↓
-                    </kbd>{' '}
-                    Zap Channel
-                  </span>
-                  <span>
-                    <kbd className="px-1.5 py-0.5 rounded bg-slate-800 text-slate-200 font-mono">
-                      0–9
-                    </kbd>{' '}
-                    Direct CH#
-                  </span>
-                  <span>
-                    <kbd className="px-1.5 py-0.5 rounded bg-slate-800 text-slate-200 font-mono">
-                      Backspace
-                    </kbd>{' '}
-                    Recall Last
-                  </span>
-                  <span>
-                    <kbd className="px-1.5 py-0.5 rounded bg-slate-800 text-slate-200 font-mono">
-                      S
-                    </kbd>{' '}
-                    Favorite
-                  </span>
-                  <span>
-                    <kbd className="px-1.5 py-0.5 rounded bg-slate-800 text-slate-200 font-mono">
-                      I
-                    </kbd>{' '}
-                    OSD Info
-                  </span>
-                  <span>
-                    <kbd className="px-1.5 py-0.5 rounded bg-slate-800 text-slate-200 font-mono">
-                      F
-                    </kbd>{' '}
-                    Fullscreen
-                  </span>
-                </div>
-              </div>
-            )}
-          </div>
-        )}
-      </main>
     </div>
   );
 };

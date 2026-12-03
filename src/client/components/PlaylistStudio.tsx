@@ -118,7 +118,7 @@ export const PlaylistStudio: React.FC<PlaylistStudioProps> = ({
   };
 
   return (
-    <div className="flex-1 overflow-y-auto p-4 sm:p-6">
+    <div className="flex-1 overflow-y-auto p-4 sm:p-6 pb-24 md:pb-8">
       <div className="max-w-4xl mx-auto space-y-6">
         {/* M3U8 Playlist Generator Card */}
         <div className="rounded-2xl bg-slate-900/95 border border-slate-800 shadow-2xl overflow-hidden">

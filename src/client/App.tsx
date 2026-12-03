@@ -9,6 +9,7 @@ import type {
 } from './types';
 import { AuthScreen } from './components/AuthScreen';
 import { TopNav } from './components/TopNav';
+import { MobileBottomNav } from './components/MobileBottomNav';
 import { StbWorkspace } from './components/StbWorkspace';
 import { PortalManager } from './components/PortalManager';
 import { PlaylistStudio } from './components/PlaylistStudio';
@@ -21,6 +22,7 @@ export const App: React.FC = () => {
   const [user, setUser] = useState<UserState | null>(null);
 
   const [activeTab, setActiveTab] = useState<ActiveTab>('tv');
+  const [isTvMode, setIsTvMode] = useState(false);
   const [portalsState, setPortalsState] = useState<PortalsState>({
     activePortalId: null,
     portals: [],
@@ -42,6 +44,8 @@ export const App: React.FC = () => {
     recall: () => void;
     toggleFavorite: () => void;
     toggleInfo: () => void;
+    toggleGuide: () => void;
+    cycleAspect: () => void;
     reload: () => void;
     fullscreen: () => void;
     toggleTheater: () => void;
@@ -72,7 +76,6 @@ export const App: React.FC = () => {
       .finally(() => setBooting(false));
   }, []);
 
-  // Load portals when user logs in
   const refreshPortals = useCallback(async () => {
     try {
       const state = await api.getPortals();
@@ -129,11 +132,11 @@ export const App: React.FC = () => {
     };
   }, [user, activePortal?.id, activePortal?.lastSyncedAt]);
 
-  // Keep session alive while watching Live TV; enforce idle timeout on other tabs
+  // Keep session alive while active portal is playing; enforce idle timeout otherwise
   useEffect(() => {
     if (!user) return;
 
-    if (activeTab === 'tv' && activePortal) {
+    if (activePortal) {
       const hb = window.setInterval(() => {
         api.heartbeat().catch(() => {});
       }, 120_000);
@@ -161,7 +164,7 @@ export const App: React.FC = () => {
       window.clearTimeout(idleTimer);
       events.forEach((ev) => window.removeEventListener(ev, resetIdle));
     };
-  }, [user, activeTab, activePortal]);
+  }, [user, activePortal]);
 
   const handleSelectPortal = async (portalId: string) => {
     try {
@@ -241,9 +244,18 @@ export const App: React.FC = () => {
     }
   };
 
+  const handleEnterSmartTvMode = () => {
+    setActiveTab('tv');
+    setIsTvMode(true);
+    window.setTimeout(() => {
+      remoteActionsRef.current?.fullscreen();
+    }, 60);
+  };
+
   const handleLogout = async () => {
     await api.logout().catch(() => {});
     setUser(null);
+    setIsTvMode(false);
     setExpiredNotice(false);
     setIsSetupRequired(false);
   };
@@ -274,10 +286,10 @@ export const App: React.FC = () => {
   }
 
   return (
-    <div className="h-screen flex flex-col nexus-grid-bg overflow-hidden">
+    <div className="h-[100dvh] flex flex-col nexus-grid-bg overflow-hidden">
       {/* Toast Notification */}
       {toast && (
-        <div className="fixed top-16 left-1/2 -translate-x-1/2 z-50 max-w-md w-max px-4 py-2.5 rounded-xl bg-slate-900/95 backdrop-blur-md border border-slate-700 shadow-2xl flex items-center gap-2.5 text-xs font-semibold text-white">
+        <div className="fixed top-16 left-1/2 -translate-x-1/2 z-[60] max-w-[92vw] sm:max-w-md w-max px-4 py-2.5 rounded-xl bg-slate-900/95 backdrop-blur-md border border-slate-700 shadow-2xl flex items-center gap-2.5 text-xs font-semibold text-white">
           {toast.type === 'success' ? (
             <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
           ) : (
@@ -287,38 +299,44 @@ export const App: React.FC = () => {
         </div>
       )}
 
-      {/* Top Navigation Bar */}
-      <TopNav
-        activeTab={activeTab}
-        setActiveTab={setActiveTab}
-        portals={portalsState.portals}
-        activePortal={activePortal}
-        onSelectPortal={handleSelectPortal}
-        user={user}
-        onToggleProxy={handleToggleProxyQuick}
-        showRemote={showRemote}
-        onToggleRemote={() => setShowRemote((r) => !r)}
-        onLogout={handleLogout}
-      />
-
-      {/* Main View Content */}
-      {activeTab === 'tv' && (
-        <StbWorkspace
+      {/* Top Navigation Bar (hidden when Smart TV Full-Bleed Mode is active) */}
+      {!isTvMode && (
+        <TopNav
+          activeTab={activeTab}
+          setActiveTab={setActiveTab}
+          portals={portalsState.portals}
           activePortal={activePortal}
-          channelStore={channelStore}
-          loadingChannels={loadingChannels}
+          onSelectPortal={handleSelectPortal}
           user={user}
-          onToggleFavorite={handleToggleFavorite}
-          onRecordRecent={handleRecordRecent}
-          onLaunchDemo={handleLaunchDemo}
-          onGoToPortals={() => setActiveTab('portals')}
-          onResyncActive={handleResyncActive}
-          remoteActionsRef={remoteActionsRef}
-          isMuted={isMuted}
-          setIsMuted={setIsMuted}
+          onToggleProxy={handleToggleProxyQuick}
+          showRemote={showRemote}
+          onToggleRemote={() => setShowRemote((r) => !r)}
+          onEnterSmartTvMode={handleEnterSmartTvMode}
+          onLogout={handleLogout}
         />
       )}
 
+      {/* Persistent Live TV Workspace (stays mounted as Mini-Player when visiting Portals/M3U!) */}
+      <StbWorkspace
+        activePortal={activePortal}
+        channelStore={channelStore}
+        loadingChannels={loadingChannels}
+        user={user}
+        isBackgroundTab={activeTab !== 'tv'}
+        onReturnToTvTab={() => setActiveTab('tv')}
+        isTvMode={isTvMode}
+        setIsTvMode={setIsTvMode}
+        onToggleFavorite={handleToggleFavorite}
+        onRecordRecent={handleRecordRecent}
+        onLaunchDemo={handleLaunchDemo}
+        onGoToPortals={() => setActiveTab('portals')}
+        onResyncActive={handleResyncActive}
+        remoteActionsRef={remoteActionsRef}
+        isMuted={isMuted}
+        setIsMuted={setIsMuted}
+      />
+
+      {/* Portals View */}
       {activeTab === 'portals' && (
         <PortalManager
           portalsState={portalsState}
@@ -331,6 +349,7 @@ export const App: React.FC = () => {
         />
       )}
 
+      {/* M3U & Proxy Studio View */}
       {activeTab === 'playlist' && (
         <PlaylistStudio
           portalsState={portalsState}
@@ -343,7 +362,19 @@ export const App: React.FC = () => {
         />
       )}
 
-      {/* Virtual MAG-STB Remote Overlay */}
+      {/* Mobile Thumb-Friendly Bottom Tab Bar */}
+      {!isTvMode && (
+        <MobileBottomNav
+          activeTab={activeTab}
+          setActiveTab={setActiveTab}
+          hasActivePortal={Boolean(activePortal)}
+          onEnterSmartTvMode={handleEnterSmartTvMode}
+          showRemote={showRemote}
+          onToggleRemote={() => setShowRemote((r) => !r)}
+        />
+      )}
+
+      {/* Virtual MAG-STB Remote Overlay (Draggable on PC, Bottom-Sheet on Mobile) */}
       {showRemote && (
         <VirtualRemote
           onClose={() => setShowRemote(false)}
@@ -361,9 +392,14 @@ export const App: React.FC = () => {
           onRecall={() => remoteActionsRef.current?.recall()}
           onToggleFavorite={() => remoteActionsRef.current?.toggleFavorite()}
           onToggleInfo={() => remoteActionsRef.current?.toggleInfo()}
+          onToggleGuide={() => {
+            setShowRemote(false);
+            if (activeTab !== 'tv') setActiveTab('tv');
+            remoteActionsRef.current?.toggleGuide();
+          }}
+          onCycleAspect={() => remoteActionsRef.current?.cycleAspect()}
           onReloadStream={() => remoteActionsRef.current?.reload()}
           onFullscreen={() => remoteActionsRef.current?.fullscreen()}
-          onToggleTheater={() => remoteActionsRef.current?.toggleTheater()}
         />
       )}
     </div>

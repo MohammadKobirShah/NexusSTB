@@ -7,6 +7,7 @@
   body,
   #root {
     height: 100%;
+    overscroll-behavior: none;
   }
 }
 
@@ -29,6 +30,20 @@
   background: rgba(56, 189, 248, 0.55);
 }
 
+/* Hide scrollbar for mobile horizontal category chips */
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+/* Safe area padding for mobile notches / home bars */
+.pb-safe {
+  padding-bottom: max(0.5rem, env(safe-area-inset-bottom));
+}
+
 /* Subtle broadcast grid backdrop */
 .nexus-grid-bg {
   background-color: #060913;
@@ -38,6 +53,16 @@
     linear-gradient(to right, rgba(30, 41, 59, 0.28) 1px, transparent 1px),
     linear-gradient(to bottom, rgba(30, 41, 59, 0.28) 1px, transparent 1px);
   background-size: 100% 100%, 100% 100%, 28px 28px, 28px 28px;
+}
+
+/* High-visibility Smart TV D-Pad Focus Ring */
+button:focus-visible,
+select:focus-visible,
+input:focus-visible,
+a:focus-visible,
+[tabindex]:focus-visible {
+  outline: 2px solid #38bdf8;
+  outline-offset: 2px;
 }
 
 /* Equalizer bars for currently playing channel */
