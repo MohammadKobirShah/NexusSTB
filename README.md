@@ -1,1 +1,87 @@
-# NexusSTB
+# 🚀 NexusSTB — Stalker Portal Manager, XOR Stream Proxy & Web Set-Top Box
+
+<p align="center">
+  <img src="public/logo.png" alt="NexusSTB Logo" width="120" height="120" />
+</p>
+
+**NexusSTB** is a full-stack Stalker / Ministra IPTV Portal Manager, XOR-obfuscated HLS & MPEG-TS Stream Proxy, Universal M3U8 Playlist Generator, and **Built-in Web Set-Top Box (STB) Live TV Player** — evolved from [`lazyop/Nexus-Stalker2M3u8`](https://github.com/lazyop/Nexus-Stalker2M3u8).
+
+---
+
+## ✨ Key Highlights
+
+- **📺 Built-in Web STB Live TV Player**:
+  - **3-Pane Broadcast Interface**: Bouquet/Genre rail, instant searchable channel list (`Name` or `#Number`), and wide theater mode.
+  - **Multi-Engine Playback**: Bundled **`hls.js`** (adaptive HLS `.m3u8` with quality selector) + **`mpegts.js`** (continuous live `.ts` streams) + native HLS fallback.
+  - **Authentic MAG STB On-Screen Display (OSD)**: Auto-hiding channel banner, live **Now & Next EPG** progress bar, resolution & proxy telemetry, numeric channel entry HUD (`0–9`), Recall last channel (`Backspace`), Favorites (`S`), Picture-in-Picture (`P`), and Fullscreen (`F`).
+  - **Virtual MAG Remote Control**: Interactive floating STB remote for mouse and touch devices.
+- **📟 Complete Stalker / Ministra Engine**:
+  - Supports `MAG250`, `MAG254`, `MAG256`, `MAG322`, `MAG324`, `MAG349`, `MAG351`, `MAG420`, `MAG424`, `MAG520`, and `MAG524`.
+  - Automatically computes `SN`, `SN Cut`, `Device ID 1`, `Device ID 2`, and `Signature` from your MAC address (with optional manual overrides).
+  - Multi-endpoint auto-discovery (`/stalker_portal/server/load.php`, `/server/load.php`, `/portal.php`), automatic token refresh on expiry, paginated fallback sync, and Short EPG (`get_short_epg`).
+  - **Multi-Portal + Custom M3U Support**: Save and switch between multiple Stalker portals and external `.m3u` / `.m3u8` playlists.
+- **🛡️ Upgraded XOR HLS & MPEG-TS Stream Proxy**:
+  - **64-Character Installation XOR Key**: Encrypts upstream CDN URLs for sub-manifests (`?chunks=`), AES-128 keys (`?key=`), and transport segments (`?segment=`).
+  - **RFC 8216-Compliant Manifest Rewriter**: Preserves `#EXT-X-KEY` `IV` & `METHOD` attributes, `#EXT-X-MAP` fMP4 init segments, `#EXT-X-MEDIA` audio/subtitle tracks, and resolves relative paths against post-redirect CDN edge URLs.
+  - **Zero-Buffering Pipe + Instant Socket Cleanup**: Non-blocking Node.js stream relay aborts upstream connections immediately when zapping channels so single-connection MAC limits are respected.
+  - **100% URL-Compatible**: Serves both `/playlist.m3u` and legacy `/playlist.php` endpoints for TiviMate, OTT Navigator, VLC, Kodi, Sparkle TV, and GSE Smart IPTV.
+
+---
+
+## ⚡ Quick Start
+
+### Option 1: Node.js (v20+)
+
+```bash
+# Install dependencies
+npm install
+
+# Run in development mode (Express + Vite HMR on port 3000)
+npm run dev
+
+# Or build & start for production
+npm run build
+npm start
+```
+
+Open `http://localhost:3000` in your browser. On first launch, create your administrator username and password.
+
+### Option 2: Docker Compose
+
+```bash
+docker compose up -d --build
+```
+
+Persistent configuration and channel caches are stored in `./data` (automatically excluded from Git).
+
+---
+
+## 🎮 Web STB Keyboard Shortcuts
+
+| Key | Action |
+| --- | --- |
+| `↑` / `↓` or `PageUp` / `PageDown` | Zap Previous / Next Channel |
+| `0` – `9` (+ `Enter`) | Direct Numeric Channel Entry (`CH 102`) |
+| `Backspace` | Recall Last Watched Channel |
+| `S` | Add / Remove Current Channel from Favorites |
+| `I` | Show STB OSD Info & Live EPG Banner |
+| `M` | Mute / Unmute Audio |
+| `R` | Reload / Reconnect Current Stream |
+| `F` | Toggle Fullscreen TV Mode |
+
+---
+
+## 🧪 Running End-to-End Verification
+
+```bash
+npm run typecheck
+npm run build
+npm test
+```
+
+---
+
+## 🙏 Credits & License
+
+- Inspired by & backward-compatible with [Nexus-Stalker2M3u8](https://github.com/lazyop/Nexus-Stalker2M3u8) by **LazyyXD**.
+- Licensed under the [Apache License 2.0](./LICENSE).

@@ -1,0 +1,418 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import {
+  DATA_DIR,
+  USERS_FILE,
+  PORTALS_FILE,
+  LEGACY_PORTAL_FILE,
+  LEGACY_CHANNELS_FILE,
+  channelsFileFor,
+} from './config.js';
+import {
+  generateXorKey,
+  generateRandomToken,
+  hashPassword,
+  type ComputedDeviceInfo,
+  type DeviceExtras,
+  computeStalkerDeviceInfo,
+} from './crypto.js';
+
+export interface UserAccount {
+  username: string;
+  passwordHash: string;
+  stream_proxy: 'active' | 'inactive';
+  xor_key: string;
+  playlistTokenEnabled: boolean;
+  playlistToken: string;
+  idleTimeoutMinutes: number;
+  favorites: Record<string, string[]>;
+  recentChannels: Array<{ portalId: string; channelId: string; watchedAt: number }>;
+  created_at: string;
+}
+
+export interface PortalProfile {
+  id: string;
+  login: string;
+  name: string;
+  expiry: string | null;
+  tariff: string;
+  status?: string;
+  maxConnections?: string;
+  password?: string;
+}
+
+export interface PortalConfig {
+  id: string;
+  type: 'stalker' | 'm3u';
+  isDemo?: boolean;
+  name: string;
+  url: string;
+  mac: string;
+  model: string;
+  token: string;
+  random: string;
+  server_url: string;
+  portal_base: string;
+  device: ComputedDeviceInfo;
+  extras?: DeviceExtras;
+  profile: PortalProfile;
+  channelCount: number;
+  lastSyncedAt: string | null;
+  saved_at: string;
+}
+
+export interface ChannelItem {
+  id: string;
+  name: string;
+  cmd: string;
+  logo: string;
+  genre_id: string;
+  genre_name: string;
+  number: number;
+  hd?: boolean;
+  archive?: boolean;
+  directHttps?: boolean;
+}
+
+export interface ChannelStore {
+  portalId: string;
+  fetched_at: string;
+  count: number;
+  genres: Array<{ id: string; name: string; count: number }>;
+  channels: ChannelItem[];
+}
+
+export interface PortalsState {
+  activePortalId: string | null;
+  portals: PortalConfig[];
+}
+
+function ensureDataDir(): void {
+  if (!fs.existsSync(DATA_DIR)) {
+    fs.mkdirSync(DATA_DIR, { recursive: true, mode: 0o755 });
+  }
+}
+
+function readJsonSafe<T>(filePath: string): T | null {
+  try {
+    if (!fs.existsSync(filePath)) return null;
+    const raw = fs.readFileSync(filePath, 'utf8').trim();
+    if (!raw) return null;
+    return JSON.parse(raw) as T;
+  } catch {
+    return null;
+  }
+}
+
+function writeJsonAtomic(filePath: string, data: unknown): void {
+  ensureDataDir();
+  const dir = path.dirname(filePath);
+  const tmpFile = path.join(dir, `.${path.basename(filePath)}.${process.pid}.${Date.now()}.tmp`);
+  fs.writeFileSync(tmpFile, JSON.stringify(data, null, 2), { encoding: 'utf8', mode: 0o600 });
+  fs.renameSync(tmpFile, filePath);
+}
+
+// ─── User Account Management ─────────────────────────────────────────────────
+
+export function loadUserAccount(): UserAccount | null {
+  const raw = readJsonSafe<Record<string, unknown>>(USERS_FILE);
+  if (!raw || typeof raw.username !== 'string' || !raw.username.trim()) {
+    return null;
+  }
+
+  let mutated = false;
+  const xorKey =
+    typeof raw.xor_key === 'string' && raw.xor_key.length >= 16
+      ? raw.xor_key
+      : ((mutated = true), generateXorKey(64));
+  const playlistToken =
+    typeof raw.playlistToken === 'string' && raw.playlistToken.length >= 8
+      ? raw.playlistToken
+      : ((mutated = true), generateRandomToken(18));
+
+  const account: UserAccount = {
+    username: raw.username.trim(),
+    passwordHash: (raw.passwordHash as string) || (raw.password as string) || '',
+    stream_proxy: raw.stream_proxy === 'active' ? 'active' : 'inactive',
+    xor_key: xorKey,
+    playlistTokenEnabled: Boolean(raw.playlistTokenEnabled),
+    playlistToken,
+    idleTimeoutMinutes:
+      typeof raw.idleTimeoutMinutes === 'number' ? raw.idleTimeoutMinutes : 15,
+    favorites:
+      raw.favorites && typeof raw.favorites === 'object'
+        ? (raw.favorites as Record<string, string[]>)
+        : {},
+    recentChannels: Array.isArray(raw.recentChannels)
+      ? (raw.recentChannels as Array<{ portalId: string; channelId: string; watchedAt: number }>)
+      : [],
+    created_at: (raw.created_at as string) || new Date().toISOString(),
+  };
+
+  if (mutated) {
+    saveUserAccount(account);
+  }
+  return account;
+}
+
+export function createInitialUserAccount(username: string, password: string): UserAccount {
+  const account: UserAccount = {
+    username: username.trim(),
+    passwordHash: hashPassword(password),
+    stream_proxy: 'active', // Default ON so Web STB & obfuscated M3U work seamlessly out of the box
+    xor_key: generateXorKey(64),
+    playlistTokenEnabled: false,
+    playlistToken: generateRandomToken(18),
+    idleTimeoutMinutes: 15,
+    favorites: {},
+    recentChannels: [],
+    created_at: new Date().toISOString(),
+  };
+  saveUserAccount(account);
+  return account;
+}
+
+export function saveUserAccount(account: UserAccount): void {
+  writeJsonAtomic(USERS_FILE, account);
+}
+
+// ─── Multi-Portal + Legacy Migration ─────────────────────────────────────────
+
+export function loadPortalsState(): PortalsState {
+  const existing = readJsonSafe<PortalsState>(PORTALS_FILE);
+  if (existing && Array.isArray(existing.portals)) {
+    // Ensure activePortalId points to a valid portal if any exist
+    if (
+      existing.portals.length > 0 &&
+      (!existing.activePortalId ||
+        !existing.portals.some((p) => p.id === existing.activePortalId))
+    ) {
+      existing.activePortalId = existing.portals[0].id;
+      savePortalsState(existing);
+    }
+    return existing;
+  }
+
+  // Migrate legacy single-portal data/portal.json if present
+  const legacy = readJsonSafe<Record<string, unknown>>(LEGACY_PORTAL_FILE);
+  if (legacy && typeof legacy.url === 'string' && typeof legacy.mac === 'string') {
+    const id = 'portal_' + crypto.randomBytes(5).toString('hex');
+    const legacyCh = readJsonSafe<{ fetched_at?: string; channels?: ChannelItem[] }>(
+      LEGACY_CHANNELS_FILE
+    );
+    const chList = Array.isArray(legacyCh?.channels) ? legacyCh!.channels : [];
+    const migrated: PortalConfig = {
+      id,
+      type: 'stalker',
+      name: (legacy.name as string) || 'Migrated Portal',
+      url: legacy.url,
+      mac: legacy.mac.toUpperCase(),
+      model: (legacy.model as string) || 'MAG250',
+      token: (legacy.token as string) || '',
+      random: (legacy.random as string) || '',
+      server_url: (legacy.server_url as string) || '',
+      portal_base: (legacy.portal_base as string) || '',
+      device:
+        (legacy.device as ComputedDeviceInfo) ||
+        computeStalkerDeviceInfo(legacy.mac, (legacy.model as string) || 'MAG250'),
+      profile: (legacy.profile as PortalProfile) || {
+        id: '',
+        login: '',
+        name: '',
+        expiry: null,
+        tariff: '',
+      },
+      channelCount: chList.length,
+      lastSyncedAt: legacyCh?.fetched_at || null,
+      saved_at: (legacy.saved_at as string) || new Date().toISOString(),
+    };
+    const state: PortalsState = {
+      activePortalId: id,
+      portals: [migrated],
+    };
+    savePortalsState(state);
+    if (chList.length > 0) {
+      saveChannelsForPortal(id, chList, legacyCh?.fetched_at);
+    }
+    return state;
+  }
+
+  return { activePortalId: null, portals: [] };
+}
+
+export function savePortalsState(state: PortalsState): void {
+  writeJsonAtomic(PORTALS_FILE, state);
+}
+
+export function getActivePortal(): PortalConfig | null {
+  const state = loadPortalsState();
+  if (!state.activePortalId) return state.portals[0] || null;
+  return (
+    state.portals.find((p) => p.id === state.activePortalId) || state.portals[0] || null
+  );
+}
+
+export function getPortalById(portalId?: string | null): PortalConfig | null {
+  if (!portalId) return getActivePortal();
+  const state = loadPortalsState();
+  return state.portals.find((p) => p.id === portalId) || null;
+}
+
+export function upsertPortal(portal: PortalConfig, makeActive = true): PortalsState {
+  const state = loadPortalsState();
+  const idx = state.portals.findIndex((p) => p.id === portal.id);
+  if (idx >= 0) {
+    state.portals[idx] = portal;
+  } else {
+    state.portals.push(portal);
+  }
+  if (makeActive || !state.activePortalId) {
+    state.activePortalId = portal.id;
+  }
+  savePortalsState(state);
+  return state;
+}
+
+export function updatePortalToken(portalId: string, token: string, random = ''): void {
+  const state = loadPortalsState();
+  const target = state.portals.find((p) => p.id === portalId);
+  if (!target) return;
+  target.token = token;
+  if (random) target.random = random;
+  target.saved_at = new Date().toISOString();
+  savePortalsState(state);
+}
+
+export function deletePortal(portalId: string): PortalsState {
+  const state = loadPortalsState();
+  state.portals = state.portals.filter((p) => p.id !== portalId);
+  if (state.activePortalId === portalId) {
+    state.activePortalId = state.portals[0]?.id || null;
+  }
+  savePortalsState(state);
+  const chFile = channelsFileFor(portalId);
+  try {
+    if (fs.existsSync(chFile)) fs.unlinkSync(chFile);
+  } catch {
+    // ignore
+  }
+  return state;
+}
+
+export function clearAllPortals(): void {
+  const state = loadPortalsState();
+  for (const p of state.portals) {
+    const chFile = channelsFileFor(p.id);
+    try {
+      if (fs.existsSync(chFile)) fs.unlinkSync(chFile);
+    } catch {
+      // ignore
+    }
+  }
+  savePortalsState({ activePortalId: null, portals: [] });
+}
+
+// ─── Channel Cache Storage ───────────────────────────────────────────────────
+
+export function buildGenreSummary(
+  channels: ChannelItem[]
+): Array<{ id: string; name: string; count: number }> {
+  const counts = new Map<string, { id: string; name: string; count: number }>();
+  for (const ch of channels) {
+    const key = ch.genre_name || 'General';
+    const existing = counts.get(key);
+    if (existing) {
+      existing.count += 1;
+    } else {
+      counts.set(key, { id: ch.genre_id || key, name: key, count: 1 });
+    }
+  }
+  return Array.from(counts.values()).sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
+}
+
+export function saveChannelsForPortal(
+  portalId: string,
+  channels: ChannelItem[],
+  fetchedAt?: string
+): ChannelStore {
+  const timestamp = fetchedAt || new Date().toISOString();
+  const genres = buildGenreSummary(channels);
+  const payload: ChannelStore = {
+    portalId,
+    fetched_at: timestamp,
+    count: channels.length,
+    genres,
+    channels,
+  };
+  writeJsonAtomic(channelsFileFor(portalId), payload);
+
+  const state = loadPortalsState();
+  const portal = state.portals.find((p) => p.id === portalId);
+  if (portal) {
+    portal.channelCount = channels.length;
+    portal.lastSyncedAt = timestamp;
+    savePortalsState(state);
+  }
+  return payload;
+}
+
+export function loadChannelsForPortal(portalId: string): ChannelStore | null {
+  const store = readJsonSafe<ChannelStore>(channelsFileFor(portalId));
+  if (!store || !Array.isArray(store.channels)) return null;
+  if (!Array.isArray(store.genres)) {
+    store.genres = buildGenreSummary(store.channels);
+  }
+  return store;
+}
+
+// ─── Session Store ───────────────────────────────────────────────────────────
+
+interface SessionRecord {
+  username: string;
+  createdAt: number;
+  lastActivity: number;
+}
+
+const sessions = new Map<string, SessionRecord>();
+export const SESSION_COOKIE_NAME = 'nexus_stb_sid';
+
+export function createSession(username: string): string {
+  const sid = generateRandomToken(32);
+  const now = Date.now();
+  sessions.set(sid, { username, createdAt: now, lastActivity: now });
+  return sid;
+}
+
+export function validateSession(
+  sid: string | undefined,
+  touchActivity = true
+): { valid: boolean; expired?: boolean; username?: string } {
+  if (!sid) return { valid: false };
+  const record = sessions.get(sid);
+  if (!record) return { valid: false };
+
+  const user = loadUserAccount();
+  if (!user) {
+    sessions.delete(sid);
+    return { valid: false };
+  }
+
+  const timeoutMin = user.idleTimeoutMinutes;
+  if (timeoutMin > 0) {
+    const idleMs = Date.now() - record.lastActivity;
+    if (idleMs > timeoutMin * 60 * 1000) {
+      sessions.delete(sid);
+      return { valid: false, expired: true };
+    }
+  }
+
+  if (touchActivity) {
+    record.lastActivity = Date.now();
+  }
+  return { valid: true, username: record.username };
+}
+
+export function destroySession(sid: string | undefined): void {
+  if (sid) sessions.delete(sid);
+}

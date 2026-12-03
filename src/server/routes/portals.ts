@@ -1,0 +1,400 @@
+import { Router } from 'express';
+import crypto from 'node:crypto';
+import { requireAuth } from './auth.js';
+import {
+  type PortalConfig,
+  clearAllPortals,
+  deletePortal,
+  getPortalById,
+  loadChannelsForPortal,
+  loadPortalsState,
+  saveChannelsForPortal,
+  savePortalsState,
+  updatePortalToken,
+  upsertPortal,
+} from '../storage.js';
+import { computeStalkerDeviceInfo, type DeviceExtras } from '../crypto.js';
+import { StalkerClient, type EpgEntry } from '../stalkerClient.js';
+import { DEMO_PORTAL_MAC, DEMO_PORTAL_URL } from '../demoPortal.js';
+import { parseM3uPlaylist } from '../m3uParser.js';
+import { httpFetchBuffer } from '../httpHelper.js';
+import { asyncHandler } from '../asyncHandler.js';
+
+const epgCache = new Map<string, { expiresAt: number; data: EpgEntry[] }>();
+
+export function createPortalsRouter(): Router {
+  const router = Router();
+  router.use(requireAuth);
+
+  router.get('/', (_req, res) => {
+    const state = loadPortalsState();
+    res.json(state);
+  });
+
+  router.post('/compute-device', (req, res) => {
+    const mac = String(req.body?.mac || '').trim();
+    const model = String(req.body?.model || 'MAG250').trim();
+    const extras: DeviceExtras = req.body?.extras || {};
+    if (!mac) {
+      res.status(400).json({ error: 'MAC address required' });
+      return;
+    }
+    res.json({
+      device: computeStalkerDeviceInfo(mac, model, extras),
+    });
+  });
+
+  // Connect & Auto-Sync Stalker Portal
+  router.post(
+    '/connect',
+    asyncHandler(async (req, res) => {
+      const existingId = String(req.body?.id || '').trim();
+      const name = String(req.body?.name || '').trim();
+      const url = String(req.body?.url || '').trim();
+      const mac = String(req.body?.mac || '').trim().toUpperCase();
+      const model = String(req.body?.model || 'MAG250').trim();
+      const extras: DeviceExtras = {
+        sn_cut: String(req.body?.sn_cut || '').trim(),
+        device_id: String(req.body?.device_id || '').trim(),
+        device_id2: String(req.body?.device_id2 || '').trim(),
+        signature: String(req.body?.signature || '').trim(),
+      };
+
+      if (!name || !url || !mac) {
+        res.status(400).json({ error: 'Portal Name, URL, and MAC Address are required.' });
+        return;
+      }
+
+      const macRegex = /^[0-9A-F]{2}(:[0-9A-F]{2}){5}$/;
+      if (!macRegex.test(mac)) {
+        res.status(400).json({ error: 'Invalid MAC address format. Expected 00:1A:79:XX:XX:XX.' });
+        return;
+      }
+
+      const client = new StalkerClient(url, mac, model, extras);
+      const conn = await client.connect();
+
+      if (!conn.success || !conn.device || !conn.profile) {
+        res.status(400).json({
+          success: false,
+          error: conn.error || 'Stalker handshake failed. Check URL and MAC address.',
+          raw: conn.raw || '',
+        });
+        return;
+      }
+
+      const portalId = existingId || 'portal_' + crypto.randomBytes(5).toString('hex');
+      const portal: PortalConfig = {
+        id: portalId,
+        type: 'stalker',
+        isDemo: url.includes('/demo-stalker/'),
+        name,
+        url,
+        mac,
+        model,
+        token: conn.token || '',
+        random: conn.random || '',
+        server_url: conn.server_url || client.getServerUrl(),
+        portal_base: conn.portal_base || client.getPortalBase(),
+        device: conn.device,
+        extras,
+        profile: conn.profile,
+        channelCount: 0,
+        lastSyncedAt: null,
+        saved_at: conn.saved_at || new Date().toISOString(),
+      };
+
+      upsertPortal(portal, true);
+
+      // Immediately sync channels
+      const channels = await client.getChannels();
+      if (channels.length > 0) {
+        saveChannelsForPortal(portalId, channels);
+      }
+
+      const updatedState = loadPortalsState();
+      res.json({
+        success: true,
+        portalId,
+        syncedCount: channels.length,
+        syncWarning:
+          channels.length === 0
+            ? 'Handshake succeeded, but automatic channel sync returned 0 channels. Try manual resync.'
+            : null,
+        state: updatedState,
+      });
+    })
+  );
+
+  // 1-Click Connect Built-in Demo STB Portal
+  router.post(
+    '/demo',
+    asyncHandler(async (_req, res) => {
+      const state = loadPortalsState();
+      const existingDemo = state.portals.find((p) => p.isDemo);
+      const portalId = existingDemo?.id || 'portal_demo_stb';
+
+      const client = new StalkerClient(DEMO_PORTAL_URL, DEMO_PORTAL_MAC, 'MAG254');
+      const conn = await client.connect();
+
+      if (!conn.success || !conn.device || !conn.profile) {
+        res.status(500).json({
+          error: conn.error || 'Demo portal initialization failed.',
+        });
+        return;
+      }
+
+      const portal: PortalConfig = {
+        id: portalId,
+        type: 'stalker',
+        isDemo: true,
+        name: 'Nexus Demo STB Bouquet',
+        url: DEMO_PORTAL_URL,
+        mac: DEMO_PORTAL_MAC,
+        model: 'MAG254',
+        token: conn.token || '',
+        random: conn.random || '',
+        server_url: conn.server_url || client.getServerUrl(),
+        portal_base: conn.portal_base || client.getPortalBase(),
+        device: conn.device,
+        profile: conn.profile,
+        channelCount: 0,
+        lastSyncedAt: null,
+        saved_at: new Date().toISOString(),
+      };
+
+      upsertPortal(portal, true);
+      const channels = await client.getChannels();
+      saveChannelsForPortal(portalId, channels);
+
+      res.json({
+        success: true,
+        portalId,
+        syncedCount: channels.length,
+        state: loadPortalsState(),
+      });
+    })
+  );
+
+  // Import External M3U Playlist (URL or raw text)
+  router.post(
+    '/import-m3u',
+    asyncHandler(async (req, res) => {
+      const name = String(req.body?.name || '').trim();
+      const m3uUrl = String(req.body?.url || '').trim();
+      const rawContent = String(req.body?.content || '').trim();
+
+      if (!name || (!m3uUrl && !rawContent)) {
+        res
+          .status(400)
+          .json({ error: 'Playlist name and either M3U URL or M3U content are required.' });
+        return;
+      }
+
+      let playlistText = rawContent;
+      if (!playlistText && m3uUrl) {
+        const fetched = await httpFetchBuffer(m3uUrl, { timeoutMs: 25_000 });
+        if (fetched.statusCode !== 200 || !fetched.body) {
+          res.status(400).json({
+            error: fetched.error || `Failed to download M3U playlist (HTTP ${fetched.statusCode}).`,
+          });
+          return;
+        }
+        playlistText = fetched.body;
+      }
+
+      const channels = parseM3uPlaylist(playlistText);
+      if (channels.length === 0) {
+        res.status(400).json({ error: 'No valid HTTP(S) stream entries found in M3U playlist.' });
+        return;
+      }
+
+      const portalId = 'm3u_' + crypto.randomBytes(5).toString('hex');
+      const portal: PortalConfig = {
+        id: portalId,
+        type: 'm3u',
+        name,
+        url: m3uUrl || 'local://uploaded.m3u',
+        mac: 'M3U-PLAYLIST',
+        model: 'M3U8',
+        token: '',
+        random: '',
+        server_url: m3uUrl,
+        portal_base: m3uUrl,
+        device: computeStalkerDeviceInfo('00:1A:79:00:00:00', 'M3U8'),
+        profile: {
+          id: portalId,
+          login: 'm3u_direct',
+          name,
+          expiry: null,
+          tariff: 'Custom M3U Playlist',
+          status: 'Active',
+        },
+        channelCount: channels.length,
+        lastSyncedAt: new Date().toISOString(),
+        saved_at: new Date().toISOString(),
+      };
+
+      upsertPortal(portal, true);
+      saveChannelsForPortal(portalId, channels);
+
+      res.json({
+        success: true,
+        portalId,
+        syncedCount: channels.length,
+        state: loadPortalsState(),
+      });
+    })
+  );
+
+  // Activate Portal
+  router.post('/:portalId/activate', (req, res) => {
+    const portalId = String(req.params.portalId || '');
+    const state = loadPortalsState();
+    const found = state.portals.find((p) => p.id === portalId);
+    if (!found) {
+      res.status(404).json({ error: 'Portal not found.' });
+      return;
+    }
+    state.activePortalId = portalId;
+    savePortalsState(state);
+    res.json({ success: true, state });
+  });
+
+  // Resync Channels for Portal
+  router.post(
+    '/:portalId/sync',
+    asyncHandler(async (req, res) => {
+      const portal = getPortalById(req.params.portalId);
+      if (!portal) {
+        res.status(404).json({ error: 'Portal not found.' });
+        return;
+      }
+
+      if (portal.type === 'm3u') {
+        if (!portal.url.startsWith('http')) {
+          res.status(400).json({ error: 'Uploaded M3U file cannot be remotely resynced.' });
+          return;
+        }
+        const fetched = await httpFetchBuffer(portal.url, { timeoutMs: 25_000 });
+        if (fetched.statusCode !== 200 || !fetched.body) {
+          res.status(400).json({ error: 'Failed to re-fetch M3U URL.' });
+          return;
+        }
+        const channels = parseM3uPlaylist(fetched.body);
+        saveChannelsForPortal(portal.id, channels);
+        res.json({
+          success: true,
+          count: channels.length,
+          state: loadPortalsState(),
+        });
+        return;
+      }
+
+      const client = new StalkerClient(
+        portal.url,
+        portal.mac,
+        portal.model,
+        portal.extras || {},
+        portal.token,
+        portal.server_url,
+        portal.portal_base
+      );
+
+      const channels = await client.getChannels();
+      if (channels.length === 0) {
+        res.status(400).json({
+          success: false,
+          error: 'No channels received from portal. Token may have expired or provider is unreachable.',
+        });
+        return;
+      }
+
+      const newToken = client.getToken();
+      if (newToken && newToken !== portal.token) {
+        updatePortalToken(portal.id, newToken);
+      }
+
+      saveChannelsForPortal(portal.id, channels);
+      res.json({
+        success: true,
+        count: channels.length,
+        state: loadPortalsState(),
+      });
+    })
+  );
+
+  // Get Channels for Portal
+  router.get('/:portalId/channels', (req, res) => {
+    const portal = getPortalById(req.params.portalId);
+    if (!portal) {
+      res.status(404).json({ error: 'Portal not found.' });
+      return;
+    }
+    const store = loadChannelsForPortal(portal.id);
+    res.json(
+      store || {
+        portalId: portal.id,
+        fetched_at: null,
+        count: 0,
+        genres: [],
+        channels: [],
+      }
+    );
+  });
+
+  // Get Short EPG for Channel
+  router.get(
+    '/:portalId/epg/:channelId',
+    asyncHandler(async (req, res) => {
+      const portal = getPortalById(req.params.portalId);
+      if (!portal || portal.type !== 'stalker') {
+        res.json({ epg: [] });
+        return;
+      }
+
+      const channelId = String(req.params.channelId || '');
+      const cacheKey = `${portal.id}:${channelId}`;
+      const cached = epgCache.get(cacheKey);
+      if (cached && cached.expiresAt > Date.now()) {
+        res.json({ epg: cached.data });
+        return;
+      }
+
+      const client = new StalkerClient(
+        portal.url,
+        portal.mac,
+        portal.model,
+        portal.extras || {},
+        portal.token,
+        portal.server_url,
+        portal.portal_base
+      );
+      const epg = await client.getShortEpg(channelId, 8);
+      const newToken = client.getToken();
+      if (newToken && newToken !== portal.token) {
+        updatePortalToken(portal.id, newToken);
+      }
+
+      epgCache.set(cacheKey, { expiresAt: Date.now() + 60_000, data: epg });
+      res.json({ epg });
+    })
+  );
+
+  // Delete single portal
+  router.delete('/:portalId', (req, res) => {
+    const state = deletePortal(req.params.portalId);
+    res.json({ success: true, state });
+  });
+
+  // Clear all portals
+  router.delete('/', (_req, res) => {
+    clearAllPortals();
+    res.json({
+      success: true,
+      state: { activePortalId: null, portals: [] },
+    });
+  });
+
+  return router;
+}

@@ -1,0 +1,120 @@
+export interface ComputedDeviceInfo {
+  mac: string;
+  sn: string;
+  snCut: string;
+  deviceId: string;
+  deviceId2: string;
+  signature: string;
+  model: string;
+}
+
+export interface PortalProfile {
+  id: string;
+  login: string;
+  name: string;
+  expiry: string | null;
+  tariff: string;
+  status?: string;
+  maxConnections?: string;
+}
+
+export interface PortalConfig {
+  id: string;
+  type: 'stalker' | 'm3u';
+  isDemo?: boolean;
+  name: string;
+  url: string;
+  mac: string;
+  model: string;
+  token: string;
+  random: string;
+  server_url: string;
+  portal_base: string;
+  device: ComputedDeviceInfo;
+  extras?: {
+    sn_cut?: string;
+    device_id?: string;
+    device_id2?: string;
+    signature?: string;
+  };
+  profile: PortalProfile;
+  channelCount: number;
+  lastSyncedAt: string | null;
+  saved_at: string;
+}
+
+export interface PortalsState {
+  activePortalId: string | null;
+  portals: PortalConfig[];
+}
+
+export interface ChannelItem {
+  id: string;
+  name: string;
+  cmd: string;
+  logo: string;
+  genre_id: string;
+  genre_name: string;
+  number: number;
+  hd?: boolean;
+  archive?: boolean;
+  directHttps?: boolean;
+}
+
+export interface GenreSummary {
+  id: string;
+  name: string;
+  count: number;
+}
+
+export interface ChannelStore {
+  portalId: string;
+  fetched_at: string | null;
+  count: number;
+  genres: GenreSummary[];
+  channels: ChannelItem[];
+}
+
+export interface EpgEntry {
+  id: string;
+  name: string;
+  descr: string;
+  startTimestamp: number;
+  stopTimestamp: number;
+  time: string;
+  timeTo: string;
+}
+
+export interface UserState {
+  username: string;
+  streamProxy: boolean;
+  xorKeyPreview: string;
+  playlistTokenEnabled: boolean;
+  playlistToken: string;
+  idleTimeoutMinutes: number;
+  favorites: Record<string, string[]>;
+  recentChannels: Array<{ portalId: string; channelId: string; watchedAt: number }>;
+  createdAt: string;
+}
+
+export interface AuthStatusResponse {
+  isSetupRequired: boolean;
+  authenticated: boolean;
+  expired?: boolean;
+  user?: UserState;
+}
+
+export interface ResolvedStreamInfo {
+  success: boolean;
+  portalId: string;
+  channelId: string;
+  isDemo: boolean;
+  proxyEnabled: boolean;
+  proxyStreamUrl: string;
+  directStreamUrl: string;
+  isDirectHttps: boolean;
+  streamKind: 'hls' | 'mpegts' | 'mp4';
+  error?: string;
+}
+
+export type ActiveTab = 'tv' | 'portals' | 'playlist';

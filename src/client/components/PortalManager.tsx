@@ -1,0 +1,816 @@
+import React, { useEffect, useState } from 'react';
+import {
+  Plug,
+  Sparkles,
+  RefreshCw,
+  Trash2,
+  CheckCircle2,
+  Sliders,
+  UserCheck,
+  Copy,
+  Check,
+  FileUp,
+  Tv,
+  AlertTriangle,
+  Wand2,
+  Edit3,
+} from 'lucide-react';
+import { api } from '../api';
+import type {
+  ComputedDeviceInfo,
+  PortalConfig,
+  PortalsState,
+} from '../types';
+
+const STB_MODELS = [
+  'MAG250',
+  'MAG254',
+  'MAG256',
+  'MAG322',
+  'MAG324',
+  'MAG349',
+  'MAG351',
+  'MAG420',
+  'MAG424',
+  'MAG520',
+  'MAG524',
+];
+
+interface PortalManagerProps {
+  portalsState: PortalsState;
+  activePortal: PortalConfig | null;
+  onStateUpdated: (nextState: PortalsState, openTv?: boolean) => void;
+  showToast: (type: 'success' | 'error', msg: string) => void;
+}
+
+function formatMacInput(raw: string): string {
+  const hex = raw.replace(/[^0-9A-Fa-f]/g, '').slice(0, 12).toUpperCase();
+  return (hex.match(/.{1,2}/g) || []).join(':');
+}
+
+function randomMagMac(): string {
+  const randByte = () =>
+    Math.floor(Math.random() * 256)
+      .toString(16)
+      .padStart(2, '0')
+      .toUpperCase();
+  return `00:1A:79:${randByte()}:${randByte()}:${randByte()}`;
+}
+
+export const PortalManager: React.FC<PortalManagerProps> = ({
+  portalsState,
+  activePortal,
+  onStateUpdated,
+  showToast,
+}) => {
+  const [editingId, setEditingId] = useState<string>('');
+  const [name, setName] = useState('');
+  const [model, setModel] = useState('MAG250');
+  const [url, setUrl] = useState('');
+  const [mac, setMac] = useState('');
+  const [showAdvanced, setShowAdvanced] = useState(false);
+  const [snCut, setSnCut] = useState('');
+  const [signature, setSignature] = useState('');
+  const [deviceId, setDeviceId] = useState('');
+  const [deviceId2, setDeviceId2] = useState('');
+  const [computedPreview, setComputedPreview] = useState<ComputedDeviceInfo | null>(null);
+
+  const [connecting, setConnecting] = useState(false);
+  const [demoLoading, setDemoLoading] = useState(false);
+  const [syncingId, setSyncingId] = useState<string | null>(null);
+
+  // M3U Import Form
+  const [m3uName, setM3uName] = useState('');
+  const [m3uUrl, setM3uUrl] = useState('');
+  const [m3uContent, setM3uContent] = useState('');
+  const [importingM3u, setImportingM3u] = useState(false);
+
+  const [copiedToken, setCopiedToken] = useState(false);
+  const [confirmWipeAll, setConfirmWipeAll] = useState(false);
+
+  // Live preview of auto-computed MD5/SHA256 device identifiers when typing MAC
+  useEffect(() => {
+    if (mac.length !== 17) {
+      setComputedPreview(null);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      api
+        .computeDevice(mac, model, {
+          sn_cut: snCut,
+          device_id: deviceId,
+          device_id2: deviceId2,
+          signature,
+        })
+        .then((res) => setComputedPreview(res.device))
+        .catch(() => {});
+    }, 200);
+    return () => window.clearTimeout(timer);
+  }, [mac, model, snCut, deviceId, deviceId2, signature]);
+
+  const populateForEdit = (p: PortalConfig) => {
+    setEditingId(p.id);
+    setName(p.name);
+    setModel(p.model || 'MAG250');
+    setUrl(p.url);
+    setMac(p.mac);
+    setSnCut(p.extras?.sn_cut || '');
+    setSignature(p.extras?.signature || '');
+    setDeviceId(p.extras?.device_id || '');
+    setDeviceId2(p.extras?.device_id2 || '');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  const resetForm = () => {
+    setEditingId('');
+    setName('');
+    setModel('MAG250');
+    setUrl('');
+    setMac('');
+    setSnCut('');
+    setSignature('');
+    setDeviceId('');
+    setDeviceId2('');
+  };
+
+  const handleConnectSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setConnecting(true);
+    try {
+      const res = await api.connectPortal({
+        id: editingId || undefined,
+        name,
+        url,
+        mac,
+        model,
+        sn_cut: snCut,
+        signature,
+        device_id: deviceId,
+        device_id2: deviceId2,
+      });
+      onStateUpdated(res.state, res.syncedCount > 0);
+      resetForm();
+      if (res.syncWarning) {
+        showToast('error', res.syncWarning);
+      } else {
+        showToast(
+          'success',
+          `Connected "${name}" — synced ${res.syncedCount.toLocaleString()} channels!`
+        );
+      }
+    } catch (err) {
+      showToast('error', (err as Error).message || 'Stalker handshake failed');
+    } finally {
+      setConnecting(false);
+    }
+  };
+
+  const handleConnectDemo = async () => {
+    setDemoLoading(true);
+    try {
+      const res = await api.connectDemoPortal();
+      onStateUpdated(res.state, true);
+      showToast(
+        'success',
+        `Demo STB Bouquet connected with ${res.syncedCount} live test channels!`
+      );
+    } catch (err) {
+      showToast('error', (err as Error).message || 'Failed to launch Demo Portal');
+    } finally {
+      setDemoLoading(false);
+    }
+  };
+
+  const handleImportM3u = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setImportingM3u(true);
+    try {
+      const res = await api.importM3u({
+        name: m3uName,
+        url: m3uUrl,
+        content: m3uContent,
+      });
+      onStateUpdated(res.state, true);
+      setM3uName('');
+      setM3uUrl('');
+      setM3uContent('');
+      showToast(
+        'success',
+        `Imported "${m3uName}" (${res.syncedCount.toLocaleString()} channels)!`
+      );
+    } catch (err) {
+      showToast('error', (err as Error).message || 'M3U import failed');
+    } finally {
+      setImportingM3u(false);
+    }
+  };
+
+  const handleResync = async (portalId: string) => {
+    setSyncingId(portalId);
+    try {
+      const res = await api.syncPortal(portalId);
+      onStateUpdated(res.state, false);
+      showToast('success', `${res.count.toLocaleString()} channels synced!`);
+    } catch (err) {
+      showToast('error', (err as Error).message || 'Sync failed');
+    } finally {
+      setSyncingId(null);
+    }
+  };
+
+  const handleDeletePortal = async (p: PortalConfig) => {
+    try {
+      const res = await api.deletePortal(p.id);
+      onStateUpdated(res.state, false);
+      showToast('success', `Removed portal "${p.name}".`);
+    } catch (err) {
+      showToast('error', (err as Error).message || 'Failed to delete portal');
+    }
+  };
+
+  const handleWipeAll = async () => {
+    try {
+      const res = await api.clearAllPortals();
+      setConfirmWipeAll(false);
+      onStateUpdated(res.state, false);
+      showToast('success', 'All portal credentials and cached channels wiped.');
+    } catch (err) {
+      showToast('error', (err as Error).message || 'Wipe failed');
+    }
+  };
+
+  return (
+    <div className="flex-1 overflow-y-auto p-4 sm:p-6">
+      <div className="max-w-5xl mx-auto space-y-6">
+        {/* Demo Quick-Start Banner */}
+        <div className="rounded-2xl bg-gradient-to-r from-sky-500/15 via-indigo-500/15 to-purple-500/15 border border-sky-500/30 p-4 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
+          <div className="flex items-start gap-3">
+            <div className="w-10 h-10 rounded-xl bg-sky-500/20 border border-sky-500/30 flex items-center justify-center shrink-0 text-sky-300">
+              <Sparkles className="w-5 h-5" />
+            </div>
+            <div>
+              <h3 className="text-sm font-bold text-white">
+                Built-in Stalker Portal Simulator &amp; Test Bouquet
+              </h3>
+              <p className="text-xs text-slate-300/85 mt-0.5">
+                Want to test handshake, EPG guide, XOR HLS proxy, and Web STB playback right away? Connect the built-in Demo STB Bouquet with 1 click.
+              </p>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            disabled={demoLoading}
+            onClick={handleConnectDemo}
+            className="shrink-0 px-4 py-2 rounded-xl bg-sky-500 hover:bg-sky-400 text-slate-950 font-bold text-xs flex items-center gap-1.5 shadow-lg shadow-sky-500/20 cursor-pointer transition"
+          >
+            {demoLoading ? (
+              <span className="w-3.5 h-3.5 border-2 border-slate-950/30 border-t-slate-950 rounded-full animate-spin" />
+            ) : (
+              <Tv className="w-3.5 h-3.5" />
+            )}
+            <span>Connect Demo Bouquet</span>
+          </button>
+        </div>
+
+        {/* Saved Portals List (Multi-Portal Switcher) */}
+        {portalsState.portals.length > 0 && (
+          <div className="rounded-2xl bg-slate-900/90 border border-slate-800 overflow-hidden">
+            <div className="px-5 py-3.5 bg-slate-950/50 border-b border-slate-800 flex items-center justify-between">
+              <h2 className="text-sm font-bold text-white flex items-center gap-2">
+                <CheckCircle2 className="w-4 h-4 text-emerald-400" />
+                Configured Portals ({portalsState.portals.length})
+              </h2>
+              <button
+                type="button"
+                onClick={() => setConfirmWipeAll(true)}
+                className="text-xs font-semibold text-rose-400 hover:text-rose-300 flex items-center gap-1 cursor-pointer"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                Delete All
+              </button>
+            </div>
+
+            <div className="divide-y divide-slate-800/80">
+              {portalsState.portals.map((p) => {
+                const isActive = p.id === portalsState.activePortalId;
+                return (
+                  <div
+                    key={p.id}
+                    className={`p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
+                      isActive ? 'bg-sky-500/5' : ''
+                    }`}
+                  >
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span className="text-sm font-bold text-white">{p.name}</span>
+                        {isActive && (
+                          <span className="text-[10px] font-bold uppercase px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">
+                            Active
+                          </span>
+                        )}
+                        <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-slate-800 text-slate-300">
+                          {p.type === 'm3u' ? 'M3U8' : p.model}
+                        </span>
+                        <span className="text-xs text-sky-400 font-semibold">
+                          {p.channelCount.toLocaleString()} channels
+                        </span>
+                      </div>
+                      <div className="text-xs font-mono text-slate-400 truncate mt-1">
+                        {p.mac} • {p.url}
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-2 shrink-0 flex-wrap">
+                      {!isActive && (
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            const res = await api.activatePortal(p.id);
+                            onStateUpdated(res.state, false);
+                            showToast('success', `Switched active portal to "${p.name}".`);
+                          }}
+                          className="px-3 py-1.5 rounded-lg bg-sky-500/15 hover:bg-sky-500/25 text-sky-300 border border-sky-500/30 text-xs font-semibold cursor-pointer"
+                        >
+                          Set Active
+                        </button>
+                      )}
+
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          if (!isActive) {
+                            const res = await api.activatePortal(p.id);
+                            onStateUpdated(res.state, true);
+                          } else {
+                            onStateUpdated(portalsState, true);
+                          }
+                        }}
+                        className="px-3 py-1.5 rounded-lg bg-gradient-to-r from-sky-500 to-indigo-600 text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <Tv className="w-3.5 h-3.5" />
+                        Watch TV
+                      </button>
+
+                      <button
+                        type="button"
+                        disabled={syncingId === p.id}
+                        onClick={() => handleResync(p.id)}
+                        title="Force Resync Channels"
+                        className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 cursor-pointer"
+                      >
+                        <RefreshCw
+                          className={`w-3.5 h-3.5 ${
+                            syncingId === p.id ? 'animate-spin text-sky-400' : ''
+                          }`}
+                        />
+                      </button>
+
+                      {p.type === 'stalker' && (
+                        <button
+                          type="button"
+                          onClick={() => populateForEdit(p)}
+                          title="Edit Portal Credentials"
+                          className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 cursor-pointer"
+                        >
+                          <Edit3 className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+
+                      <button
+                        type="button"
+                        onClick={() => handleDeletePortal(p)}
+                        title="Delete Portal"
+                        className="p-1.5 rounded-lg bg-slate-800 hover:bg-rose-500/20 text-slate-400 hover:text-rose-300 border border-slate-700 cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        {/* Two-Column Forms: Stalker Portal Setup + Custom M3U Import */}
+        <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+          {/* Stalker Portal Setup Card (2/3 width) */}
+          <div className="lg:col-span-2 rounded-2xl bg-slate-900/90 border border-slate-800 overflow-hidden">
+            <div className="px-5 py-4 bg-slate-950/50 border-b border-slate-800 flex items-center justify-between">
+              <div className="flex items-center gap-3">
+                <div className="w-9 h-9 rounded-lg bg-sky-500/15 border border-sky-500/30 text-sky-400 flex items-center justify-center">
+                  <Plug className="w-4 h-4" />
+                </div>
+                <div>
+                  <h2 className="text-sm font-bold text-white">
+                    {editingId ? 'Update Stalker Portal' : 'Add Stalker / Ministra Portal'}
+                  </h2>
+                  <p className="text-xs text-slate-400">
+                    Automated MAG handshake, token verification &amp; channel sync
+                  </p>
+                </div>
+              </div>
+              {editingId && (
+                <button
+                  type="button"
+                  onClick={resetForm}
+                  className="text-xs text-slate-400 hover:text-white cursor-pointer"
+                >
+                  Cancel Edit
+                </button>
+              )}
+            </div>
+
+            <form onSubmit={handleConnectSubmit} className="p-5 space-y-4">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-300 mb-1.5">
+                    Portal Name
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={name}
+                    onChange={(e) => setName(e.target.value)}
+                    placeholder="My IPTV Provider"
+                    className="w-full bg-slate-950 border border-slate-700/80 focus:border-sky-500 rounded-xl px-3.5 py-2 text-sm text-white placeholder:text-slate-600 outline-none"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-300 mb-1.5">
+                    STB Device Model
+                  </label>
+                  <select
+                    value={model}
+                    onChange={(e) => setModel(e.target.value)}
+                    className="w-full bg-slate-950 border border-slate-700/80 focus:border-sky-500 rounded-xl px-3.5 py-2 text-sm text-white outline-none"
+                  >
+                    {STB_MODELS.map((m) => (
+                      <option key={m} value={m}>
+                        {m}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-300 mb-1.5">
+                  Portal URL
+                </label>
+                <input
+                  type="url"
+                  required
+                  value={url}
+                  onChange={(e) => setUrl(e.target.value)}
+                  placeholder="http://example.com:8080/stalker_portal/c/"
+                  className="w-full bg-slate-950 border border-slate-700/80 focus:border-sky-500 rounded-xl px-3.5 py-2 text-sm font-mono text-white placeholder:text-slate-600 outline-none"
+                />
+              </div>
+
+              <div>
+                <div className="flex items-center justify-between mb-1.5">
+                  <label className="text-xs font-semibold text-slate-300">
+                    MAC Address
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => setMac(randomMagMac())}
+                    className="inline-flex items-center gap-1 text-[11px] text-sky-400 hover:text-sky-300 cursor-pointer"
+                  >
+                    <Wand2 className="w-3 h-3" />
+                    Generate 00:1A:79 MAC
+                  </button>
+                </div>
+                <input
+                  type="text"
+                  required
+                  value={mac}
+                  onChange={(e) => setMac(formatMacInput(e.target.value))}
+                  placeholder="00:1A:79:XX:XX:XX"
+                  pattern="[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){5}"
+                  className="w-full bg-slate-950 border border-slate-700/80 focus:border-sky-500 rounded-xl px-3.5 py-2 text-sm font-mono tracking-wider text-sky-300 placeholder:text-slate-600 outline-none"
+                />
+              </div>
+
+              {/* Advanced Identifiers Toggle */}
+              <div>
+                <button
+                  type="button"
+                  onClick={() => setShowAdvanced((v) => !v)}
+                  className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-400 hover:text-slate-200 cursor-pointer"
+                >
+                  <Sliders className="w-3.5 h-3.5 text-sky-400" />
+                  <span>
+                    {showAdvanced ? 'Hide' : 'Show'} Advanced Device Identifiers (SN / Device ID / Signature)
+                  </span>
+                </button>
+
+                {showAdvanced && (
+                  <div className="mt-3 pt-3 border-t border-dashed border-slate-800 grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-[11px] font-semibold text-slate-400 mb-1">
+                        SN Cut (13 chars)
+                      </label>
+                      <input
+                        type="text"
+                        value={snCut}
+                        onChange={(e) => setSnCut(e.target.value)}
+                        placeholder={computedPreview?.snCut || 'Auto (MD5 derived)'}
+                        className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-1.5 text-xs font-mono text-slate-200 placeholder:text-slate-600 outline-none"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-semibold text-slate-400 mb-1">
+                        Signature (SHA-256)
+                      </label>
+                      <input
+                        type="text"
+                        value={signature}
+                        onChange={(e) => setSignature(e.target.value)}
+                        placeholder={
+                          computedPreview?.signature
+                            ? `${computedPreview.signature.slice(0, 18)}...`
+                            : 'Auto (SHA256 derived)'
+                        }
+                        className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-1.5 text-xs font-mono text-slate-200 placeholder:text-slate-600 outline-none"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-semibold text-slate-400 mb-1">
+                        Device ID 1
+                      </label>
+                      <input
+                        type="text"
+                        value={deviceId}
+                        onChange={(e) => setDeviceId(e.target.value)}
+                        placeholder={
+                          computedPreview?.deviceId
+                            ? `${computedPreview.deviceId.slice(0, 18)}...`
+                            : 'Auto (SHA256 derived)'
+                        }
+                        className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-1.5 text-xs font-mono text-slate-200 placeholder:text-slate-600 outline-none"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-semibold text-slate-400 mb-1">
+                        Device ID 2
+                      </label>
+                      <input
+                        type="text"
+                        value={deviceId2}
+                        onChange={(e) => setDeviceId2(e.target.value)}
+                        placeholder={
+                          computedPreview?.deviceId2
+                            ? `${computedPreview.deviceId2.slice(0, 18)}...`
+                            : 'Auto (Matches Device ID 1)'
+                        }
+                        className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-1.5 text-xs font-mono text-slate-200 placeholder:text-slate-600 outline-none"
+                      />
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              <button
+                type="submit"
+                disabled={connecting}
+                className="w-full py-2.5 px-4 rounded-xl bg-gradient-to-r from-sky-500 to-indigo-600 hover:from-sky-400 hover:to-indigo-500 disabled:opacity-50 text-white font-semibold text-sm shadow-lg shadow-sky-500/20 flex items-center justify-center gap-2 cursor-pointer transition"
+              >
+                {connecting ? (
+                  <>
+                    <span className="w-4 h-4 border-2 border-white/30 border-t-white rounded-full animate-spin" />
+                    <span>Performing Handshake &amp; Syncing...</span>
+                  </>
+                ) : (
+                  <>
+                    <Plug className="w-4 h-4" />
+                    <span>
+                      {editingId ? 'Save & Re-Sync Portal' : 'Connect & Fetch Playlist'}
+                    </span>
+                  </>
+                )}
+              </button>
+            </form>
+          </div>
+
+          {/* Custom M3U Playlist Importer Card (1/3 width) */}
+          <div className="rounded-2xl bg-slate-900/90 border border-slate-800 overflow-hidden flex flex-col">
+            <div className="px-5 py-4 bg-slate-950/50 border-b border-slate-800 flex items-center gap-3">
+              <div className="w-9 h-9 rounded-lg bg-indigo-500/15 border border-indigo-500/30 text-indigo-400 flex items-center justify-center">
+                <FileUp className="w-4 h-4" />
+              </div>
+              <div>
+                <h2 className="text-sm font-bold text-white">Import Custom M3U</h2>
+                <p className="text-xs text-slate-400">URL or .m3u/.m3u8 file</p>
+              </div>
+            </div>
+
+            <form onSubmit={handleImportM3u} className="p-5 space-y-3.5 flex-1 flex flex-col">
+              <div>
+                <label className="block text-xs font-semibold text-slate-300 mb-1">
+                  Playlist Name
+                </label>
+                <input
+                  type="text"
+                  required
+                  value={m3uName}
+                  onChange={(e) => setM3uName(e.target.value)}
+                  placeholder="Sports M3U"
+                  className="w-full bg-slate-950 border border-slate-700/80 focus:border-indigo-500 rounded-xl px-3 py-2 text-xs text-white placeholder:text-slate-600 outline-none"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-300 mb-1">
+                  Remote M3U URL (optional)
+                </label>
+                <input
+                  type="url"
+                  value={m3uUrl}
+                  onChange={(e) => setM3uUrl(e.target.value)}
+                  placeholder="https://example.com/list.m3u8"
+                  className="w-full bg-slate-950 border border-slate-700/80 focus:border-indigo-500 rounded-xl px-3 py-2 text-xs font-mono text-white placeholder:text-slate-600 outline-none"
+                />
+              </div>
+
+              <div className="flex-1">
+                <div className="flex items-center justify-between mb-1">
+                  <label className="text-xs font-semibold text-slate-300">
+                    Or Paste / Upload .m3u
+                  </label>
+                  <label className="text-[11px] text-indigo-400 hover:text-indigo-300 cursor-pointer">
+                    Choose File
+                    <input
+                      type="file"
+                      accept=".m3u,.m3u8,.txt"
+                      className="hidden"
+                      onChange={(e) => {
+                        const file = e.target.files?.[0];
+                        if (!file) return;
+                        if (!m3uName) setM3uName(file.name.replace(/\.m3u8?$/i, ''));
+                        file.text().then((txt) => setM3uContent(txt));
+                      }}
+                    />
+                  </label>
+                </div>
+                <textarea
+                  rows={4}
+                  value={m3uContent}
+                  onChange={(e) => setM3uContent(e.target.value)}
+                  placeholder="#EXTM3U&#10;#EXTINF:-1,Channel&#10;https://..."
+                  className="w-full bg-slate-950 border border-slate-700/80 focus:border-indigo-500 rounded-xl p-2.5 text-[11px] font-mono text-slate-200 placeholder:text-slate-600 outline-none resize-none"
+                />
+              </div>
+
+              <button
+                type="submit"
+                disabled={importingM3u}
+                className="w-full py-2.5 px-4 rounded-xl bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white font-semibold text-xs flex items-center justify-center gap-2 cursor-pointer transition"
+              >
+                <FileUp className="w-4 h-4" />
+                <span>{importingM3u ? 'Importing...' : 'Import M3U Playlist'}</span>
+              </button>
+            </form>
+          </div>
+        </div>
+
+        {/* Active Stalker Profile Inspector */}
+        {activePortal && (
+          <div className="rounded-2xl bg-slate-900/90 border border-slate-800 overflow-hidden">
+            <div className="px-5 py-3.5 bg-slate-950/50 border-b border-slate-800 flex items-center gap-3">
+              <div className="w-8 h-8 rounded-lg bg-emerald-500/15 border border-emerald-500/30 text-emerald-400 flex items-center justify-center">
+                <UserCheck className="w-4 h-4" />
+              </div>
+              <div>
+                <h2 className="text-sm font-bold text-white">
+                  Active Subscriber Profile — {activePortal.name}
+                </h2>
+                <p className="text-xs text-slate-400">
+                  Synced {activePortal.channelCount.toLocaleString()} channels •{' '}
+                  {activePortal.profile.expiry
+                    ? `Expires: ${activePortal.profile.expiry}`
+                    : 'No expiration reported'}
+                </p>
+              </div>
+            </div>
+
+            <div className="p-5 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+              <div className="p-3 rounded-xl bg-slate-950/70 border border-slate-800">
+                <div className="text-[10px] uppercase font-bold text-slate-500">
+                  Account Owner
+                </div>
+                <div className="text-sm font-bold text-white mt-0.5 truncate">
+                  {activePortal.profile.name || 'Subscriber'}
+                </div>
+              </div>
+
+              <div className="p-3 rounded-xl bg-slate-950/70 border border-slate-800">
+                <div className="text-[10px] uppercase font-bold text-slate-500">
+                  Login / Profile ID
+                </div>
+                <div className="text-sm font-mono font-semibold text-emerald-400 mt-0.5 truncate">
+                  {activePortal.profile.login || 'stb'}{' '}
+                  {activePortal.profile.id ? `(#${activePortal.profile.id})` : ''}
+                </div>
+              </div>
+
+              <div className="p-3 rounded-xl bg-slate-950/70 border border-slate-800">
+                <div className="text-[10px] uppercase font-bold text-slate-500">
+                  Billing Expiry
+                </div>
+                <div className="text-sm font-semibold text-sky-300 mt-0.5 truncate">
+                  {activePortal.profile.expiry || 'Unlimited / Active'}
+                </div>
+              </div>
+
+              <div className="p-3 rounded-xl bg-slate-950/70 border border-slate-800">
+                <div className="text-[10px] uppercase font-bold text-slate-500">
+                  Tariff Bouquet
+                </div>
+                <div className="text-sm font-semibold text-slate-200 mt-0.5 truncate">
+                  {activePortal.profile.tariff || 'Standard IPTV'}
+                </div>
+              </div>
+
+              {activePortal.token && (
+                <div className="sm:col-span-2 lg:col-span-4 p-3 rounded-xl bg-slate-950/70 border border-slate-800 flex items-center justify-between gap-3">
+                  <div className="min-w-0">
+                    <div className="text-[10px] uppercase font-bold text-slate-500">
+                      Stalker Bearer Token &amp; Endpoint
+                    </div>
+                    <div className="font-mono text-xs text-sky-400 truncate mt-0.5">
+                      {activePortal.token} — {activePortal.server_url}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      navigator.clipboard?.writeText(activePortal.token);
+                      setCopiedToken(true);
+                      setTimeout(() => setCopiedToken(false), 1600);
+                    }}
+                    className="px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-300 flex items-center gap-1.5 shrink-0 cursor-pointer"
+                  >
+                    {copiedToken ? (
+                      <>
+                        <Check className="w-3.5 h-3.5 text-emerald-400" />
+                        <span>Copied</span>
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="w-3.5 h-3.5" />
+                        <span>Copy Token</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Delete All Portals Confirmation Modal */}
+      {confirmWipeAll && (
+        <div
+          onClick={() => setConfirmWipeAll(false)}
+          className="fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-4"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="max-w-md w-full rounded-2xl bg-slate-900 border border-slate-700 p-6 shadow-2xl space-y-4"
+          >
+            <div className="w-12 h-12 rounded-full bg-rose-500/15 border border-rose-500/30 text-rose-400 flex items-center justify-center mx-auto">
+              <AlertTriangle className="w-6 h-6" />
+            </div>
+            <div className="text-center">
+              <h3 className="text-base font-bold text-white">Delete All Portals?</h3>
+              <p className="text-xs text-slate-400 mt-1 leading-relaxed">
+                This will permanently erase all saved Stalker portals, tokens, and cached channel lists from this server.
+              </p>
+            </div>
+            <div className="flex items-center gap-3 pt-2">
+              <button
+                type="button"
+                onClick={() => setConfirmWipeAll(false)}
+                className="flex-1 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={handleWipeAll}
+                className="flex-1 py-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold cursor-pointer"
+              >
+                Yes, Wipe Everything
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

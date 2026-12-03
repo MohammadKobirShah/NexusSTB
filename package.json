@@ -1,0 +1,36 @@
+{
+  "name": "nexus-stb",
+  "version": "2.0.0",
+  "description": "NexusSTB — Next-Gen Stalker Portal Manager, XOR HLS/MPEG-TS Stream Proxy & Web Set-Top Box Live TV Player",
+  "type": "module",
+  "scripts": {
+    "dev": "NODE_ENV=development tsx src/server/index.ts",
+    "build": "vite build && tsc -p tsconfig.server.json",
+    "start": "NODE_ENV=production node dist/server/index.js",
+    "typecheck": "tsc --noEmit",
+    "test": "tsx tests/e2e.test.ts"
+  },
+  "dependencies": {
+    "cookie-parser": "^1.4.7",
+    "express": "^4.21.2",
+    "hls.js": "^1.5.20",
+    "lucide-react": "^0.469.0",
+    "mpegts.js": "^1.8.0",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1"
+  },
+  "devDependencies": {
+    "@types/cookie-parser": "^1.4.8",
+    "@types/express": "^4.17.21",
+    "@types/node": "^22.10.2",
+    "@types/react": "^18.3.18",
+    "@types/react-dom": "^18.3.5",
+    "@vitejs/plugin-react": "^4.3.4",
+    "autoprefixer": "^10.4.20",
+    "postcss": "^8.4.49",
+    "tailwindcss": "^3.4.17",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2",
+    "vite": "^6.0.6"
+  }
+}
