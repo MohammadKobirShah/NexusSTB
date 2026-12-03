@@ -72,6 +72,7 @@ export interface GenreSummary {
   name: string;
   count: number;
   lang?: DetectedLanguage;
+  isAdult?: boolean;
 }
 
 export interface ChannelStore {

@@ -354,6 +354,7 @@ export function createDemoPortalRouter(): Router {
     const channels = getDemoChannels(PORT);
 
     if (type === 'itv' && action === 'get_all_channels') {
+      // Just like real Infomir Stalker/Ministra servers, get_all_channels omits censored=1 channels!
       const data: Array<Record<string, unknown>> = channels.map((ch) => ({
         id: ch.id,
         name: ch.name,
@@ -365,20 +366,67 @@ export function createDemoPortalRouter(): Router {
         censored: 0,
         enable_tv_archive: 1,
       }));
-      if (isAdultTestMac) {
-        data.push({
+      res.json({ js: { total_items: data.length, data } });
+      return;
+    }
+
+    if (type === 'itv' && action === 'get_ordered_list') {
+      const genre = String(req.query.genre || '*');
+      const page = Number(req.query.p || 1);
+      if (page > 1) {
+        res.json({ js: { total_items: 0, max_page_items: 14, cur_page: page, data: [] } });
+        return;
+      }
+
+      if (genre === '99') {
+        // Real Stalker servers return censored=1 channels when querying get_ordered_list for that genre!
+        const adultEntry = {
           id: '199',
-          name: 'Redlight XXX 18+ Adult Club',
+          name: isAdultTestMac
+            ? 'Redlight XXX 18+ Adult Club'
+            : 'Late Night 18+ Cinema (Parental Demo)',
           number: '199',
           tv_genre_id: '99',
-          cmd: 'ffrt http://localhost/ch/107',
-          logo: 'nexus-local.svg',
+          cmd: 'ffrt http://localhost/ch/103',
+          logo: 'nexus-sintel.svg',
           hd: 1,
           censored: 1,
           enable_tv_archive: 0,
+        };
+        res.json({
+          js: {
+            total_items: 1,
+            max_page_items: 14,
+            cur_page: 1,
+            data: [adultEntry],
+          },
         });
+        return;
       }
-      res.json({ js: { total_items: data.length, data } });
+
+      const filtered =
+        genre === '*'
+          ? channels
+          : channels.filter((c) => c.genreId === genre);
+      const data = filtered.map((ch) => ({
+        id: ch.id,
+        name: ch.name,
+        number: String(ch.number),
+        tv_genre_id: ch.genreId,
+        cmd: `ffrt http://localhost/ch/${ch.id}`,
+        logo: `${ch.slug}.svg`,
+        hd: 1,
+        censored: 0,
+        enable_tv_archive: 1,
+      }));
+      res.json({
+        js: {
+          total_items: data.length,
+          max_page_items: 14,
+          cur_page: 1,
+          data,
+        },
+      });
       return;
     }
 

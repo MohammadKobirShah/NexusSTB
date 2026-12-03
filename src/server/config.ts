@@ -20,6 +20,8 @@ export const SUPPORTED_STB_MODELS = [
   'MAG250',
   'MAG254',
   'MAG256',
+  'MAG270',
+  'MAG275',
   'MAG322',
   'MAG324',
   'MAG349',

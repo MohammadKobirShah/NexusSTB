@@ -20,7 +20,7 @@
   - **Original Parental Control Password Gate**: Turning the Adult Filter **OFF** requires verifying the Stalker Portal account's original `parent_password` (never exposed to client JSON, protected by brute-force rate limiting); re-locking back **ON** is instant in 1 click.
   - **Primary Bangla (`#1`) & Secondary Hindi (`#2`) Priority**: Automatically prioritizes **Bangla** bouquets/channels first and **Hindi** second across channel lists, Smart TV Guide, `/playlist.m3u` exports, and multi-audio HLS stream selection.
 - **📟 Complete Stalker / Ministra Engine**:
-  - Supports `MAG250`, `MAG254`, `MAG256`, `MAG322`, `MAG324`, `MAG349`, `MAG351`, `MAG420`, `MAG424`, `MAG520`, and `MAG524`.
+  - Supports `MAG250`, `MAG254`, `MAG256`, `MAG270`, `MAG275`, `MAG322`, `MAG324`, `MAG349`, `MAG351`, `MAG420`, `MAG424`, `MAG520`, and `MAG524`.
   - Automatically computes `SN`, `SN Cut`, `Device ID 1`, `Device ID 2`, and `Signature` from your MAC address (with optional manual overrides).
   - Multi-endpoint auto-discovery (`/stalker_portal/server/load.php`, `/server/load.php`, `/portal.php`), automatic token refresh on expiry, paginated fallback sync, and Short EPG (`get_short_epg`).
   - **Multi-Portal + Custom M3U Support**: Save and switch between multiple Stalker portals and external `.m3u` / `.m3u8` playlists.

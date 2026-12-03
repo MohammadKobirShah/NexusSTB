@@ -59,6 +59,10 @@ export const TvGuideOverlay: React.FC<TvGuideOverlayProps> = ({
     () => channels.filter((c) => c.lang === 'hindi').length,
     [channels]
   );
+  const adultCount = useMemo(
+    () => channels.filter((c) => c.censored).length,
+    [channels]
+  );
 
   const bouquetItems = useMemo(() => {
     const base = [
@@ -70,18 +74,21 @@ export const TvGuideOverlay: React.FC<TvGuideOverlayProps> = ({
     if (hindiCount > 0) {
       base.push({ key: '__HINDI__', label: '🇮🇳 Hindi TV', count: hindiCount, icon: 'lang' });
     }
+    if (adultCount > 0) {
+      base.push({ key: '__ADULT__', label: '🔞 18+ Adult', count: adultCount, icon: 'adult' });
+    }
     base.push(
       { key: '__FAV__', label: 'Favorites', count: favSet.size, icon: 'fav' },
       { key: '__RECENT__', label: 'Recently Watched', count: recentIds.length, icon: 'recent' },
       ...genres.map((g) => ({
         key: g.name,
-        label: g.name,
+        label: g.isAdult ? `🔞 ${g.name}` : g.name,
         count: g.count,
         icon: 'genre',
       }))
     );
     return base;
-  }, [channels.length, banglaCount, hindiCount, favSet.size, recentIds.length, genres]);
+  }, [channels.length, banglaCount, hindiCount, adultCount, favSet.size, recentIds.length, genres]);
 
   const filteredChannels = useMemo(() => {
     let list = channels;
@@ -89,6 +96,8 @@ export const TvGuideOverlay: React.FC<TvGuideOverlayProps> = ({
       list = channels.filter((c) => c.lang === 'bangla');
     } else if (selectedCategory === '__HINDI__') {
       list = channels.filter((c) => c.lang === 'hindi');
+    } else if (selectedCategory === '__ADULT__') {
+      list = channels.filter((c) => Boolean(c.censored));
     } else if (selectedCategory === '__FAV__') {
       list = channels.filter((c) => favSet.has(c.id));
     } else if (selectedCategory === '__RECENT__') {
@@ -485,6 +494,11 @@ export const TvGuideOverlay: React.FC<TvGuideOverlayProps> = ({
                           {ch.lang === 'hindi' && (
                             <span className="text-[9px] font-mono font-bold px-1.5 rounded bg-amber-500/20 text-amber-300 border border-amber-500/35 shrink-0">
                               HI
+                            </span>
+                          )}
+                          {ch.censored && (
+                            <span className="text-[9px] font-mono font-bold px-1.5 rounded bg-rose-500/25 text-rose-300 border border-rose-500/40 shrink-0">
+                              18+
                             </span>
                           )}
                           {ch.hd && (

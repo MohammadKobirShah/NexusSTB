@@ -367,21 +367,31 @@ export function sortChannelsByLanguagePriority<T extends ChannelItem>(
 export function buildSortedGenreSummaries(
   channels: ChannelItem[],
   primary: SupportedPriorityLang = 'bangla',
-  secondary: SupportedPriorityLang = 'hindi'
-): Array<{ id: string; name: string; count: number; lang: DetectedLanguage }> {
+  secondary: SupportedPriorityLang = 'hindi',
+  prioritizeUnlockedAdult = false
+): Array<{ id: string; name: string; count: number; lang: DetectedLanguage; isAdult: boolean }> {
   const map = new Map<
     string,
-    { id: string; name: string; count: number; banglaCount: number; hindiCount: number }
+    {
+      id: string;
+      name: string;
+      count: number;
+      banglaCount: number;
+      hindiCount: number;
+      adultCount: number;
+    }
   >();
 
   for (const ch of channels) {
     const gname = ch.genre_name || 'General';
     const chLang = detectChannelLanguage(ch);
+    const chAdult = isAdultChannel(ch);
     const existing = map.get(gname);
     if (existing) {
       existing.count++;
       if (chLang === 'bangla') existing.banglaCount++;
       if (chLang === 'hindi') existing.hindiCount++;
+      if (chAdult) existing.adultCount++;
     } else {
       map.set(gname, {
         id: ch.genre_id || '0',
@@ -389,6 +399,7 @@ export function buildSortedGenreSummaries(
         count: 1,
         banglaCount: chLang === 'bangla' ? 1 : 0,
         hindiCount: chLang === 'hindi' ? 1 : 0,
+        adultCount: chAdult ? 1 : 0,
       });
     }
   }
@@ -402,17 +413,27 @@ export function buildSortedGenreSummaries(
         lang = 'hindi';
       }
     }
+    const isAdult = isAdultGenreName(g.name) || (g.adultCount > 0 && g.adultCount >= g.count * 0.5);
     return {
       id: g.id,
       name: g.name,
       count: g.count,
       lang,
+      isAdult,
     };
   });
 
   return list.sort((a, b) => {
-    const rankA = getLanguagePriorityRank(a.lang, primary, secondary);
-    const rankB = getLanguagePriorityRank(b.lang, primary, secondary);
+    const getGroupOrder = (item: typeof a): number => {
+      const baseRank = getLanguagePriorityRank(item.lang, primary, secondary);
+      if (baseRank === 0) return 0; // 1st: Primary (Bangla)
+      if (baseRank === 1) return 1; // 2nd: Secondary (Hindi)
+      if (prioritizeUnlockedAdult && item.isAdult) return 2; // 3rd when unlocked: 18+ Adult bouquets visible without scrolling past 80 countries!
+      return 3; // 4th: All other international bouquets
+    };
+
+    const rankA = getGroupOrder(a);
+    const rankB = getGroupOrder(b);
     if (rankA !== rankB) return rankA - rankB;
     return a.name.localeCompare(b.name);
   });

@@ -20,10 +20,10 @@ async function runFinalTests() {
   const baseUrl = 'http://127.0.0.1:3498';
   let sessionCookie = '';
 
-  const pass = (step: number, label: string) => console.log(`  ✅ [${String(step).padStart(2, '0')}/21] ${label}`);
+  const pass = (step: number, label: string) => console.log(`  ✅ [${String(step).padStart(2, '0')}/22] ${label}`);
 
   try {
-    console.log('\n🔬 Running NexusSTB Final Verification Suite (21 Checks)...\n');
+    console.log('\n🔬 Running NexusSTB Final Verification Suite (22 Checks)...\n');
 
     // 01. /data HTTP Protection
     for (const p of ['/data', '/data/', '/data/users_account.json', '/data/portals.json']) {
@@ -107,7 +107,7 @@ async function runFinalTests() {
     assert.equal(devJson.device.signature.length, 64);
     pass(5, 'MAG250–MAG524 MD5/SHA-256 device identifier derivation verified');
 
-    // 06. Full Stalker Handshake, Profile & Channel Sync
+    // 06. Full Stalker Handshake, Profile & Channel Sync (with MAG270 + censored genre get_ordered_list)
     const connRes = await fetch(`${baseUrl}/api/portals/connect`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Cookie: sessionCookie },
@@ -115,15 +115,15 @@ async function runFinalTests() {
         name: 'Primary Stalker STB',
         url: `${baseUrl}/demo-stalker/stalker_portal/c/`,
         mac: '00:1A:79:4E:58:53',
-        model: 'MAG254',
+        model: 'MAG270',
       }),
     });
     assert.equal(connRes.status, 200);
     const connJson = await connRes.json();
     assert.equal(connJson.success, true);
-    assert.equal(connJson.syncedCount, 7);
+    assert.equal(connJson.syncedCount, 8); // 7 standard + 1 censored=1 fetched via get_ordered_list&genre=99
     const stalkerPortalId = connJson.portalId as string;
-    pass(6, 'Stalker handshake, Bearer profile verification & channel sync verified');
+    pass(6, 'Stalker handshake (MAG270), Bearer profile verification & censored genre sync verified');
 
     // 07. Legacy /sync.php?format=json Route
     const legacySync = await fetch(`${baseUrl}/sync.php?format=json`, {
@@ -132,7 +132,7 @@ async function runFinalTests() {
     assert.equal(legacySync.status, 200);
     const legacySyncJson = await legacySync.json();
     assert.equal(legacySyncJson.success, true);
-    assert.equal(legacySyncJson.count, 7);
+    assert.equal(legacySyncJson.count, 8);
     pass(7, 'Legacy /sync.php?format=json compatibility verified');
 
     // 08. Short EPG Retrieval
@@ -519,13 +519,21 @@ async function runFinalTests() {
     assert.equal(rightPin.status, 200);
     assert.equal((await rightPin.json()).user.adultFilterEnabled, false);
 
-    // Now channel #199 is visible when unlocked
+    // Now channel #199 AND its "For Adults 18+" category are visible & prioritized right after Bangla/Hindi!
     const chUnlocked = await (
       await fetch(`${baseUrl}/api/portals/${parentalPortalId}/channels`, {
         headers: { Cookie: sessionCookie },
       })
     ).json();
     assert.ok(chUnlocked.channels.some((c: { id: string }) => c.id === '199'));
+    assert.ok(
+      chUnlocked.genres.some(
+        (g: { name: string; isAdult?: boolean }) => g.name === 'For Adults 18+' && g.isAdult === true
+      ),
+      'Expected "For Adults 18+" category to be visible when Adult Filter is OFF'
+    );
+    // Verify unlocked Adult genre appears right after Bangla (0) & Hindi (1), at index 2!
+    assert.equal(chUnlocked.genres[2].name, 'For Adults 18+');
 
     // Re-locking back ON works in 1 click without needing a password
     const relockRes = await fetch(`${baseUrl}/api/auth/adult-filter`, {
@@ -557,7 +565,39 @@ async function runFinalTests() {
     assert.ok(banglaIdx > 0 && hindiIdx > banglaIdx && otherIdx > hindiIdx);
     pass(21, 'Primary Bangla -> Secondary Hindi channel & bouquet priority verified across API & M3U');
 
-    console.log('\n🎉 ALL 21/21 FINAL TESTS PASSED SUCCESSFULLY!\n');
+    // 22. MAG270 Device Derivation & Auto-Backfill of Legacy Pre-Synced Portals on Adult Unlock
+    const mag270DevRes = await fetch(`${baseUrl}/api/portals/compute-device`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: sessionCookie },
+      body: JSON.stringify({ mac: '00:1A:79:27:00:01', model: 'MAG270' }),
+    });
+    assert.equal(mag270DevRes.status, 200);
+    assert.equal((await mag270DevRes.json()).device.model, 'MAG270');
+
+    // Simulate a legacy channel file synced BEFORE adultGenresSynced existed (missing #199)
+    const { saveChannelsForPortal, loadChannelsForPortal } = await import('../src/server/storage.js');
+    const currentStore = loadChannelsForPortal(parentalPortalId)!;
+    const withoutAdult = currentStore.channels.filter((c) => !c.censored);
+    saveChannelsForPortal(parentalPortalId, withoutAdult, currentStore.fetched_at, false);
+    assert.equal(loadChannelsForPortal(parentalPortalId)!.channels.length, 7);
+
+    // Unlocking Adult Filter must auto-backfill missing censored=1 genre via get_ordered_list!
+    const backfillUnlock = await fetch(`${baseUrl}/api/auth/adult-filter`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: sessionCookie },
+      body: JSON.stringify({ enabled: false, password: '4589', portalId: parentalPortalId }),
+    });
+    assert.equal(backfillUnlock.status, 200);
+    const afterBackfill = await (
+      await fetch(`${baseUrl}/api/portals/${parentalPortalId}/channels`, {
+        headers: { Cookie: sessionCookie },
+      })
+    ).json();
+    assert.equal(afterBackfill.channels.length, 8);
+    assert.ok(afterBackfill.genres.some((g: { name: string }) => g.name === 'For Adults 18+'));
+    pass(22, 'MAG270 support & automatic censored=1 genre backfill on Adult Filter unlock verified');
+
+    console.log('\n🎉 ALL 22/22 FINAL TESTS PASSED SUCCESSFULLY!\n');
   } finally {
     server.close();
     fs.rmSync(tmpDataDir, { recursive: true, force: true });

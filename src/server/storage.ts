@@ -89,7 +89,14 @@ export interface ChannelStore {
   fetched_at: string;
   count: number;
   adultBlockedCount?: number;
-  genres: Array<{ id: string; name: string; count: number; lang?: DetectedLanguage }>;
+  adultGenresSynced?: boolean;
+  genres: Array<{
+    id: string;
+    name: string;
+    count: number;
+    lang?: DetectedLanguage;
+    isAdult?: boolean;
+  }>;
   channels: ChannelItem[];
 }
 
@@ -378,7 +385,8 @@ export function buildGenreSummary(
 export function saveChannelsForPortal(
   portalId: string,
   channels: ChannelItem[],
-  fetchedAt?: string
+  fetchedAt?: string,
+  adultGenresSynced = true
 ): ChannelStore {
   const timestamp = fetchedAt || new Date().toISOString();
   const genres = buildGenreSummary(channels);
@@ -386,6 +394,7 @@ export function saveChannelsForPortal(
     portalId,
     fetched_at: timestamp,
     count: channels.length,
+    adultGenresSynced,
     genres,
     channels,
   };

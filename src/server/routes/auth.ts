@@ -6,8 +6,10 @@ import {
   createSession,
   destroySession,
   getPortalById,
+  loadChannelsForPortal,
   loadPortalsState,
   loadUserAccount,
+  saveChannelsForPortal,
   savePortalsState,
   saveUserAccount,
   validateSession,
@@ -308,6 +310,30 @@ export function createAuthRouter(): Router {
       parentalAttemptTracker.delete(clientKey);
       user.adultFilterEnabled = false;
       saveUserAccount(user);
+
+      // Auto-backfill censored=1 Stalker genres if an already-connected portal was synced before adultGenresSynced!
+      const stateForBackfill = loadPortalsState();
+      for (const p of stateForBackfill.portals) {
+        if (p.type !== 'stalker') continue;
+        const store = loadChannelsForPortal(p.id);
+        if (store && !store.adultGenresSynced) {
+          try {
+            const client = new StalkerClient(
+              p.url,
+              p.mac,
+              p.model,
+              p.extras || {},
+              p.token,
+              p.server_url,
+              p.portal_base
+            );
+            const updatedChannels = await client.syncMissingAdultChannels(store.channels);
+            saveChannelsForPortal(p.id, updatedChannels, store.fetched_at, true);
+          } catch {
+            // ignore backfill network errors; user can manual resync if portal is temporarily offline
+          }
+        }
+      }
 
       res.json({
         success: true,
