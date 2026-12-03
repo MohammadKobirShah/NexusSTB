@@ -173,6 +173,36 @@ export const StbWorkspace: React.FC<StbWorkspaceProps> = ({
     () => channels.filter((c) => c.lang === 'hindi').length,
     [channels]
   );
+  const adultCount = useMemo(
+    () => channels.filter((c) => Boolean(c.censored)).length,
+    [channels]
+  );
+
+  // Auto-focus 18+ Adult bouquet immediately upon unlocking Adult Filter,
+  // and auto-reset back to All Channels immediately upon re-locking!
+  const prevAdultFilterRef = useRef<boolean>(user.adultFilterEnabled);
+  useEffect(() => {
+    const wasEnabled = prevAdultFilterRef.current;
+    if (wasEnabled && !user.adultFilterEnabled && adultCount > 0) {
+      prevAdultFilterRef.current = false;
+      setSelectedCategory('__ADULT__');
+      return;
+    }
+    if (!wasEnabled && user.adultFilterEnabled) {
+      prevAdultFilterRef.current = true;
+      if (
+        selectedCategory === '__ADULT__' ||
+        (selectedCategory !== '__ALL__' &&
+          selectedCategory !== '__BANGLA__' &&
+          selectedCategory !== '__HINDI__' &&
+          selectedCategory !== '__FAV__' &&
+          selectedCategory !== '__RECENT__' &&
+          !(channelStore?.genres || []).some((g) => g.name === selectedCategory))
+      ) {
+        setSelectedCategory('__ALL__');
+      }
+    }
+  }, [user.adultFilterEnabled, adultCount, selectedCategory, channelStore?.genres]);
 
   // Filtered & Sorted Channels (Default 'lang' preserves 1st: Bangla, 2nd: Hindi, 3rd: Others!)
   const filteredChannels = useMemo(() => {
@@ -182,6 +212,8 @@ export const StbWorkspace: React.FC<StbWorkspaceProps> = ({
       base = channels.filter((c) => c.lang === 'bangla');
     } else if (selectedCategory === '__HINDI__') {
       base = channels.filter((c) => c.lang === 'hindi');
+    } else if (selectedCategory === '__ADULT__') {
+      base = channels.filter((c) => Boolean(c.censored));
     } else if (selectedCategory === '__FAV__') {
       base = channels.filter((c) => favSet.has(c.id));
     } else if (selectedCategory === '__RECENT__') {
@@ -614,11 +646,14 @@ export const StbWorkspace: React.FC<StbWorkspaceProps> = ({
     ...(hindiCount > 0
       ? [{ key: '__HINDI__', label: `🇮🇳 Hindi (${hindiCount})` }]
       : []),
+    ...(adultCount > 0
+      ? [{ key: '__ADULT__', label: `🔞 18+ Adult (${adultCount})` }]
+      : []),
     { key: '__FAV__', label: `★ Favs (${favSet.size})` },
     { key: '__RECENT__', label: `↺ Recent (${recentIdsForPortal.length})` },
     ...(channelStore?.genres || []).map((g) => ({
       key: g.name,
-      label: `${g.name} (${g.count})`,
+      label: `${g.isAdult ? '🔞 ' : ''}${g.name} (${g.count})`,
     })),
   ];
 
@@ -1123,6 +1158,23 @@ export const StbWorkspace: React.FC<StbWorkspaceProps> = ({
                   </button>
                 )}
 
+                {adultCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setSelectedCategory('__ADULT__')}
+                    className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg text-xs font-medium transition cursor-pointer ${
+                      selectedCategory === '__ADULT__'
+                        ? 'bg-rose-500/20 text-rose-200 border border-rose-500/40 font-bold'
+                        : 'text-rose-300 hover:bg-slate-900'
+                    }`}
+                  >
+                    <span className="truncate">🔞 18+ Adult</span>
+                    <span className="text-[10px] font-mono text-rose-400">
+                      {adultCount}
+                    </span>
+                  </button>
+                )}
+
                 <button
                   type="button"
                   onClick={() => setSelectedCategory('__FAV__')}
@@ -1168,11 +1220,17 @@ export const StbWorkspace: React.FC<StbWorkspaceProps> = ({
                     onClick={() => setSelectedCategory(g.name)}
                     className={`w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg text-xs transition cursor-pointer ${
                       selectedCategory === g.name
-                        ? 'bg-sky-500/15 text-sky-300 border border-sky-500/30 font-semibold'
-                        : 'text-slate-400 hover:text-slate-200 hover:bg-slate-900'
+                        ? g.isAdult
+                          ? 'bg-rose-500/20 text-rose-200 border border-rose-500/40 font-semibold'
+                          : 'bg-sky-500/15 text-sky-300 border border-sky-500/30 font-semibold'
+                        : g.isAdult
+                          ? 'text-rose-300/90 hover:text-rose-200 hover:bg-slate-900'
+                          : 'text-slate-400 hover:text-slate-200 hover:bg-slate-900'
                     }`}
                   >
-                    <span className="truncate text-left">{g.name}</span>
+                    <span className="truncate text-left">
+                      {g.isAdult ? `🔞 ${g.name}` : g.name}
+                    </span>
                     <span className="text-[10px] font-mono text-slate-500 shrink-0">
                       {g.count}
                     </span>
@@ -1333,6 +1391,11 @@ export const StbWorkspace: React.FC<StbWorkspaceProps> = ({
                           {ch.lang === 'hindi' && (
                             <span className="text-[9px] font-mono font-bold px-1 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30 shrink-0">
                               HI
+                            </span>
+                          )}
+                          {ch.censored && (
+                            <span className="text-[9px] font-mono font-bold px-1 rounded bg-rose-500/20 text-rose-300 border border-rose-500/35 shrink-0">
+                              18+
                             </span>
                           )}
                           {ch.hd && (

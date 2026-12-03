@@ -366,6 +366,8 @@ export class StalkerClient {
       '?type=itv&action=get_all_genres&JsHttpRequest=1-xml',
     ];
 
+    const merged: Record<string, { title: string; censored: boolean }> = {};
+
     for (const ep of endpoints) {
       const res = await httpFetchBuffer(`${this.serverUrl}${ep}`, {
         headers: this.buildHeaders(true),
@@ -374,7 +376,6 @@ export class StalkerClient {
       const parsed = this.parseJsonLoose(res.body);
       const list = parsed?.js?.data ?? parsed?.js ?? parsed?.data;
       if (Array.isArray(list) && list.length > 0) {
-        const out: Record<string, { title: string; censored: boolean }> = {};
         for (const g of list) {
           if (!g || typeof g !== 'object') continue;
           const id = String(g.id ?? g.genre_id ?? '0');
@@ -386,12 +387,20 @@ export class StalkerClient {
             g.censored === true ||
             isAdultGenreName(title) ||
             isAdultGenreName(alias);
-          out[id] = { title, censored };
+          if (!merged[id]) {
+            merged[id] = { title, censored };
+          } else if (censored) {
+            merged[id].censored = true;
+          }
         }
-        return out;
+        // If get_genres already included censored/adult genres, no extra round-trip needed;
+        // otherwise also check get_all_genres in case get_genres hid censored=1 categories!
+        if (Object.values(merged).some((g) => g.censored)) {
+          break;
+        }
       }
     }
-    return {};
+    return merged;
   }
 
   public async getGenres(verify = true): Promise<Record<string, string>> {
@@ -403,13 +412,63 @@ export class StalkerClient {
     return out;
   }
 
+  private normalizeRawChannel(
+    ch: any,
+    fallbackIndex: number,
+    genreDetails: Record<string, { title: string; censored: boolean }>,
+    fallbackGenreId?: string
+  ): ChannelItem | null {
+    if (!ch || typeof ch !== 'object') return null;
+
+    const gid = String(ch.tv_genre_id ?? ch.genre_id ?? fallbackGenreId ?? '0');
+    const firstCmdFromList =
+      Array.isArray(ch.cmds) && ch.cmds[0]
+        ? String(ch.cmds[0].cmd ?? ch.cmds[0].url ?? '').trim()
+        : '';
+    const cmd = String(
+      ch.cmd ||
+        ch.url ||
+        firstCmdFromList ||
+        (ch.id ? `ffrt http://localhost/ch/${ch.id}` : '')
+    ).trim();
+    if (!cmd) return null;
+
+    const name = String(ch.name ?? ch.title ?? `Channel ${fallbackIndex}`).trim();
+    const gInfo = genreDetails[gid];
+    const genre_name = gInfo?.title || 'General';
+    const protocolCensored =
+      Boolean(Number(ch.censored ?? 0)) ||
+      ch.censored === true ||
+      Boolean(Number(ch.is_adult ?? ch.adult ?? ch.for_adults ?? 0)) ||
+      Number(ch.age_limit ?? 0) >= 18 ||
+      Boolean(gInfo?.censored);
+
+    const censored =
+      protocolCensored || isAdultChannel({ name, genre_name, cmd, censored: false });
+    const lang = detectChannelLanguage({ name, genre_name });
+
+    return {
+      id: String(ch.id ?? ch.channel_id ?? fallbackIndex),
+      name,
+      cmd,
+      logo: this.buildLogoUrl(String(ch.logo ?? '')),
+      genre_id: gid,
+      genre_name,
+      number: Number(ch.number ?? fallbackIndex) || fallbackIndex,
+      hd: Boolean(Number(ch.hd ?? 0)) || /\b(HD|FHD|4K|UHD)\b/i.test(name),
+      archive: Boolean(Number(ch.enable_tv_archive ?? 0)),
+      censored,
+      lang,
+    };
+  }
+
   public async getChannels(): Promise<ChannelItem[]> {
     if (!(await this.ensureToken())) return [];
 
     const genreDetails = await this.getGenreDetails(false);
 
     const res = await httpFetchBuffer(
-      `${this.serverUrl}?type=itv&action=get_all_channels&JsHttpRequest=1-xml`,
+      `${this.serverUrl}?type=itv&action=get_all_channels&include_censored=1&JsHttpRequest=1-xml`,
       {
         headers: this.buildHeaders(true),
         timeoutMs: 90_000,
@@ -435,71 +494,104 @@ export class StalkerClient {
     }
 
     if (raw.length === 0) {
-      raw = await this.fetchChannelsPaginated();
+      raw = await this.fetchChannelsPaginated('*', 350);
     }
 
     const channels: ChannelItem[] = [];
+    const seenChannelIds = new Set<string>();
+    const countPerGenre = new Map<string, number>();
+
     for (let i = 0; i < raw.length; i++) {
-      const ch = raw[i];
-      if (!ch || typeof ch !== 'object') continue;
-      const gid = String(ch.tv_genre_id ?? ch.genre_id ?? '0');
-      const cmd = String(ch.cmd ?? '').trim();
-      if (!cmd) continue;
+      const normalized = this.normalizeRawChannel(raw[i], i + 1, genreDetails);
+      if (!normalized || seenChannelIds.has(normalized.id)) continue;
+      seenChannelIds.add(normalized.id);
+      channels.push(normalized);
+      countPerGenre.set(
+        normalized.genre_id,
+        (countPerGenre.get(normalized.genre_id) || 0) + 1
+      );
+    }
 
-      const name = String(ch.name ?? ch.title ?? `Channel ${i + 1}`).trim();
-      const gInfo = genreDetails[gid];
-      const genre_name = gInfo?.title || 'General';
-      const protocolCensored =
-        Boolean(Number(ch.censored ?? 0)) ||
-        ch.censored === true ||
-        Boolean(Number(ch.is_adult ?? ch.adult ?? ch.for_adults ?? 0)) ||
-        Number(ch.age_limit ?? 0) >= 18 ||
-        Boolean(gInfo?.censored);
-
-      const censored =
-        protocolCensored || isAdultChannel({ name, genre_name, cmd, censored: false });
-      const lang = detectChannelLanguage({ name, genre_name });
-
-      channels.push({
-        id: String(ch.id ?? ch.channel_id ?? i + 1),
-        name,
-        cmd,
-        logo: this.buildLogoUrl(String(ch.logo ?? '')),
-        genre_id: gid,
-        genre_name,
-        number: Number(ch.number ?? i + 1) || i + 1,
-        hd: Boolean(Number(ch.hd ?? 0)) || /\b(HD|FHD|4K|UHD)\b/i.test(name),
-        archive: Boolean(Number(ch.enable_tv_archive ?? 0)),
-        censored,
-        lang,
-      });
+    // Stalker/Ministra/XtreamUI get_all_channels & genre=* explicitly omit censored=1 genres!
+    // Fetch each censored/adult genre directly via get_ordered_list&genre=<gid> so unlocking Adult Filter shows them!
+    const censoredGenres = Object.entries(genreDetails).filter(([, info]) => info.censored);
+    for (const [gid] of censoredGenres) {
+      if ((countPerGenre.get(gid) || 0) === 0) {
+        const adultRaw = await this.fetchChannelsPaginated(gid, 120);
+        for (let j = 0; j < adultRaw.length; j++) {
+          const normalized = this.normalizeRawChannel(
+            { ...adultRaw[j], censored: 1 },
+            channels.length + j + 1,
+            genreDetails,
+            gid
+          );
+          if (!normalized || seenChannelIds.has(normalized.id)) continue;
+          seenChannelIds.add(normalized.id);
+          channels.push(normalized);
+        }
+      }
     }
 
     return channels;
   }
 
-  private async fetchChannelsPaginated(): Promise<any[]> {
+  /**
+   * Fast backfill for already-synced Stalker portals whose initial sync didn't pull censored=1 genres.
+   */
+  public async syncMissingAdultChannels(existingChannels: ChannelItem[]): Promise<ChannelItem[]> {
+    if (!(await this.ensureToken())) return existingChannels;
+
+    const genreDetails = await this.getGenreDetails(false);
+    const censoredGenres = Object.entries(genreDetails).filter(([, info]) => info.censored);
+    if (censoredGenres.length === 0) return existingChannels;
+
+    const merged = [...existingChannels];
+    const seenIds = new Set(merged.map((c) => c.id));
+
+    for (const [gid] of censoredGenres) {
+      const alreadyHasGenre = merged.some((c) => c.genre_id === gid);
+      if (alreadyHasGenre) continue;
+
+      const adultRaw = await this.fetchChannelsPaginated(gid, 120);
+      for (let j = 0; j < adultRaw.length; j++) {
+        const normalized = this.normalizeRawChannel(
+          { ...adultRaw[j], censored: 1 },
+          merged.length + j + 1,
+          genreDetails,
+          gid
+        );
+        if (!normalized || seenIds.has(normalized.id)) continue;
+        seenIds.add(normalized.id);
+        merged.push(normalized);
+      }
+    }
+
+    return merged;
+  }
+
+  private async fetchChannelsPaginated(genreId = '*', maxPages = 150): Promise<any[]> {
     const all: any[] = [];
     const seenIds = new Set<string>();
 
-    for (let page = 1; page <= 100; page++) {
+    for (let page = 1; page <= maxPages; page++) {
       const qs = new URLSearchParams({
         type: 'itv',
         action: 'get_ordered_list',
-        genre: '*',
+        genre: genreId,
         force_ch_link_check: '',
         fav: '0',
         sortby: 'number',
+        hd: '0',
         p: String(page),
         JsHttpRequest: '1-xml',
       });
 
       const res = await httpFetchBuffer(`${this.serverUrl}?${qs.toString()}`, {
         headers: this.buildHeaders(true),
-        timeoutMs: 45_000,
+        timeoutMs: 30_000,
       });
       const parsed = this.parseJsonLoose(res.body);
-      const list = parsed?.js?.data;
+      const list = parsed?.js?.data ?? parsed?.data;
       if (!Array.isArray(list) || list.length === 0) break;
 
       let addedThisPage = 0;

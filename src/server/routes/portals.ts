@@ -334,6 +334,9 @@ export function createPortalsRouter(): Router {
 
   // Get Channels for Portal (Enforces Adult Filter & Bangla -> Hindi Language Priority!)
   router.get('/:portalId/channels', (req, res) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
+    res.setHeader('Pragma', 'no-cache');
+
     const portal = getPortalById(req.params.portalId);
     if (!portal) {
       res.status(404).json({ error: 'Portal not found.' });
@@ -382,7 +385,8 @@ export function createPortalsRouter(): Router {
     const sortedGenres = buildSortedGenreSummaries(
       sortedChannels,
       primaryLang,
-      secondaryLang
+      secondaryLang,
+      !adultFilterOn
     );
 
     res.json({

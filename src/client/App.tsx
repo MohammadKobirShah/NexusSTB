@@ -208,7 +208,20 @@ export const App: React.FC = () => {
       portalId: activePortal?.id,
     });
     setUser(res.user);
-    showToast('success', 'Parental Control verified — Adult Filter turned OFF.');
+    await refreshPortals();
+    if (activePortal) {
+      const freshStore = await api.getChannels(activePortal.id);
+      setChannelStore(freshStore);
+      const unlockedCount = freshStore.adultBlockedCount || 0;
+      showToast(
+        'success',
+        unlockedCount > 0
+          ? `Adult Filter OFF — ${unlockedCount.toLocaleString()} adult channels & categories unlocked!`
+          : 'Adult Filter OFF — No 18+ channels reported by this portal (try Resync if provider added new ones).'
+      );
+    } else {
+      showToast('success', 'Parental Control verified — Adult Filter turned OFF.');
+    }
   };
 
   const handleToggleProxyQuick = async () => {
