@@ -3,27 +3,36 @@
 @tailwind utilities;
 
 @layer base {
+  :root {
+    --ease-out-expo: cubic-bezier(0.16, 1, 0.3, 1);
+    --ease-spring: cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
   html,
   body,
   #root {
     height: 100%;
     overscroll-behavior: none;
+    background-color: #040711;
+    -webkit-tap-highlight-color: transparent;
+    font-feature-settings: 'cv02', 'cv03', 'cv04', 'cv11';
   }
 }
 
-/* Sleek thin dark broadcast scrollbars */
+/* Ultra-sleek thin broadcast scrollbars */
 ::-webkit-scrollbar {
-  width: 6px;
-  height: 6px;
+  width: 5px;
+  height: 5px;
 }
 
 ::-webkit-scrollbar-track {
-  background: rgba(15, 23, 42, 0.4);
+  background: transparent;
 }
 
 ::-webkit-scrollbar-thumb {
-  background: rgba(100, 116, 139, 0.35);
+  background: rgba(148, 163, 184, 0.22);
   border-radius: 9999px;
+  transition: background-color 0.2s ease;
 }
 
 ::-webkit-scrollbar-thumb:hover {
@@ -44,18 +53,189 @@
   padding-bottom: max(0.5rem, env(safe-area-inset-bottom));
 }
 
-/* Subtle broadcast grid backdrop */
+/* Premium OLED Aurora + Micro-Grid Backdrop */
 .nexus-grid-bg {
-  background-color: #060913;
+  background-color: #040711;
   background-image:
-    radial-gradient(at 15% 10%, rgba(56, 189, 248, 0.08) 0px, transparent 45%),
-    radial-gradient(at 85% 5%, rgba(99, 102, 241, 0.08) 0px, transparent 45%),
-    linear-gradient(to right, rgba(30, 41, 59, 0.28) 1px, transparent 1px),
-    linear-gradient(to bottom, rgba(30, 41, 59, 0.28) 1px, transparent 1px);
-  background-size: 100% 100%, 100% 100%, 28px 28px, 28px 28px;
+    radial-gradient(ellipse 65% 45% at 14% 6%, rgba(56, 189, 248, 0.11) 0%, transparent 65%),
+    radial-gradient(ellipse 60% 45% at 88% 8%, rgba(99, 102, 241, 0.11) 0%, transparent 65%),
+    radial-gradient(ellipse 50% 40% at 50% 100%, rgba(14, 165, 233, 0.06) 0%, transparent 65%),
+    linear-gradient(to right, rgba(148, 163, 184, 0.035) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(148, 163, 184, 0.035) 1px, transparent 1px);
+  background-size: 100% 100%, 100% 100%, 100% 100%, 32px 32px, 32px 32px;
 }
 
-/* High-visibility Smart TV D-Pad Focus Ring */
+/* Layered Frosted Glass Surfaces with Top Specular Highlight */
+.nexus-glass {
+  background: linear-gradient(
+    180deg,
+    rgba(13, 20, 38, 0.84) 0%,
+    rgba(7, 11, 22, 0.9) 100%
+  );
+  backdrop-filter: blur(24px) saturate(165%);
+  -webkit-backdrop-filter: blur(24px) saturate(165%);
+  box-shadow:
+    inset 0 1px 0 0 rgba(255, 255, 255, 0.075),
+    0 20px 50px -15px rgba(0, 0, 0, 0.7);
+}
+
+.nexus-card-premium {
+  background: linear-gradient(
+    180deg,
+    rgba(15, 23, 42, 0.82) 0%,
+    rgba(8, 13, 26, 0.92) 100%
+  );
+  backdrop-filter: blur(20px) saturate(150%);
+  -webkit-backdrop-filter: blur(20px) saturate(150%);
+  border: 1px solid rgba(148, 163, 184, 0.12);
+  box-shadow:
+    inset 0 1px 0 0 rgba(255, 255, 255, 0.06),
+    0 18px 42px -14px rgba(0, 0, 0, 0.65);
+  transition:
+    border-color 260ms var(--ease-spring),
+    box-shadow 260ms var(--ease-spring),
+    transform 260ms var(--ease-spring);
+}
+
+.nexus-card-premium:hover {
+  border-color: rgba(56, 189, 248, 0.24);
+}
+
+/* Cinema Stage Ambient Glow behind 16:9 Live Video */
+.nexus-cinema-stage {
+  box-shadow:
+    0 0 0 1px rgba(255, 255, 255, 0.08),
+    0 24px 68px -12px rgba(0, 0, 0, 0.88),
+    0 0 80px -22px rgba(56, 189, 248, 0.22);
+}
+
+/* Tactile Spring Micro-Interaction */
+.nexus-press {
+  transition:
+    transform 200ms var(--ease-spring),
+    background-color 200ms var(--ease-spring),
+    border-color 200ms var(--ease-spring),
+    color 200ms var(--ease-spring),
+    box-shadow 200ms var(--ease-spring),
+    opacity 200ms var(--ease-spring);
+}
+.nexus-press:active:not(:disabled) {
+  transform: scale(0.965);
+}
+
+/* Keyframe Animations for Silky 60fps Transitions */
+@keyframes nexusPageEnter {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 10px, 0) scale(0.992);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes nexusModalBackdrop {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes nexusModalPop {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 14px, 0) scale(0.955);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes nexusDrawerLeft {
+  from {
+    opacity: 0;
+    transform: translate3d(-28px, 0, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes nexusToastIsland {
+  from {
+    opacity: 0;
+    transform: translate3d(-50%, -16px, 0) scale(0.94);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(-50%, 0, 0) scale(1);
+  }
+}
+
+@keyframes nexusPopoverUp {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 8px, 0) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes nexusShimmer {
+  0% {
+    background-position: -200% 0;
+  }
+  100% {
+    background-position: 200% 0;
+  }
+}
+
+.nexus-page-enter {
+  animation: nexusPageEnter 340ms var(--ease-out-expo) both;
+  will-change: transform, opacity;
+}
+
+.nexus-modal-backdrop {
+  animation: nexusModalBackdrop 220ms ease-out both;
+}
+
+.nexus-modal-pop {
+  animation: nexusModalPop 300ms var(--ease-out-expo) both;
+  will-change: transform, opacity;
+}
+
+.nexus-drawer-left {
+  animation: nexusDrawerLeft 320ms var(--ease-out-expo) both;
+  will-change: transform, opacity;
+}
+
+.nexus-toast-island {
+  animation: nexusToastIsland 320ms var(--ease-out-expo) both;
+}
+
+.nexus-popover-up {
+  animation: nexusPopoverUp 210ms var(--ease-out-expo) both;
+}
+
+.nexus-shimmer {
+  background: linear-gradient(
+    90deg,
+    rgba(30, 41, 59, 0.35) 25%,
+    rgba(56, 189, 248, 0.12) 50%,
+    rgba(30, 41, 59, 0.35) 75%
+  );
+  background-size: 200% 100%;
+  animation: nexusShimmer 1.6s ease-in-out infinite;
+}
+
+/* High-visibility Smart TV D-Pad Focus Ring with Smooth Glow */
 button:focus-visible,
 select:focus-visible,
 input:focus-visible,
@@ -63,6 +243,7 @@ a:focus-visible,
 [tabindex]:focus-visible {
   outline: 2px solid #38bdf8;
   outline-offset: 2px;
+  box-shadow: 0 0 0 4px rgba(56, 189, 248, 0.18);
 }
 
 /* Equalizer bars for currently playing channel */
@@ -82,3 +263,14 @@ a:focus-visible,
 .eq-bar-1 { animation: eqBounce1 0.75s ease-in-out infinite; }
 .eq-bar-2 { animation: eqBounce2 0.65s ease-in-out infinite; }
 .eq-bar-3 { animation: eqBounce3 0.85s ease-in-out infinite; }
+
+@media (prefers-reduced-motion: reduce) {
+  .nexus-page-enter,
+  .nexus-modal-backdrop,
+  .nexus-modal-pop,
+  .nexus-drawer-left,
+  .nexus-toast-island,
+  .nexus-popover-up {
+    animation: none !important;
+  }
+}

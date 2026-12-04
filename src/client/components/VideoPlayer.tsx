@@ -775,10 +775,12 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   if (!channel) {
     if (miniMode) return null;
     return (
-      <div className="relative w-full aspect-video bg-slate-950 lg:rounded-2xl border-b lg:border border-slate-800 flex flex-col items-center justify-center text-slate-400 p-6">
+      <div className="relative w-full aspect-video bg-[#040711] lg:rounded-2xl border-b lg:border border-white/[0.08] nexus-cinema-stage flex flex-col items-center justify-center text-slate-400 p-6">
         <video ref={videoRef} autoPlay playsInline className="hidden" />
-        <Tv className="w-12 h-12 text-slate-700 mb-3" />
-        <p className="text-sm font-medium text-slate-300">Select a channel to start watching</p>
+        <div className="w-14 h-14 rounded-2xl bg-sky-500/10 border border-sky-400/20 flex items-center justify-center mb-3 shadow-inner">
+          <Tv className="w-7 h-7 text-sky-400/80" />
+        </div>
+        <p className="text-sm font-semibold text-slate-200">Select a channel to start watching</p>
         <p className="text-xs text-slate-500 mt-1 text-center">
           Tap any channel below, press ↑/↓ arrows, or enter TV Mode
         </p>
@@ -789,7 +791,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   // ─── Floating Mini-Player Rendering (when user visits Portals or M3U tab) ───
   if (miniMode) {
     return (
-      <div className="fixed bottom-20 md:bottom-5 left-4 z-40 w-72 sm:w-80 aspect-video rounded-2xl bg-black border-2 border-slate-700/90 shadow-2xl shadow-black/80 overflow-hidden group">
+      <div className="nexus-modal-pop fixed bottom-20 md:bottom-5 left-4 z-40 w-72 sm:w-80 aspect-video rounded-2xl bg-black ring-1 ring-white/15 shadow-[0_24px_60px_rgba(0,0,0,0.88),0_0_40px_-12px_rgba(56,189,248,0.3)] overflow-hidden group transition-transform duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] hover:scale-[1.02]">
         <video
           ref={videoRef}
           autoPlay
@@ -898,10 +900,10 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           revealOsd();
         }
       }}
-      className={`relative w-full bg-black overflow-hidden select-none group flex items-center justify-center ${
+      className={`relative w-full bg-black overflow-hidden select-none group flex items-center justify-center transition-all duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] ${
         isImmersive
           ? 'h-full w-full rounded-none'
-          : 'aspect-video lg:rounded-2xl border-b lg:border border-slate-800/90 shadow-2xl shadow-black/60 lg:max-h-[calc(100vh-12.5rem)]'
+          : 'aspect-video lg:rounded-2xl nexus-cinema-stage lg:max-h-[calc(100vh-12.5rem)]'
       }`}
     >
       {/* HTML5 Video Element */}
@@ -939,7 +941,9 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           }
         }}
         onDoubleClick={handleToggleFullscreen}
-        className={`bg-black ${videoFitClass} ${studioFallbackActive ? 'hidden' : 'block'}`}
+        className={`bg-black transition-opacity duration-300 ease-out ${
+          loading ? 'opacity-65' : 'opacity-100'
+        } ${videoFitClass} ${studioFallbackActive ? 'hidden' : 'block'}`}
       />
 
       {/* Studio Calibration Signal Canvas */}
@@ -1012,7 +1016,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
 
       {/* Top-Center On-Screen Volume / Aspect Ratio HUD */}
       {(volumeHud !== null || hudMessage) && (
-        <div className="absolute top-5 left-1/2 -translate-x-1/2 z-30 px-4 py-2 rounded-2xl bg-slate-950/90 backdrop-blur-md border border-slate-700 shadow-2xl flex items-center gap-3">
+        <div className="nexus-modal-pop absolute top-5 left-1/2 -translate-x-1/2 z-30 px-4 py-2 rounded-2xl bg-[#050814]/88 backdrop-blur-2xl border border-white/15 shadow-[0_12px_36px_rgba(0,0,0,0.75)] flex items-center gap-3">
           {hudMessage ? (
             <span className="text-xs sm:text-sm font-bold text-sky-300 font-mono">
               {hudMessage}
@@ -1024,9 +1028,9 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
               ) : (
                 <Volume2 className="w-4 h-4 text-sky-400" />
               )}
-              <div className="w-24 h-1.5 bg-slate-800 rounded-full overflow-hidden">
+              <div className="w-24 h-1.5 bg-slate-800/90 rounded-full overflow-hidden">
                 <div
-                  className="h-full bg-sky-400 rounded-full"
+                  className="h-full bg-gradient-to-r from-sky-400 to-indigo-500 rounded-full transition-all duration-150 ease-out"
                   style={{ width: `${volumeHud ?? 0}%` }}
                 />
               </div>
@@ -1040,7 +1044,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
 
       {/* Top-Right STB Numeric Channel Entry HUD */}
       {numericBuffer && (
-        <div className="absolute top-5 right-5 z-30 px-5 py-2.5 rounded-2xl bg-slate-950/95 backdrop-blur-md border-2 border-sky-400 shadow-xl shadow-sky-500/25 flex items-center gap-2.5">
+        <div className="nexus-modal-pop absolute top-5 right-5 z-30 px-5 py-2.5 rounded-2xl bg-[#050814]/92 backdrop-blur-2xl border border-sky-400/60 shadow-[0_12px_40px_rgba(56,189,248,0.3)] flex items-center gap-2.5">
           <span className="text-xs sm:text-sm font-mono uppercase text-sky-400 font-bold">
             CH
           </span>
@@ -1093,13 +1097,24 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         </div>
       )}
 
-      {/* Loading Spinner Overlay */}
+      {/* Refined Floating Glass Tuning Capsule */}
       {loading && !errorMsg && (
-        <div className="absolute inset-0 z-20 flex flex-col items-center justify-center bg-slate-950/55 backdrop-blur-[2px] pointer-events-none">
-          <div className="w-11 h-11 border-3 border-sky-500/25 border-t-sky-400 rounded-full animate-spin mb-3" />
-          <span className="text-xs sm:text-sm font-medium text-sky-200 tracking-wide px-4 text-center">
-            Tuning {channel.name}...
-          </span>
+        <div className="absolute inset-0 z-20 flex items-center justify-center bg-slate-950/25 backdrop-blur-[2px] pointer-events-none transition-opacity duration-300">
+          <div className="nexus-modal-pop px-5 py-3.5 rounded-2xl bg-[#050814]/86 backdrop-blur-2xl border border-white/12 shadow-[0_20px_50px_rgba(0,0,0,0.75)] flex items-center gap-3.5 max-w-[85%]">
+            <div className="relative w-8 h-8 shrink-0 flex items-center justify-center">
+              <div className="absolute inset-0 rounded-full border-2 border-sky-400/20" />
+              <div className="absolute inset-0 rounded-full border-2 border-transparent border-t-sky-400 border-r-indigo-400 animate-spin" />
+              <span className="w-2 h-2 rounded-full bg-sky-400 animate-pulse" />
+            </div>
+            <div className="min-w-0 text-left">
+              <div className="text-[10px] font-mono uppercase tracking-widest text-sky-400 font-bold">
+                Tuning CH {String(channel.number).padStart(3, '0')}
+              </div>
+              <div className="text-xs sm:text-sm font-bold text-white truncate">
+                {channel.name}
+              </div>
+            </div>
+          </div>
         </div>
       )}
 
@@ -1144,13 +1159,15 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       {!isGuideOverlayOpen && (
         <div
           onClick={(e) => e.stopPropagation()}
-          className={`absolute inset-x-0 bottom-0 z-20 transition-opacity duration-300 bg-gradient-to-t from-slate-950/95 via-slate-950/80 to-transparent pt-10 sm:pt-14 px-3 sm:px-5 pb-2.5 sm:pb-4 ${
-            showOsd || !isPlaying ? 'opacity-100' : 'opacity-0 pointer-events-none'
+          className={`absolute inset-x-0 bottom-0 z-20 transition-all duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] bg-gradient-to-t from-[#040711]/98 via-[#040711]/82 to-transparent pt-12 sm:pt-16 px-3 sm:px-5 pb-2.5 sm:pb-4 ${
+            showOsd || !isPlaying
+              ? 'opacity-100 translate-y-0'
+              : 'opacity-0 translate-y-3 pointer-events-none'
           }`}
         >
           {/* Channel OSD Card (scales larger in Smart TV / Fullscreen mode for 10-foot viewing!) */}
           <div
-            className={`mb-2 sm:mb-3 rounded-xl sm:rounded-2xl bg-slate-900/90 backdrop-blur-md border border-slate-700/75 shadow-xl ${
+            className={`mb-2 sm:mb-3 rounded-xl sm:rounded-2xl bg-[#070b18]/86 backdrop-blur-2xl border border-white/[0.11] shadow-[0_18px_45px_rgba(0,0,0,0.75),inset_0_1px_0_rgba(255,255,255,0.08)] ${
               isImmersive ? 'p-3.5 sm:p-4 max-w-5xl mx-auto' : 'p-2.5 sm:p-3'
             }`}
           >
@@ -1404,7 +1421,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                   </button>
 
                   {showAudioMenu && (
-                    <div className="absolute bottom-11 right-0 w-44 rounded-xl bg-slate-950/95 border border-slate-700 shadow-2xl py-1 z-40 text-xs">
+                    <div className="nexus-popover-up absolute bottom-11 right-0 w-44 rounded-2xl bg-[#060a17]/96 backdrop-blur-2xl border border-white/15 shadow-2xl py-1.5 z-40 text-xs">
                       {audioTracks.map((t) => (
                         <button
                           key={t.index}
@@ -1450,7 +1467,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                   </button>
 
                   {showQualityMenu && (
-                    <div className="absolute bottom-11 right-0 w-44 rounded-xl bg-slate-950/95 border border-slate-700 shadow-2xl py-1 z-40 text-xs">
+                    <div className="nexus-popover-up absolute bottom-11 right-0 w-44 rounded-2xl bg-[#060a17]/96 backdrop-blur-2xl border border-white/15 shadow-2xl py-1.5 z-40 text-xs">
                       <button
                         type="button"
                         onClick={() => handleSelectQuality(-1)}

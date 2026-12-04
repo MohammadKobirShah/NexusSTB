@@ -46,24 +46,31 @@ export const TopNav: React.FC<TopNavProps> = ({
   onEnterSmartTvMode,
   onLogout,
 }) => {
+  const activeIdx = activeTab === 'tv' ? 0 : activeTab === 'portals' ? 1 : 2;
+
   return (
-    <header className="h-13 sm:h-14 shrink-0 bg-slate-950/95 backdrop-blur-md border-b border-slate-800/90 px-3 sm:px-5 flex items-center justify-between gap-2 sm:gap-3 z-30">
+    <header className="h-14 sm:h-[3.65rem] shrink-0 bg-[#050814]/82 backdrop-blur-2xl border-b border-white/[0.075] shadow-[0_10px_36px_-10px_rgba(0,0,0,0.65),inset_0_1px_0_0_rgba(255,255,255,0.06)] px-3 sm:px-5 flex items-center justify-between gap-2 sm:gap-3 z-30">
       {/* Left: Brand + Active Portal Switcher */}
-      <div className="flex items-center gap-2 sm:gap-3 min-w-0 flex-1 sm:flex-initial">
+      <div className="flex items-center gap-2.5 sm:gap-3.5 min-w-0 flex-1 sm:flex-initial">
         <button
           type="button"
           onClick={() => setActiveTab('tv')}
-          className="flex items-center gap-2 shrink-0 group cursor-pointer"
+          className="flex items-center gap-2.5 shrink-0 group cursor-pointer nexus-press"
         >
-          <img
-            src="/logo.png"
-            alt="NexusSTB"
-            className="w-8 h-8 rounded-lg ring-1 ring-sky-500/30 shadow-md group-hover:ring-sky-400 transition"
-          />
+          <div className="relative">
+            <div className="absolute -inset-0.5 rounded-xl bg-gradient-to-tr from-sky-500/40 to-indigo-500/40 blur-[4px] opacity-70 group-hover:opacity-100 transition duration-300" />
+            <img
+              src="/logo.png"
+              alt="NexusSTB"
+              className="relative w-8 h-8 sm:w-8.5 sm:h-8.5 rounded-xl ring-1 ring-white/20 shadow-lg object-cover bg-slate-950"
+            />
+          </div>
           <div className="text-left hidden xs:block sm:block">
             <div className="flex items-center gap-1.5">
-              <span className="font-bold text-sm tracking-tight text-white">NexusSTB</span>
-              <span className="hidden xl:inline text-[10px] font-mono px-1.5 py-0.2 rounded bg-sky-500/15 text-sky-400 border border-sky-500/25">
+              <span className="font-extrabold text-sm tracking-tight bg-gradient-to-r from-white via-slate-100 to-sky-200 bg-clip-text text-transparent">
+                NexusSTB
+              </span>
+              <span className="hidden xl:inline text-[10px] font-mono font-semibold px-1.5 py-0.5 rounded-md bg-sky-500/12 text-sky-300 border border-sky-400/25">
                 v2.1
               </span>
             </div>
@@ -72,43 +79,48 @@ export const TopNav: React.FC<TopNavProps> = ({
 
         {/* Active Portal Selector */}
         {portals.length > 0 ? (
-          <div className="relative flex items-center min-w-0">
-            <span className="w-2 h-2 rounded-full bg-emerald-400 absolute left-2.5 pointer-events-none" />
+          <div className="relative flex items-center min-w-0 group">
+            <span className="w-2 h-2 rounded-full bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.85)] absolute left-2.5 pointer-events-none" />
             <select
               aria-label="Active Portal"
               value={activePortal?.id || ''}
               onChange={(e) => onSelectPortal(e.target.value)}
-              className="bg-slate-900 hover:bg-slate-800/90 text-xs font-medium text-slate-200 border border-slate-700/80 rounded-lg pl-6 pr-7 py-1.5 appearance-none outline-none focus:border-sky-500 max-w-[140px] sm:max-w-[220px] truncate cursor-pointer transition"
+              className="bg-slate-900/80 hover:bg-slate-800/90 text-xs font-semibold text-slate-100 border border-white/[0.09] hover:border-sky-400/35 rounded-xl pl-6 pr-7 py-1.5 appearance-none outline-none focus:border-sky-400 max-w-[145px] sm:max-w-[230px] truncate cursor-pointer transition-all duration-200 shadow-inner"
             >
               {portals.map((p) => (
-                <option key={p.id} value={p.id}>
+                <option key={p.id} value={p.id} className="bg-slate-950 text-slate-100">
                   {p.name} ({p.channelCount})
                 </option>
               ))}
             </select>
-            <ChevronDown className="w-3.5 h-3.5 text-slate-400 absolute right-2 pointer-events-none" />
+            <ChevronDown className="w-3.5 h-3.5 text-slate-400 group-hover:text-sky-300 absolute right-2 pointer-events-none transition-colors" />
           </div>
         ) : (
           <button
             type="button"
             onClick={() => setActiveTab('portals')}
-            className="inline-flex items-center gap-1.5 text-xs font-medium px-2.5 py-1.5 rounded-lg bg-amber-500/10 text-amber-300 border border-amber-500/25 hover:bg-amber-500/20 transition cursor-pointer truncate"
+            className="nexus-press inline-flex items-center gap-1.5 text-xs font-semibold px-3 py-1.5 rounded-xl bg-amber-500/12 text-amber-300 border border-amber-400/25 hover:bg-amber-500/20 cursor-pointer truncate shadow-sm"
           >
-            <Radio className="w-3.5 h-3.5 shrink-0" />
+            <Radio className="w-3.5 h-3.5 shrink-0 animate-pulse" />
             <span className="truncate">Connect Portal</span>
           </button>
         )}
       </div>
 
-      {/* Center: Desktop / Tablet Navigation Tabs */}
-      <nav className="hidden md:flex items-center bg-slate-900/90 p-1 rounded-xl border border-slate-800">
+      {/* Center: Smooth Sliding Pill Segmented Navigation */}
+      <nav className="hidden md:grid grid-cols-3 relative items-center bg-slate-950/85 p-1 rounded-2xl border border-white/[0.08] shadow-inner min-w-[336px]">
+        {/* Animated Gliding Active Pill */}
+        <div
+          aria-hidden="true"
+          style={{ transform: `translate3d(${activeIdx * 100}%, 0, 0)` }}
+          className="absolute top-1 bottom-1 left-1 w-[calc((100%-0.5rem)/3)] rounded-xl bg-gradient-to-r from-sky-500 via-blue-500 to-indigo-600 shadow-[0_4px_18px_rgba(56,189,248,0.35),inset_0_1px_0_rgba(255,255,255,0.28)] transition-transform duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] pointer-events-none"
+        />
+
         <button
           type="button"
           onClick={() => setActiveTab('tv')}
-          className={`flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer ${
-            activeTab === 'tv'
-              ? 'bg-gradient-to-r from-sky-500 to-indigo-600 text-white shadow-sm'
-              : 'text-slate-400 hover:text-slate-200'
+          className={`relative z-10 flex items-center justify-center gap-1.5 px-3.5 py-1.5 rounded-xl text-xs font-bold transition-colors duration-200 cursor-pointer ${
+            activeTab === 'tv' ? 'text-white' : 'text-slate-400 hover:text-slate-200'
           }`}
         >
           <Tv className="w-3.5 h-3.5" />
@@ -118,16 +130,20 @@ export const TopNav: React.FC<TopNavProps> = ({
         <button
           type="button"
           onClick={() => setActiveTab('portals')}
-          className={`flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer ${
-            activeTab === 'portals'
-              ? 'bg-gradient-to-r from-sky-500 to-indigo-600 text-white shadow-sm'
-              : 'text-slate-400 hover:text-slate-200'
+          className={`relative z-10 flex items-center justify-center gap-1.5 px-3.5 py-1.5 rounded-xl text-xs font-bold transition-colors duration-200 cursor-pointer ${
+            activeTab === 'portals' ? 'text-white' : 'text-slate-400 hover:text-slate-200'
           }`}
         >
           <Plug className="w-3.5 h-3.5" />
           <span>Portals</span>
           {portals.length > 0 && (
-            <span className="text-[10px] px-1.5 rounded-full bg-black/25 text-slate-200">
+            <span
+              className={`text-[10px] font-mono px-1.5 rounded-full transition-colors ${
+                activeTab === 'portals'
+                  ? 'bg-black/30 text-white'
+                  : 'bg-slate-800/90 text-slate-300'
+              }`}
+            >
               {portals.length}
             </span>
           )}
@@ -136,10 +152,8 @@ export const TopNav: React.FC<TopNavProps> = ({
         <button
           type="button"
           onClick={() => setActiveTab('playlist')}
-          className={`flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer ${
-            activeTab === 'playlist'
-              ? 'bg-gradient-to-r from-sky-500 to-indigo-600 text-white shadow-sm'
-              : 'text-slate-400 hover:text-slate-200'
+          className={`relative z-10 flex items-center justify-center gap-1.5 px-3.5 py-1.5 rounded-xl text-xs font-bold transition-colors duration-200 cursor-pointer ${
+            activeTab === 'playlist' ? 'text-white' : 'text-slate-400 hover:text-slate-200'
           }`}
         >
           <ListVideo className="w-3.5 h-3.5" />
@@ -158,10 +172,10 @@ export const TopNav: React.FC<TopNavProps> = ({
               ? `18+ Adult Filter ON${adultBlockedCount > 0 ? ` (${adultBlockedCount} blocked)` : ''} — Password required to turn OFF`
               : '18+ Adult Filter is OFF — Click to immediately Lock & Turn ON'
           }
-          className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-bold border transition cursor-pointer ${
+          className={`nexus-press inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-bold border cursor-pointer ${
             user.adultFilterEnabled
-              ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35 hover:bg-emerald-500/25'
-              : 'bg-rose-500/15 text-rose-300 border-rose-500/35 hover:bg-rose-500/25'
+              ? 'bg-emerald-500/12 text-emerald-300 border-emerald-400/30 hover:bg-emerald-500/22 shadow-[0_0_16px_-6px_rgba(16,185,129,0.4)]'
+              : 'bg-rose-500/15 text-rose-300 border-rose-400/35 hover:bg-rose-500/25 shadow-[0_0_16px_-6px_rgba(244,63,94,0.45)]'
           }`}
         >
           {user.adultFilterEnabled ? (
@@ -169,7 +183,7 @@ export const TopNav: React.FC<TopNavProps> = ({
               <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
               <span className="hidden lg:inline">Safe 18+</span>
               {adultBlockedCount > 0 && (
-                <span className="text-[10px] font-mono px-1 rounded bg-emerald-500/20 text-emerald-200 hidden xl:inline">
+                <span className="text-[10px] font-mono px-1.5 rounded-md bg-emerald-500/20 text-emerald-200 hidden xl:inline">
                   {adultBlockedCount}
                 </span>
               )}
@@ -187,7 +201,7 @@ export const TopNav: React.FC<TopNavProps> = ({
             type="button"
             onClick={onEnterSmartTvMode}
             title="Launch 10-Foot Smart TV Leanback Mode (D-Pad & Remote Optimized)"
-            className="hidden sm:inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold bg-sky-500/15 hover:bg-sky-500/25 text-sky-300 border border-sky-500/35 transition cursor-pointer"
+            className="nexus-press hidden sm:inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-bold bg-sky-500/14 hover:bg-sky-500/25 text-sky-200 border border-sky-400/30 shadow-[0_0_18px_-6px_rgba(56,189,248,0.45)] cursor-pointer"
           >
             <MonitorPlay className="w-3.5 h-3.5 text-sky-400" />
             <span>TV Mode</span>
@@ -202,10 +216,10 @@ export const TopNav: React.FC<TopNavProps> = ({
               ? 'Stream Proxy ON (XOR Encrypted Relay) — Click to switch to Direct 302'
               : 'Stream Proxy OFF (Direct 302 CDN) — Click to enable XOR Proxy'
           }
-          className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold border transition cursor-pointer ${
+          className={`nexus-press inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-semibold border cursor-pointer ${
             user.streamProxy
-              ? 'bg-indigo-500/15 text-indigo-300 border-indigo-500/30 hover:bg-indigo-500/25'
-              : 'bg-slate-900 text-slate-400 border-slate-800 hover:text-slate-200'
+              ? 'bg-indigo-500/14 text-indigo-200 border-indigo-400/30 hover:bg-indigo-500/24'
+              : 'bg-slate-900/80 text-slate-400 border-white/[0.08] hover:text-slate-200'
           }`}
         >
           {user.streamProxy ? (
@@ -225,10 +239,10 @@ export const TopNav: React.FC<TopNavProps> = ({
           type="button"
           onClick={onToggleRemote}
           title="Toggle Virtual STB Remote Control"
-          className={`hidden md:inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-semibold border transition cursor-pointer ${
+          className={`nexus-press hidden md:inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-semibold border cursor-pointer ${
             showRemote
-              ? 'bg-sky-500/20 text-sky-300 border-sky-500/40'
-              : 'bg-slate-900 text-slate-300 border-slate-800 hover:border-slate-700'
+              ? 'bg-sky-500/20 text-sky-200 border-sky-400/40 shadow-[0_0_16px_-6px_rgba(56,189,248,0.5)]'
+              : 'bg-slate-900/80 text-slate-300 border-white/[0.08] hover:border-white/20'
           }`}
         >
           <Gamepad2 className="w-3.5 h-3.5" />
@@ -239,7 +253,7 @@ export const TopNav: React.FC<TopNavProps> = ({
           type="button"
           onClick={onLogout}
           title={`Sign out (${user.username})`}
-          className="p-1.5 rounded-lg bg-slate-900 hover:bg-rose-500/15 text-slate-400 hover:text-rose-300 border border-slate-800 hover:border-rose-500/30 transition cursor-pointer"
+          className="nexus-press p-2 rounded-xl bg-slate-900/80 hover:bg-rose-500/15 text-slate-400 hover:text-rose-300 border border-white/[0.08] hover:border-rose-500/35 cursor-pointer"
         >
           <LogOut className="w-4 h-4" />
         </button>

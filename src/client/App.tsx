@@ -374,10 +374,18 @@ export const App: React.FC = () => {
 
   if (booting) {
     return (
-      <div className="min-h-screen nexus-grid-bg flex flex-col items-center justify-center gap-3">
-        <img src="/logo.png" alt="NexusSTB" className="w-14 h-14 rounded-2xl animate-pulse" />
-        <span className="text-xs font-mono text-sky-400 tracking-widest uppercase">
-          Booting NexusSTB...
+      <div className="min-h-screen nexus-grid-bg flex flex-col items-center justify-center gap-4">
+        <div className="relative w-20 h-20 flex items-center justify-center">
+          <div className="absolute -inset-3 rounded-full bg-sky-500/20 blur-xl animate-pulse" />
+          <div className="absolute inset-0 rounded-3xl border-2 border-sky-400/25 border-t-sky-400 animate-spin" />
+          <img
+            src="/logo.png"
+            alt="NexusSTB"
+            className="relative w-13 h-13 rounded-2xl shadow-2xl ring-1 ring-white/20"
+          />
+        </div>
+        <span className="text-xs font-mono font-semibold text-sky-300/90 tracking-[0.22em] uppercase">
+          Initializing NexusSTB...
         </span>
       </div>
     );
@@ -400,13 +408,13 @@ export const App: React.FC = () => {
 
   return (
     <div className="h-[100dvh] flex flex-col nexus-grid-bg overflow-hidden">
-      {/* Toast Notification */}
+      {/* Dynamic Island Floating Glass Toast Notification */}
       {toast && (
-        <div className="fixed top-16 left-1/2 -translate-x-1/2 z-[60] max-w-[92vw] sm:max-w-md w-max px-4 py-2.5 rounded-xl bg-slate-900/95 backdrop-blur-md border border-slate-700 shadow-2xl flex items-center gap-2.5 text-xs font-semibold text-white">
+        <div className="nexus-toast-island fixed top-16 left-1/2 z-[60] max-w-[92vw] sm:max-w-md w-max px-4 py-2.5 rounded-2xl bg-[#060a18]/92 backdrop-blur-2xl border border-white/15 shadow-[0_18px_45px_rgba(0,0,0,0.75),inset_0_1px_0_rgba(255,255,255,0.1)] flex items-center gap-2.5 text-xs font-semibold text-white">
           {toast.type === 'success' ? (
-            <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+            <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 drop-shadow-[0_0_8px_rgba(52,211,153,0.6)]" />
           ) : (
-            <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />
+            <AlertCircle className="w-4 h-4 text-rose-400 shrink-0 drop-shadow-[0_0_8px_rgba(244,63,94,0.6)]" />
           )}
           <span>{toast.msg}</span>
         </div>
