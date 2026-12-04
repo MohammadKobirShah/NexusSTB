@@ -20,10 +20,10 @@ async function runFinalTests() {
   const baseUrl = 'http://127.0.0.1:3498';
   let sessionCookie = '';
 
-  const pass = (step: number, label: string) => console.log(`  ✅ [${String(step).padStart(2, '0')}/26] ${label}`);
+  const pass = (step: number, label: string) => console.log(`  ✅ [${String(step).padStart(2, '0')}/27] ${label}`);
 
   try {
-    console.log('\n🔬 Running NexusSTB Final Verification Suite (26 Checks)...\n');
+    console.log('\n🔬 Running NexusSTB Final Verification Suite (27 Checks)...\n');
 
     // 01. /data HTTP Protection
     for (const p of ['/data', '/data/', '/data/users_account.json', '/data/portals.json']) {
@@ -804,7 +804,123 @@ async function runFinalTests() {
     assert.deepEqual(licBytes.subarray('LICENSE_OK:SecretBearer777:'.length), challengePayload);
     pass(26, 'MPEG-DASH .mpd rewriter, /api/dash byte-range segments & /api/drm/license Widevine EME proxy verified');
 
-    console.log('\n🎉 ALL 26/26 FINAL TESTS PASSED SUCCESSFULLY!\n');
+    // 27. Real-World JioTV-Go / Kodi Widevine MPD Suite ("Jalsha Movies HD" exact format + Shaka form-urlencoded binary POST + __hdnea__ Cookie Jar + root-relative /render.dash)
+    const jtvM3uSample = `
+#EXTM3U
+
+#EXTINF:-1 tvg-id="457" tvg-name="Jalsha Movies HD" tvg-logo="${baseUrl}/demo-stalker/jtvimage/JalsaMoviesHD1.png" tvg-language="Bengali" tvg-type="Movies" group-title="Movies", Jalsha Movies HD
+
+#KODIPROP:inputstream=inputstream.adaptive
+
+#KODIPROP:inputstream.adaptive.manifest_type=mpd
+
+#KODIPROP:inputstream.adaptive.license_type=com.widevine.alpha
+
+#KODIPROP:inputstream.adaptive.license_key=${baseUrl}/demo-stalker/jtv/live/key/457
+
+${baseUrl}/demo-stalker/jtv/live/457
+
+#EXTINF:-1 tvg-id="458" tvg-name="FTA Cinema MPD" tvg-language="Hindi" group-title="Movies", FTA Cinema MPD
+#KODIPROP:inputstream=inputstream.adaptive
+#KODIPROP:inputstream.adaptive.manifest_type=mpd
+${baseUrl}/demo-stalker/jtv/live/458
+`;
+
+    const jtvImportRes = await fetch(`${baseUrl}/api/portals/import-m3u`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: sessionCookie },
+      body: JSON.stringify({ name: 'JioTV Kodi Widevine', content: jtvM3uSample }),
+    });
+    assert.equal(jtvImportRes.status, 200);
+    const jtvPortalId = (await jtvImportRes.json()).portalId as string;
+
+    const jtvChList = await (
+      await fetch(`${baseUrl}/api/portals/${jtvPortalId}/channels`, {
+        headers: { Cookie: sessionCookie },
+      })
+    ).json();
+    const jalshaCh = jtvChList.channels.find((c: { name: string }) =>
+      c.name.includes('Jalsha Movies HD')
+    );
+    const ftaMpdCh = jtvChList.channels.find((c: { name: string }) =>
+      c.name.includes('FTA Cinema MPD')
+    );
+    assert.ok(jalshaCh && ftaMpdCh);
+    // Verify tvg-language="Bengali" -> 'bangla' (ranked #1 ahead of tvg-language="Hindi"!)
+    assert.equal(jalshaCh.lang, 'bangla');
+    assert.equal(ftaMpdCh.lang, 'hindi');
+    assert.equal(jtvChList.channels[0].name, 'Jalsha Movies HD');
+    assert.equal(jalshaCh.drm.scheme, 'widevine');
+    assert.equal(jalshaCh.manifestType, 'mpd');
+    // Verify non-DRM channel with #KODIPROP:inputstream.adaptive.manifest_type=mpd ALSO keeps manifestType='mpd'!
+    assert.equal(ftaMpdCh.manifestType, 'mpd');
+
+    const ftaResolve = await (
+      await fetch(`${baseUrl}/api/player/resolve/${jtvPortalId}/${ftaMpdCh.id}`, {
+        headers: { Cookie: sessionCookie },
+      })
+    ).json();
+    assert.equal(ftaResolve.streamKind, 'dash');
+
+    // Resolve Jalsha Movies HD (notice stream URL `/jtv/live/457` has NO `.mpd` suffix!)
+    const jalshaResolveHttp = await fetch(
+      `${baseUrl}/api/player/resolve/${jtvPortalId}/${jalshaCh.id}`,
+      { headers: { Cookie: sessionCookie } }
+    );
+    assert.ok(
+      (jalshaResolveHttp.headers.get('permissions-policy') || '').includes(
+        'encrypted-media=*'
+      )
+    );
+    const jalshaResolve = await jalshaResolveHttp.json();
+    assert.equal(jalshaResolve.streamKind, 'dash');
+    assert.equal(jalshaResolve.drm.scheme, 'widevine');
+
+    // Fetch MPD via proxy -> sets __hdnea__ cookie in upstream Cookie Jar & rewrites root-relative /demo-stalker/jtv/render.dash!
+    const jtvMpdXml = await (
+      await fetch(`${baseUrl}${jalshaResolve.proxyStreamUrl}`)
+    ).text();
+    const mediaMatch = jtvMpdXml.match(/media="([^"]+)"/);
+    assert.ok(mediaMatch, 'Expected rewritten media="..." template');
+    const unescapedMedia = mediaMatch![1].replace(/&amp;/g, '&');
+    assert.ok(
+      unescapedMedia.includes('/api/dash/') &&
+        unescapedMedia.includes('seg=$RepresentationID$-$Time$.dash')
+    );
+
+    // Request a DASH segment via rewritten template -> verify __hdnea__ cookie + query params arrived!
+    const segFetchUrl = unescapedMedia
+      .replace('$RepresentationID$', '1080p')
+      .replace('$Time$', '987654');
+    const jtvSegBody = await (await fetch(segFetchUrl)).text();
+    assert.ok(jtvSegBody.includes('hmac=jtvsecret999'));
+    assert.ok(jtvSegBody.includes('auth=tok457'));
+    assert.ok(jtvSegBody.includes('seg=1080p-987654.dash'));
+
+    // POST raw binary Widevine protobuf challenge with Shaka's exact `Content-Type: application/x-www-form-urlencoded`!
+    // Includes high bytes (0x80, 0xfe, 0xff) & `=`/`&` bytes (`0x3d`, `0x26`) that express.urlencoded would corrupt if not bypassed!
+    const shakaWvChallenge = Buffer.from([
+      0x08, 0x04, 0x12, 0x08, 0x80, 0x3d, 0x26, 0xfe, 0xff, 0x00, 0xca, 0xfe,
+    ]);
+    const jtvLicRes = await fetch(`${baseUrl}${jalshaResolve.drm.proxiedLicenseUrl}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: shakaWvChallenge,
+    });
+    assert.equal(jtvLicRes.status, 200);
+    const jtvLicBuf = Buffer.from(await jtvLicRes.arrayBuffer());
+    const prefixEnd = jtvLicBuf.lastIndexOf(0x7c) + 1; // last '|'
+    const metaHeader = jtvLicBuf.subarray(0, prefixEnd).toString('utf8');
+    const echoedChallenge = jtvLicBuf.subarray(prefixEnd);
+    assert.ok(metaHeader.includes('ct=application/octet-stream'));
+    assert.ok(metaHeader.includes('hmac=jtvsecret999'));
+    assert.deepEqual(echoedChallenge, shakaWvChallenge);
+    pass(
+      27,
+      'JioTV-Go / Jalsha Movies HD Widevine MPD, Shaka form-urlencoded binary EME POST, root-relative /render.dash & __hdnea__ cookie jar verified'
+    );
+
+    console.log('\n🎉 ALL 27/27 FINAL TESTS PASSED SUCCESSFULLY!\n');
   } finally {
     server.close();
     fs.rmSync(tmpDataDir, { recursive: true, force: true });

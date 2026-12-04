@@ -37,6 +37,83 @@ const keepAliveHttpAgent = new http.Agent({
   scheduling: 'lifo',
 });
 
+// Bounded per-host cookie jar (max 200 hosts, 2h TTL) so CDN/JioTV-Go auth cookies
+// (e.g. Set-Cookie: __hdnea__=... on .mpd) automatically flow to .dash/.m4s segments & /live/key/... DRM license POSTs!
+const upstreamCookieJar = new Map<
+  string,
+  { cookies: Map<string, string>; updatedAt: number }
+>();
+
+export function captureUpstreamCookies(
+  targetUrl: string,
+  setCookieHeader?: string | string[]
+): void {
+  if (!setCookieHeader) return;
+  const list = Array.isArray(setCookieHeader) ? setCookieHeader : [setCookieHeader];
+  if (list.length === 0) return;
+
+  let hostKey: string;
+  try {
+    hostKey = new URL(targetUrl).host.toLowerCase();
+  } catch {
+    return;
+  }
+
+  let entry = upstreamCookieJar.get(hostKey);
+  if (!entry) {
+    if (upstreamCookieJar.size >= 200) {
+      const oldest = upstreamCookieJar.keys().next().value;
+      if (oldest) upstreamCookieJar.delete(oldest);
+    }
+    entry = { cookies: new Map(), updatedAt: Date.now() };
+    upstreamCookieJar.set(hostKey, entry);
+  }
+  entry.updatedAt = Date.now();
+
+  for (const rawCookie of list) {
+    const firstPart = rawCookie.split(';')[0]?.trim() || '';
+    const eqIdx = firstPart.indexOf('=');
+    if (eqIdx > 0) {
+      const cName = firstPart.slice(0, eqIdx).trim();
+      const cVal = firstPart.slice(eqIdx + 1).trim();
+      if (cName) {
+        entry.cookies.set(cName, cVal);
+      }
+    }
+  }
+}
+
+export function applyUpstreamCookies(
+  targetUrl: string,
+  headers: Record<string, string>
+): Record<string, string> {
+  try {
+    const hostKey = new URL(targetUrl).host.toLowerCase();
+    const entry = upstreamCookieJar.get(hostKey);
+    if (!entry || entry.cookies.size === 0) return headers;
+    if (Date.now() - entry.updatedAt > 2 * 3600_000) {
+      upstreamCookieJar.delete(hostKey);
+      return headers;
+    }
+
+    const jarPairs = Array.from(entry.cookies.entries())
+      .map(([k, v]) => `${k}=${v}`)
+      .join('; ');
+    const existingKey = Object.keys(headers).find(
+      (k) => k.toLowerCase() === 'cookie'
+    );
+    const out = { ...headers };
+    if (existingKey && out[existingKey]) {
+      out[existingKey] = `${jarPairs}; ${out[existingKey]}`;
+    } else {
+      out.Cookie = jarPairs;
+    }
+    return out;
+  } catch {
+    return headers;
+  }
+}
+
 export function httpFetchBuffer(
   targetUrl: string,
   options: HttpFetchOptions = {}
@@ -69,12 +146,12 @@ export function httpFetchBuffer(
 
       const isHttps = parsed.protocol === 'https:';
       const lib = isHttps ? https : http;
-      const reqHeaders: Record<string, string> = {
+      const reqHeaders = applyUpstreamCookies(currentUrl, {
         Accept: '*/*',
         'Accept-Encoding': 'gzip, deflate',
         Connection: 'keep-alive',
         ...options.headers,
-      };
+      });
       if (payload && payload.length > 0 && !reqHeaders['Content-Length']) {
         reqHeaders['Content-Length'] = String(payload.length);
       }
@@ -89,9 +166,10 @@ export function httpFetchBuffer(
           timeout: timeoutMs,
         },
         (res) => {
+          captureUpstreamCookies(currentUrl, res.headers['set-cookie']);
           const code = res.statusCode ?? 0;
 
-          // Follow 301/302/303/307/308 redirects while tracking finalUrl
+          // Follow 301/302/303/307/308 redirects while tracking finalUrl & cookies
           if (
             [301, 302, 303, 307, 308].includes(code) &&
             res.headers.location &&
@@ -206,21 +284,23 @@ export function openUpstreamStream(
 
       const isHttps = parsed.protocol === 'https:';
       const lib = isHttps ? https : http;
+      const reqHeaders = applyUpstreamCookies(currentUrl, {
+        Accept: '*/*',
+        Connection: 'keep-alive',
+        ...headers,
+      });
 
       const req = lib.request(
         parsed,
         {
           method: 'GET',
-          headers: {
-            Accept: '*/*',
-            Connection: 'keep-alive',
-            ...headers,
-          },
+          headers: reqHeaders,
           agent: isHttps ? insecureHttpsAgent : keepAliveHttpAgent,
           insecureHTTPParser: true,
         },
         (res) => {
           clearTimeout(connectTimer);
+          captureUpstreamCookies(currentUrl, res.headers['set-cookie']);
           const code = res.statusCode ?? 0;
 
           if (

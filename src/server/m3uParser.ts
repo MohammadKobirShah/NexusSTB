@@ -1,7 +1,9 @@
+import { URL } from 'node:url';
 import type { ChannelItem } from './storage.js';
 import { detectChannelLanguage, isAdultChannel } from './contentClassifier.js';
 import {
   buildDrmConfigFromProps,
+  normalizeManifestType,
   parseHeaderQueryPairs,
   splitKodiPipeUrl,
 } from './drmHelper.js';
@@ -13,11 +15,27 @@ interface PendingDrmAccum {
   serverCertificate?: string;
 }
 
-export function parseM3uPlaylist(content: string): ChannelItem[] {
+function resolveAgainstPlaylistBase(rawRef: string, baseUrl?: string): string {
+  const trimmed = rawRef.trim();
+  if (!trimmed) return '';
+  if (/^https?:\/\//i.test(trimmed)) return trimmed;
+  if (baseUrl && /^https?:\/\//i.test(baseUrl)) {
+    try {
+      return new URL(trimmed, baseUrl).toString();
+    } catch {
+      return trimmed;
+    }
+  }
+  return trimmed;
+}
+
+export function parseM3uPlaylist(content: string, baseUrl?: string): ChannelItem[] {
   const lines = content.split(/\r?\n/);
   const channels: ChannelItem[] = [];
 
-  let pendingInfo: (Partial<ChannelItem> & { attrAdult?: boolean }) | null = null;
+  let pendingInfo:
+    | (Partial<ChannelItem> & { attrAdult?: boolean; tvgLanguage?: string })
+    | null = null;
   let pendingDrm: PendingDrmAccum = {};
   let pendingHeaders: Record<string, string> = {};
   let index = 1;
@@ -32,7 +50,7 @@ export function parseM3uPlaylist(content: string): ChannelItem[] {
     const line = rawLine.trim();
     if (!line) continue;
 
-    // 1. #KODIPROP:<key>=<value> (can appear BEFORE #EXTINF or BETWEEN #EXTINF and URL!)
+    // 1. #KODIPROP:<key>=<value> (can appear BEFORE #EXTINF or BETWEEN #EXTINF and URL, even with blank lines!)
     if (/^#KODIPROP:/i.test(line)) {
       const body = line.slice(10).trim();
       const eqIdx = body.indexOf('=');
@@ -59,7 +77,8 @@ export function parseM3uPlaylist(content: string): ChannelItem[] {
           pendingDrm.serverCertificate = propVal;
         } else if (
           propKey === 'inputstream.adaptive.stream_headers' ||
-          propKey === 'inputstream.adaptive.manifest_headers'
+          propKey === 'inputstream.adaptive.manifest_headers' ||
+          propKey === 'inputstream.adaptive.common_headers'
         ) {
           Object.assign(pendingHeaders, parseHeaderQueryPairs(propVal));
         }
@@ -111,8 +130,10 @@ export function parseM3uPlaylist(content: string): ChannelItem[] {
       };
 
       const tvgId = getAttr('tvg-id');
-      const tvgLogo = getAttr('tvg-logo');
-      const groupTitle = getAttr('group-title') || 'General';
+      const rawLogo = getAttr('tvg-logo');
+      const tvgLogo = rawLogo ? resolveAgainstPlaylistBase(rawLogo, baseUrl) : '';
+      const groupTitle = getAttr('group-title') || getAttr('tvg-type') || 'General';
+      const tvgLanguage = getAttr('tvg-language') || getAttr('language');
       const tvgChno = Number(getAttr('tvg-chno')) || index;
       const tvgName = getAttr('tvg-name');
       const censoredAttr =
@@ -125,10 +146,14 @@ export function parseM3uPlaylist(content: string): ChannelItem[] {
       const inlineRef = getAttr('http-referrer') || getAttr('http-referer');
       const inlineLicType = getAttr('key-system') || getAttr('license-type');
       const inlineLicKey = getAttr('license-key');
+      const inlineManifest = getAttr('manifest-type');
       if (inlineUa) pendingHeaders['User-Agent'] = inlineUa;
       if (inlineRef) pendingHeaders['Referer'] = inlineRef;
       if (inlineLicType && !pendingDrm.licenseType) pendingDrm.licenseType = inlineLicType;
       if (inlineLicKey && !pendingDrm.licenseKey) pendingDrm.licenseKey = inlineLicKey;
+      if (inlineManifest && !pendingDrm.manifestType) {
+        pendingDrm.manifestType = inlineManifest;
+      }
 
       const attrAdult =
         censoredAttr === '1' ||
@@ -145,6 +170,7 @@ export function parseM3uPlaylist(content: string): ChannelItem[] {
         genre_name: groupTitle,
         number: tvgChno,
         attrAdult,
+        tvgLanguage,
       };
       continue;
     }
@@ -153,41 +179,51 @@ export function parseM3uPlaylist(content: string): ChannelItem[] {
       continue;
     }
 
-    // 5. Stream URL line (supports Kodi pipe headers `https://...|User-Agent=...&Referer=...`)
-    if (/^https?:\/\//i.test(line)) {
-      const { url: cleanUrl, headers: pipeHeaders } = splitKodiPipeUrl(line);
+    // 5. Stream URL line (supports absolute http(s) AND relative paths when baseUrl is known, plus |Headers)
+    const { url: rawUrlPart, headers: pipeHeaders } = splitKodiPipeUrl(line);
+    const resolvedStreamUrl = resolveAgainstPlaylistBase(rawUrlPart, baseUrl);
+
+    if (/^https?:\/\//i.test(resolvedStreamUrl)) {
       const mergedHeaders = { ...pendingHeaders, ...pipeHeaders };
 
       const chName = pendingInfo?.name || `Channel ${index}`;
       const genreName = pendingInfo?.genre_name || 'General';
+      const langHint = pendingInfo?.tvgLanguage
+        ? `${genreName} ${pendingInfo.tvgLanguage}`
+        : genreName;
       const censored =
         Boolean(pendingInfo?.attrAdult) ||
         isAdultChannel({
           name: chName,
           genre_name: genreName,
-          cmd: cleanUrl,
+          cmd: resolvedStreamUrl,
           censored: false,
         });
-      const lang = detectChannelLanguage({ name: chName, genre_name: genreName });
+      const lang = detectChannelLanguage({ name: chName, genre_name: langHint });
 
-      const drm = buildDrmConfigFromProps(pendingDrm);
+      const drm = buildDrmConfigFromProps(pendingDrm, baseUrl);
+      const manifestType =
+        drm?.manifestType || normalizeManifestType(pendingDrm.manifestType);
 
       const channelItem: ChannelItem = {
         id: `ch_${index}_${Buffer.from(chName).toString('hex').slice(0, 6)}`,
         name: chName,
-        cmd: cleanUrl,
+        cmd: resolvedStreamUrl,
         logo: pendingInfo?.logo || '',
         genre_id: pendingInfo?.genre_id || 'general',
         genre_name: genreName,
         number: pendingInfo?.number || index,
         hd: /\b(HD|FHD|4K|UHD|1080p)\b/i.test(chName),
-        directHttps: /^https:\/\//i.test(cleanUrl),
+        directHttps: /^https:\/\//i.test(resolvedStreamUrl),
         censored,
         lang,
       };
 
       if (drm) {
         channelItem.drm = drm;
+      }
+      if (manifestType) {
+        channelItem.manifestType = manifestType;
       }
       if (Object.keys(mergedHeaders).length > 0) {
         channelItem.streamHeaders = mergedHeaders;

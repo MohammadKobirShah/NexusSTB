@@ -417,7 +417,10 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                 ? { ...activeDrm.clearKeys }
                 : undefined;
 
-              const licTarget = activeDrm?.proxiedLicenseUrl || activeDrm?.licenseUrl;
+              const useProxyLicense = deliveryMode === 'XOR Proxy';
+              const licTarget = useProxyLicense
+                ? activeDrm?.proxiedLicenseUrl || activeDrm?.licenseUrl
+                : activeDrm?.licenseUrl || activeDrm?.proxiedLicenseUrl;
 
               if (activeDrm?.scheme === 'clearkey') {
                 if (!clearKeysMap && licTarget) {
@@ -457,10 +460,12 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                 drmServers['com.apple.fps.1_0'] = licTarget;
               }
 
-              // Attach custom license headers when using direct license server URL
+              // Attach custom license headers when talking directly to upstream license server
+              const usingDirectLicense =
+                licTarget && licTarget === activeDrm?.licenseUrl;
               if (
+                usingDirectLicense &&
                 activeDrm?.licenseHeaders &&
-                !activeDrm.proxiedLicenseUrl &&
                 Object.keys(activeDrm.licenseHeaders).length > 0
               ) {
                 const hdrs = activeDrm.licenseHeaders;
@@ -469,6 +474,22 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                     Object.assign(request.headers, hdrs);
                   }
                 });
+              }
+
+              // Decode optional Base64 server_certificate (#KODIPROP:inputstream.adaptive.server_certificate)
+              let serverCertBytes: Uint8Array | undefined;
+              if (activeDrm?.serverCertificate) {
+                try {
+                  const rawBin = window.atob(
+                    activeDrm.serverCertificate.replace(/-/g, '+').replace(/_/g, '/')
+                  );
+                  serverCertBytes = new Uint8Array(rawBin.length);
+                  for (let i = 0; i < rawBin.length; i++) {
+                    serverCertBytes[i] = rawBin.charCodeAt(i);
+                  }
+                } catch {
+                  serverCertBytes = undefined;
+                }
               }
 
               sp.configure({
@@ -481,8 +502,8 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                   stallThreshold: 1.5,
                   stallSkip: 0.25,
                   retryParameters: {
-                    maxAttempts: 5,
-                    baseDelay: 400,
+                    maxAttempts: 4,
+                    baseDelay: 350,
                     backoffFactor: 1.5,
                     fuzzFactor: 0.3,
                     timeout: 15000,
@@ -492,12 +513,22 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                   enabled: true,
                 },
                 drm: {
+                  defaultAudioRobustnessForWidevine: 'SW_SECURE_CRYPTO',
+                  defaultVideoRobustnessForWidevine: 'SW_SECURE_CRYPTO',
+                  retryParameters: {
+                    maxAttempts: 3,
+                    baseDelay: 350,
+                    backoffFactor: 1.5,
+                    fuzzFactor: 0.2,
+                    timeout: 15000,
+                  },
                   ...(clearKeysMap ? { clearKeys: clearKeysMap } : {}),
                   ...(Object.keys(drmServers).length > 0 ? { servers: drmServers } : {}),
                   advanced: {
                     'com.widevine.alpha': {
-                      videoRobustness: 'SW_SECURE_CRYPTO',
-                      audioRobustness: 'SW_SECURE_CRYPTO',
+                      videoRobustness: ['SW_SECURE_DECODE', 'SW_SECURE_CRYPTO'],
+                      audioRobustness: ['SW_SECURE_CRYPTO'],
+                      ...(serverCertBytes ? { serverCertificate: serverCertBytes } : {}),
                     },
                   },
                 },
@@ -514,24 +545,39 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                 }
               });
 
+              const canFallbackDirect =
+                allowDirectFallback &&
+                Boolean(info.directStreamUrl) &&
+                info.directStreamUrl !== urlToPlay &&
+                (info.isDirectHttps || window.location.protocol === 'http:');
+
+              const formatDrmError = (code?: number, msg?: string) => {
+                if (code === 6001) {
+                  return window.self !== window.top
+                    ? 'Widevine DRM requires top-level browser permissions. Click "Open Full Tab" below to unlock hardware EME.'
+                    : 'Widevine DRM CDM is unavailable or disabled in this browser (enable Protected Content in browser settings).';
+                }
+                if (code === 6007 || code === 6008) {
+                  return 'Widevine/DRM license server rejected or could not be reached for this channel.';
+                }
+                return msg || `DRM / DASH stream error (code ${code || 'unknown'}).`;
+              };
+
               sp.addEventListener('error', (evt: Event) => {
                 if (cancelled) return;
                 const detail = (evt as CustomEvent).detail;
                 if (detail?.severity === 2) {
-                  if (
-                    allowDirectFallback &&
-                    info.isDirectHttps &&
-                    info.directStreamUrl &&
-                    info.directStreamUrl !== urlToPlay
-                  ) {
+                  if (canFallbackDirect && detail?.code !== 6001) {
                     sp.destroy().catch(() => {});
                     shakaRef.current = null;
-                    tryPlayUrl(info.directStreamUrl, 'Direct HTTPS', false);
+                    tryPlayUrl(
+                      info.directStreamUrl,
+                      info.isDirectHttps ? 'Direct HTTPS' : 'Direct HTTP',
+                      false
+                    );
                   } else {
                     setLoading(false);
-                    setErrorMsg(
-                      `DRM / DASH stream error (code ${detail?.code || 'unknown'}).`
-                    );
+                    setErrorMsg(formatDrmError(detail?.code));
                   }
                 }
               });
@@ -614,23 +660,38 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
               attemptAutoplay(vid);
             } catch (err) {
               if (cancelled) return;
-              if (
+              const shakaErr = err as { code?: number; message?: string };
+              const canTryDirectOnCatch =
                 allowDirectFallback &&
-                info.isDirectHttps &&
-                info.directStreamUrl &&
-                info.directStreamUrl !== urlToPlay
-              ) {
+                Boolean(info.directStreamUrl) &&
+                info.directStreamUrl !== urlToPlay &&
+                (info.isDirectHttps || window.location.protocol === 'http:') &&
+                shakaErr?.code !== 6001;
+
+              if (canTryDirectOnCatch) {
                 if (shakaRef.current) {
                   shakaRef.current.destroy().catch(() => {});
                   shakaRef.current = null;
                 }
-                tryPlayUrl(info.directStreamUrl, 'Direct HTTPS', false);
+                tryPlayUrl(
+                  info.directStreamUrl,
+                  info.isDirectHttps ? 'Direct HTTPS' : 'Direct HTTP',
+                  false
+                );
                 return;
               }
               setLoading(false);
-              setErrorMsg(
-                (err as Error).message || 'DRM / MPEG-DASH stream failed to initialize.'
-              );
+              if (shakaErr?.code === 6001) {
+                setErrorMsg(
+                  window.self !== window.top
+                    ? 'Widevine DRM requires top-level browser permissions. Click "Open Full Tab" below to unlock hardware EME.'
+                    : 'Widevine DRM CDM is unavailable or disabled in this browser (enable Protected Content in browser settings).'
+                );
+              } else {
+                setErrorMsg(
+                  shakaErr?.message || 'DRM / MPEG-DASH stream failed to initialize.'
+                );
+              }
             }
           })();
           return;
@@ -879,6 +940,8 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       const pageIsHttps = window.location.protocol === 'https:';
       const mustTryProxyFirst =
         info.proxyEnabled ||
+        info.streamKind === 'dash' ||
+        Boolean(activeDrm) ||
         Boolean(info.requiresHeaderProxy) ||
         (pageIsHttps && !info.isDirectHttps);
 
@@ -1497,7 +1560,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
             Signal Unavailable
           </h3>
           <p className="text-xs text-slate-400 max-w-md mb-4">{errorMsg}</p>
-          <div className="flex items-center gap-2.5">
+          <div className="flex flex-wrap items-center justify-center gap-2.5">
             <button
               type="button"
               onClick={(e) => {
@@ -1510,6 +1573,19 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
               <RefreshCw className="w-3.5 h-3.5" />
               Retry Stream
             </button>
+            {window.self !== window.top && (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  window.open(window.location.href, '_blank', 'noopener,noreferrer');
+                }}
+                className="px-4 py-2 rounded-xl bg-purple-500/25 hover:bg-purple-500/35 border border-purple-400/40 text-purple-200 font-bold text-xs flex items-center gap-1.5 cursor-pointer"
+              >
+                <ArrowUpRight className="w-3.5 h-3.5" />
+                Open Full Tab
+              </button>
+            )}
             <button
               type="button"
               onClick={(e) => {
@@ -1557,7 +1633,16 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                     src={`/api/logo?portal=${encodeURIComponent(portalId)}&ch=${encodeURIComponent(channel.id)}`}
                     alt=""
                     onError={(e) => {
-                      e.currentTarget.style.display = 'none';
+                      const img = e.currentTarget;
+                      if (
+                        channel.logo?.startsWith('https://') &&
+                        img.dataset.directTried !== '1'
+                      ) {
+                        img.dataset.directTried = '1';
+                        img.src = channel.logo;
+                        return;
+                      }
+                      img.style.display = 'none';
                     }}
                     className={`rounded-lg object-contain bg-slate-950 p-0.5 border border-slate-800 hidden xs:block sm:block ${
                       isImmersive ? 'w-11 h-11' : 'w-8 h-8 sm:w-9 sm:h-9'
