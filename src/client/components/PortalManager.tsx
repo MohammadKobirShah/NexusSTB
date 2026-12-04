@@ -242,7 +242,7 @@ export const PortalManager: React.FC<PortalManagerProps> = ({
   };
 
   return (
-    <div className="flex-1 overflow-y-auto p-4 sm:p-6 pb-24 md:pb-8">
+    <div className="nexus-page-enter flex-1 overflow-y-auto p-4 sm:p-6 pb-24 md:pb-8">
       <div className="max-w-5xl mx-auto space-y-6">
         {/* Demo Quick-Start Banner */}
         <div className="rounded-2xl bg-gradient-to-r from-sky-500/15 via-indigo-500/15 to-purple-500/15 border border-sky-500/30 p-4 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-4">
@@ -277,7 +277,7 @@ export const PortalManager: React.FC<PortalManagerProps> = ({
 
         {/* Saved Portals List (Multi-Portal Switcher) */}
         {portalsState.portals.length > 0 && (
-          <div className="rounded-2xl bg-slate-900/90 border border-slate-800 overflow-hidden">
+          <div className="rounded-3xl nexus-card-premium overflow-hidden">
             <div className="px-5 py-3.5 bg-slate-950/50 border-b border-slate-800 flex items-center justify-between">
               <h2 className="text-sm font-bold text-white flex items-center gap-2">
                 <CheckCircle2 className="w-4 h-4 text-emerald-400" />
@@ -398,7 +398,7 @@ export const PortalManager: React.FC<PortalManagerProps> = ({
         {/* Two-Column Forms: Stalker Portal Setup + Custom M3U Import */}
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
           {/* Stalker Portal Setup Card (2/3 width) */}
-          <div className="lg:col-span-2 rounded-2xl bg-slate-900/90 border border-slate-800 overflow-hidden">
+          <div className="lg:col-span-2 rounded-3xl nexus-card-premium overflow-hidden">
             <div className="px-5 py-4 bg-slate-950/50 border-b border-slate-800 flex items-center justify-between">
               <div className="flex items-center gap-3">
                 <div className="w-9 h-9 rounded-lg bg-sky-500/15 border border-sky-500/30 text-sky-400 flex items-center justify-center">
@@ -599,14 +599,16 @@ export const PortalManager: React.FC<PortalManagerProps> = ({
           </div>
 
           {/* Custom M3U Playlist Importer Card (1/3 width) */}
-          <div className="rounded-2xl bg-slate-900/90 border border-slate-800 overflow-hidden flex flex-col">
+          <div className="rounded-3xl nexus-card-premium overflow-hidden flex flex-col">
             <div className="px-5 py-4 bg-slate-950/50 border-b border-slate-800 flex items-center gap-3">
               <div className="w-9 h-9 rounded-lg bg-indigo-500/15 border border-indigo-500/30 text-indigo-400 flex items-center justify-center">
                 <FileUp className="w-4 h-4" />
               </div>
               <div>
-                <h2 className="text-sm font-bold text-white">Import Custom M3U</h2>
-                <p className="text-xs text-slate-400">URL or .m3u/.m3u8 file</p>
+                <h2 className="text-sm font-bold text-white">Import Custom / Kodi M3U</h2>
+                <p className="text-xs text-slate-400">
+                  Supports #KODIPROP, ClearKey, Widevine, PlayReady &amp; |Headers
+                </p>
               </div>
             </div>
 
@@ -681,7 +683,7 @@ export const PortalManager: React.FC<PortalManagerProps> = ({
 
         {/* Active Stalker Profile Inspector */}
         {activePortal && (
-          <div className="rounded-2xl bg-slate-900/90 border border-slate-800 overflow-hidden">
+          <div className="rounded-3xl nexus-card-premium overflow-hidden">
             <div className="px-5 py-3.5 bg-slate-950/50 border-b border-slate-800 flex items-center gap-3">
               <div className="w-8 h-8 rounded-lg bg-emerald-500/15 border border-emerald-500/30 text-emerald-400 flex items-center justify-center">
                 <UserCheck className="w-4 h-4" />

@@ -8,6 +8,7 @@ import {
   ChevronRight,
   Tv,
 } from 'lucide-react';
+import { api } from '../api';
 import type { ChannelItem, GenreSummary } from '../types';
 
 interface TvGuideOverlayProps {
@@ -154,8 +155,15 @@ export const TvGuideOverlay: React.FC<TvGuideOverlayProps> = ({
         block: 'nearest',
         behavior: 'smooth',
       });
+      const focusedCh = filteredChannels[focusedChannelIdx];
+      if (focusedCh) {
+        const timer = window.setTimeout(() => {
+          api.prefetchStream(portalId, focusedCh.id);
+        }, 160);
+        return () => window.clearTimeout(timer);
+      }
     }
-  }, [open, focusColumn, focusedBouquetIdx, focusedChannelIdx, renderLimit, filteredChannels.length]);
+  }, [open, focusColumn, focusedBouquetIdx, focusedChannelIdx, renderLimit, filteredChannels, portalId]);
 
   // Full D-Pad / Remote Key Navigation inside TV Guide Overlay
   useEffect(() => {
@@ -293,12 +301,12 @@ export const TvGuideOverlay: React.FC<TvGuideOverlayProps> = ({
   return (
     <div
       onClick={onClose}
-      className="absolute inset-0 z-40 bg-gradient-to-r from-slate-950/95 via-slate-950/75 to-transparent flex"
+      className="nexus-modal-backdrop absolute inset-0 z-40 bg-gradient-to-r from-[#03060f]/95 via-[#03060f]/75 to-transparent flex"
     >
       {/* Left Translucent Leanback Guide Panel */}
       <div
         onClick={(e) => e.stopPropagation()}
-        className="w-full sm:w-[540px] md:w-[640px] max-w-full h-full bg-slate-950/90 backdrop-blur-2xl border-r border-slate-700/80 shadow-2xl flex flex-col"
+        className="nexus-drawer-left w-full sm:w-[540px] md:w-[640px] max-w-full h-full bg-[#050915]/90 backdrop-blur-2xl border-r border-white/12 shadow-[24px_0_64px_rgba(0,0,0,0.85)] flex flex-col"
       >
         {/* Guide Header */}
         <div className="px-4 sm:px-5 py-3.5 border-b border-slate-800/90 flex items-center justify-between gap-3">
@@ -447,12 +455,12 @@ export const TvGuideOverlay: React.FC<TvGuideOverlayProps> = ({
                           onSelectChannel(ch);
                         }
                       }}
-                      className={`flex items-center gap-3 px-3 py-2.5 rounded-xl cursor-pointer transition border ${
+                      className={`flex items-center gap-3 px-3 py-2.5 rounded-xl cursor-pointer border transition-all duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] ${
                         isDpadFocused
-                          ? 'bg-sky-500/25 border-sky-400 ring-2 ring-sky-400/70 text-white shadow-lg'
+                          ? 'bg-sky-500/25 border-sky-400 ring-2 ring-sky-400/70 text-white shadow-[0_8px_28px_rgba(56,189,248,0.28)] scale-[1.012]'
                           : isPlayingNow
-                            ? 'bg-indigo-500/20 border-indigo-500/40 text-white'
-                            : 'bg-transparent border-transparent hover:bg-slate-900/90 text-slate-200'
+                            ? 'bg-indigo-500/20 border-indigo-400/40 text-white'
+                            : 'bg-transparent border-transparent hover:bg-white/[0.05] text-slate-200'
                       }`}
                     >
                       <span
@@ -499,6 +507,11 @@ export const TvGuideOverlay: React.FC<TvGuideOverlayProps> = ({
                           {ch.censored && (
                             <span className="text-[9px] font-mono font-bold px-1.5 rounded bg-rose-500/25 text-rose-300 border border-rose-500/40 shrink-0">
                               18+
+                            </span>
+                          )}
+                          {ch.drm && (
+                            <span className="text-[9px] font-mono font-bold px-1.5 rounded bg-purple-500/25 text-purple-300 border border-purple-400/40 shrink-0">
+                              DRM
                             </span>
                           )}
                           {ch.hd && (

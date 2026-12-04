@@ -57,11 +57,11 @@ export const ParentalUnlockModal: React.FC<ParentalUnlockModalProps> = ({
   return (
     <div
       onClick={onClose}
-      className="fixed inset-0 z-[70] bg-slate-950/80 backdrop-blur-md flex items-center justify-center p-4"
+      className="nexus-modal-backdrop fixed inset-0 z-[70] bg-[#030611]/80 backdrop-blur-xl flex items-center justify-center p-4"
     >
       <div
         onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-md rounded-3xl bg-slate-900 border border-slate-700/90 shadow-2xl p-6 space-y-4"
+        className="nexus-modal-pop w-full max-w-md rounded-3xl nexus-glass border border-white/14 p-6 space-y-4"
       >
         <div className="flex items-start justify-between gap-3">
           <div className="flex items-center gap-3">

@@ -96,12 +96,12 @@ export const VirtualRemote: React.FC<VirtualRemoteProps> = ({
       {/* Subtle backdrop on mobile so tapping outside dismisses bottom-sheet remote */}
       <div
         onClick={onClose}
-        className="md:hidden fixed inset-0 bg-black/60 backdrop-blur-[2px] z-50"
+        className="nexus-modal-backdrop md:hidden fixed inset-0 bg-black/60 backdrop-blur-[3px] z-50"
       />
 
       <div
         style={pos ? { left: `${pos.x}px`, top: `${pos.y}px`, right: 'auto', bottom: 'auto' } : undefined}
-        className="fixed inset-x-3 bottom-16 md:inset-x-auto md:bottom-5 md:right-5 z-50 md:w-60 rounded-3xl bg-slate-950/95 backdrop-blur-2xl border border-slate-700/85 shadow-2xl shadow-black/90 p-4 select-none"
+        className="nexus-modal-pop fixed inset-x-3 bottom-16 md:inset-x-auto md:bottom-5 md:right-5 z-50 md:w-60 rounded-3xl nexus-glass border border-white/15 p-4 select-none"
       >
         {/* Draggable Remote Top Header */}
         <div

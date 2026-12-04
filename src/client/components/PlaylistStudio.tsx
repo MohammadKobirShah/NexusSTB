@@ -47,7 +47,7 @@ export const PlaylistStudio: React.FC<PlaylistStudioProps> = ({
   onClickAdultFilter,
   showToast,
 }) => {
-  const [endpointStyle, setEndpointStyle] = useState<'m3u' | 'php'>('m3u');
+  const [endpointStyle, setEndpointStyle] = useState<'m3u' | 'kodi' | 'php'>('m3u');
   const [filterGenre, setFilterGenre] = useState('');
   const [onlyFavs, setOnlyFavs] = useState(false);
   const [copiedUrl, setCopiedUrl] = useState(false);
@@ -71,6 +71,9 @@ export const PlaylistStudio: React.FC<PlaylistStudioProps> = ({
     const origin = window.location.origin;
     const basePath = endpointStyle === 'php' ? '/playlist.php' : '/playlist.m3u';
     const params = new URLSearchParams();
+    if (endpointStyle === 'kodi') {
+      params.set('format', 'kodi');
+    }
     if (activePortal && portalsState.portals.length > 1) {
       params.set('portal', activePortal.id);
     }
@@ -137,10 +140,10 @@ export const PlaylistStudio: React.FC<PlaylistStudioProps> = ({
   };
 
   return (
-    <div className="flex-1 overflow-y-auto p-4 sm:p-6 pb-24 md:pb-8">
+    <div className="nexus-page-enter flex-1 overflow-y-auto p-4 sm:p-6 pb-24 md:pb-8">
       <div className="max-w-4xl mx-auto space-y-6">
         {/* M3U8 Playlist Generator Card */}
-        <div className="rounded-2xl bg-slate-900/95 border border-slate-800 shadow-2xl overflow-hidden">
+        <div className="rounded-3xl nexus-card-premium overflow-hidden">
           <div className="px-6 py-4 bg-slate-950/60 border-b border-slate-800 flex items-center justify-between flex-wrap gap-3">
             <div className="flex items-center gap-3">
               <div className="w-10 h-10 rounded-xl bg-sky-500/15 border border-sky-500/30 text-sky-400 flex items-center justify-center">
@@ -158,25 +161,36 @@ export const PlaylistStudio: React.FC<PlaylistStudioProps> = ({
               </div>
             </div>
 
-            {/* Endpoint Format Switcher (/playlist.m3u vs legacy /playlist.php) */}
-            <div className="flex items-center bg-slate-900 rounded-lg p-0.5 border border-slate-800 text-xs">
+            {/* Endpoint Format Switcher (Universal / Kodi PVR + DRM / Legacy PHP) */}
+            <div className="flex items-center bg-slate-900/90 rounded-xl p-1 border border-white/10 text-xs">
               <button
                 type="button"
                 onClick={() => setEndpointStyle('m3u')}
-                className={`px-2.5 py-1 rounded-md font-mono transition cursor-pointer ${
+                className={`px-3 py-1.5 rounded-lg font-semibold transition cursor-pointer ${
                   endpointStyle === 'm3u'
-                    ? 'bg-sky-500/20 text-sky-300 font-semibold'
+                    ? 'bg-sky-500/20 text-sky-300 border border-sky-400/35'
                     : 'text-slate-400 hover:text-slate-200'
                 }`}
               >
-                /playlist.m3u
+                Universal M3U8
+              </button>
+              <button
+                type="button"
+                onClick={() => setEndpointStyle('kodi')}
+                className={`px-3 py-1.5 rounded-lg font-semibold transition cursor-pointer ${
+                  endpointStyle === 'kodi'
+                    ? 'bg-purple-500/25 text-purple-200 border border-purple-400/40'
+                    : 'text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                Kodi PVR + DRM
               </button>
               <button
                 type="button"
                 onClick={() => setEndpointStyle('php')}
-                className={`px-2.5 py-1 rounded-md font-mono transition cursor-pointer ${
+                className={`px-2.5 py-1.5 rounded-lg font-mono transition cursor-pointer ${
                   endpointStyle === 'php'
-                    ? 'bg-sky-500/20 text-sky-300 font-semibold'
+                    ? 'bg-sky-500/20 text-sky-300 border border-sky-400/35'
                     : 'text-slate-400 hover:text-slate-200'
                 }`}
               >
@@ -269,18 +283,44 @@ export const PlaylistStudio: React.FC<PlaylistStudioProps> = ({
               )}
             </div>
 
-            <div className="pt-2 border-t border-slate-800/80 flex flex-wrap items-center justify-center gap-2 text-[11px] text-slate-400">
-              <span>Compatible with:</span>
-              {['TiviMate', 'OTT Navigator', 'VLC', 'Kodi', 'Sparkle TV', 'GSE Smart IPTV'].map(
-                (app) => (
+            <div className="pt-2 border-t border-slate-800/80 space-y-2 text-[11px] text-slate-400">
+              <div className="flex flex-wrap items-center justify-center gap-2">
+                <span>Compatible Players:</span>
+                {[
+                  'Kodi 19–22 (PVR IPTV Simple)',
+                  'TiviMate',
+                  'OTT Navigator',
+                  'VLC',
+                  'Sparkle TV',
+                  'GSE Smart IPTV',
+                ].map((app) => (
                   <span
                     key={app}
                     className="px-2 py-0.5 rounded-md bg-slate-950 border border-slate-800 text-slate-300 font-medium"
                   >
                     {app}
                   </span>
-                )
-              )}
+                ))}
+              </div>
+              <div className="flex flex-wrap items-center justify-center gap-1.5">
+                <span className="text-slate-500">Supported DRM &amp; Manifests:</span>
+                {[
+                  'Widevine L1/L3',
+                  'PlayReady',
+                  'ClearKey (Hex & JWK)',
+                  'AES-128 / Sample-AES',
+                  'MPEG-DASH (.mpd)',
+                  'HLS (.m3u8)',
+                  'Live MPEG-TS',
+                ].map((proto) => (
+                  <span
+                    key={proto}
+                    className="px-2 py-0.5 rounded-md bg-purple-500/10 border border-purple-400/25 text-purple-200 font-mono text-[10px]"
+                  >
+                    {proto}
+                  </span>
+                ))}
+              </div>
             </div>
           </div>
         </div>
@@ -288,7 +328,7 @@ export const PlaylistStudio: React.FC<PlaylistStudioProps> = ({
         {/* Parental Control Adult Filter + Language Priority (Bangla -> Hindi) Card */}
         <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
           {/* Powerful 18+ Adult Filter */}
-          <div className="rounded-2xl bg-slate-900/90 border border-slate-800 p-5 flex flex-col justify-between gap-4">
+          <div className="rounded-3xl nexus-card-premium p-5 flex flex-col justify-between gap-4">
             <div className="space-y-2">
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2.5">
@@ -353,7 +393,7 @@ export const PlaylistStudio: React.FC<PlaylistStudioProps> = ({
           </div>
 
           {/* Primary & Secondary Channel Language Priority */}
-          <div className="rounded-2xl bg-slate-900/90 border border-slate-800 p-5 space-y-3.5">
+          <div className="rounded-3xl nexus-card-premium p-5 space-y-3.5">
             <div className="flex items-center gap-2.5">
               <Languages className="w-5 h-5 text-sky-400" />
               <div>
@@ -416,7 +456,7 @@ export const PlaylistStudio: React.FC<PlaylistStudioProps> = ({
         </div>
 
         {/* Anti-Sleep & Cloud Persistence Vault Card */}
-        <div className="rounded-2xl bg-slate-900/90 border border-emerald-500/30 overflow-hidden shadow-xl">
+        <div className="rounded-3xl nexus-card-premium border-emerald-500/30 overflow-hidden">
           <div className="px-6 py-4 bg-slate-950/60 border-b border-slate-800 flex items-center justify-between flex-wrap gap-3">
             <div className="flex items-center gap-3">
               <div className="w-9 h-9 rounded-lg bg-emerald-500/15 border border-emerald-500/35 text-emerald-400 flex items-center justify-center">
@@ -645,7 +685,7 @@ export const PlaylistStudio: React.FC<PlaylistStudioProps> = ({
         </div>
 
         {/* Stream Proxy & XOR Encryption Card */}
-        <div className="rounded-2xl bg-slate-900/90 border border-slate-800 overflow-hidden">
+        <div className="rounded-3xl nexus-card-premium overflow-hidden">
           <div className="px-6 py-4 bg-slate-950/50 border-b border-slate-800 flex items-center justify-between gap-4">
             <div className="flex items-center gap-3">
               <div className="w-9 h-9 rounded-lg bg-indigo-500/15 border border-indigo-500/30 text-indigo-400 flex items-center justify-center">
@@ -711,7 +751,7 @@ export const PlaylistStudio: React.FC<PlaylistStudioProps> = ({
 
         {/* Security & Session Timeout Card */}
         <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-          <div className="rounded-2xl bg-slate-900/90 border border-slate-800 p-5 space-y-4">
+          <div className="rounded-3xl nexus-card-premium p-5 space-y-4">
             <div className="flex items-center gap-2.5">
               <Clock className="w-4 h-4 text-sky-400" />
               <h3 className="text-sm font-bold text-white">Security &amp; Session Controls</h3>
@@ -779,7 +819,7 @@ export const PlaylistStudio: React.FC<PlaylistStudioProps> = ({
           {/* Change Admin Password Card */}
           <form
             onSubmit={handlePasswordChange}
-            className="rounded-2xl bg-slate-900/90 border border-slate-800 p-5 space-y-3.5"
+            className="rounded-3xl nexus-card-premium p-5 space-y-3.5"
           >
             <div className="flex items-center gap-2.5">
               <Lock className="w-4 h-4 text-emerald-400" />

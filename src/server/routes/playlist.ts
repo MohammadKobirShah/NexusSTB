@@ -1,6 +1,6 @@
-import { Router, type Request, type Response } from 'express';
+import express, { Router, type Request, type Response } from 'express';
+import { URL } from 'node:url';
 import { getPublicBaseUrl, MAG_USER_AGENT } from '../config.js';
-import { xorDecode } from '../crypto.js';
 import {
   SESSION_COOKIE_NAME,
   getPortalById,
@@ -8,12 +8,18 @@ import {
   loadUserAccount,
   updatePortalToken,
   validateSession,
+  type ChannelItem,
   type PortalConfig,
 } from '../storage.js';
 import { StalkerClient } from '../stalkerClient.js';
 import {
+  decodeProxyTarget,
+  decodeUrlSafeXor,
+  encodeProxyTarget,
+  getStreamHeaders,
   isSafeStreamTarget,
   proxyBinarySegment,
+  proxyDashManifest,
   proxyKeyResource,
   proxySubManifest,
   smartProxyLiveStream,
@@ -26,23 +32,33 @@ import {
   sortChannelsByLanguagePriority,
 } from '../contentClassifier.js';
 import { ensurePortalChannelsLoaded } from '../persistenceVault.js';
+import {
+  formatKodiPropsForM3u,
+  splitKodiPipeUrl,
+  type ChannelDrmConfig,
+} from '../drmHelper.js';
 
-// Short-lived stream link cache (20s) so double-requests from HLS players don't trigger 429
-const resolvedLinkCache = new Map<string, { url: string; expiresAt: number }>();
+// Short-lived stream link cache (25s) so channel zapping, hover prefetch & Kodi double-requests resolve in 0ms
+const resolvedLinkCache = new Map<
+  string,
+  { url: string; headers?: Record<string, string>; expiresAt: number }
+>();
 
 // Small LRU logo cache (max 250 logos)
-const logoCache = new Map<string, { contentType: string; buffer: Buffer; expiresAt: number }>();
+const logoCache = new Map<
+  string,
+  { contentType: string; buffer: Buffer; expiresAt: number }
+>();
 
 async function resolveChannelStreamUrl(
   portal: PortalConfig,
   channelId: string
-): Promise<{ url: string; error?: string }> {
-  const cacheKey = `${portal.id}:${channelId}`;
-  const cached = resolvedLinkCache.get(cacheKey);
-  if (cached && cached.expiresAt > Date.now()) {
-    return { url: cached.url };
-  }
-
+): Promise<{
+  url: string;
+  channel?: ChannelItem;
+  streamHeaders?: Record<string, string>;
+  error?: string;
+}> {
   const store = await ensurePortalChannelsLoaded(portal);
   if (!store || store.channels.length === 0) {
     return { url: '', error: 'No channels synced for this portal.' };
@@ -53,8 +69,22 @@ async function resolveChannelStreamUrl(
     return { url: '', error: 'Channel not found.' };
   }
 
+  const cacheKey = `${portal.id}:${channelId}`;
+  const cached = resolvedLinkCache.get(cacheKey);
+  if (cached && cached.expiresAt > Date.now()) {
+    return {
+      url: cached.url,
+      channel,
+      streamHeaders: cached.headers || channel.streamHeaders,
+    };
+  }
+
   if (portal.type === 'm3u') {
-    return { url: channel.cmd };
+    const split = splitKodiPipeUrl(channel.cmd);
+    const mergedHeaders = { ...(channel.streamHeaders || {}), ...split.headers };
+    const finalHeaders =
+      Object.keys(mergedHeaders).length > 0 ? mergedHeaders : undefined;
+    return { url: split.url, channel, streamHeaders: finalHeaders };
   }
 
   const client = new StalkerClient(
@@ -67,40 +97,65 @@ async function resolveChannelStreamUrl(
     portal.portal_base
   );
 
-  let streamUrl = await client.createLink(channel.cmd);
+  let rawStreamUrl = await client.createLink(channel.cmd);
 
-  if (!streamUrl) {
+  if (!rawStreamUrl) {
     // Token may have expired — perform fresh handshake + profile session init once
     const fresh = await client.handshake();
     if (fresh.success) {
       updatePortalToken(portal.id, fresh.token, fresh.random || '');
       await client.getProfile();
-      streamUrl = await client.createLink(channel.cmd);
+      rawStreamUrl = await client.createLink(channel.cmd);
     }
   }
 
-  if (!streamUrl) {
+  if (!rawStreamUrl) {
     return { url: '', error: 'Could not resolve stream URL from Stalker portal.' };
   }
 
+  const split = splitKodiPipeUrl(rawStreamUrl);
+  const mergedHeaders = { ...(channel.streamHeaders || {}), ...split.headers };
+  const finalHeaders =
+    Object.keys(mergedHeaders).length > 0 ? mergedHeaders : undefined;
+
   resolvedLinkCache.set(cacheKey, {
-    url: streamUrl,
-    expiresAt: Date.now() + 20_000,
+    url: split.url,
+    headers: finalHeaders,
+    expiresAt: Date.now() + 25_000,
   });
 
-  return { url: streamUrl };
+  return { url: split.url, channel, streamHeaders: finalHeaders };
 }
 
 function escapeM3uAttr(val: string): string {
   return val.replace(/"/g, "'").replace(/[\r\n]+/g, ' ').trim();
 }
 
-function inferStreamKind(url: string): 'hls' | 'mpegts' | 'mp4' {
-  const lower = url.toLowerCase().split('?')[0];
-  if (lower.endsWith('.m3u8') || lower.endsWith('.m3u') || url.toLowerCase().includes('m3u8')) {
+export function inferStreamKind(
+  url: string,
+  drm?: ChannelDrmConfig
+): 'dash' | 'hls' | 'mpegts' | 'mp4' {
+  if (drm?.manifestType === 'mpd') return 'dash';
+  if (drm?.manifestType === 'hls') return 'hls';
+
+  const lowerFull = url.toLowerCase();
+  const lowerPath = lowerFull.split('?')[0];
+  if (
+    lowerPath.endsWith('.mpd') ||
+    lowerFull.includes('.mpd?') ||
+    lowerFull.includes('manifest=mpd') ||
+    lowerFull.includes('format=mpd')
+  ) {
+    return 'dash';
+  }
+  if (
+    lowerPath.endsWith('.m3u8') ||
+    lowerPath.endsWith('.m3u') ||
+    lowerFull.includes('m3u8')
+  ) {
     return 'hls';
   }
-  if (lower.endsWith('.mp4') || lower.endsWith('.webm')) {
+  if (lowerPath.endsWith('.mp4') || lowerPath.endsWith('.webm')) {
     return 'mp4';
   }
   return 'mpegts';
@@ -122,34 +177,45 @@ export async function handlePlaylistAndProxy(req: Request, res: Response): Promi
 
   // 1. Proxy Segment (?segment=ENC) — protected by installation-unique 64-char XOR key
   if (typeof req.query.segment === 'string' && req.query.segment) {
-    const decodedUrl = xorDecode(req.query.segment, user.xor_key);
-    if (!decodedUrl) {
+    const desc = decodeProxyTarget(req.query.segment, user.xor_key);
+    if (!desc) {
       res.status(400).send('Invalid encrypted segment token');
       return;
     }
-    await proxyBinarySegment(decodedUrl, req, res, 'video/mp2t');
+    await proxyBinarySegment(desc.url, req, res, 'video/mp2t', desc.headers);
     return;
   }
 
-  // 2. Proxy AES-128 / DRM Key (?key=ENC)
+  // 2. Proxy AES-128 / Sample-AES Key (?key=ENC)
   if (typeof req.query.key === 'string' && req.query.key) {
-    const decodedUrl = xorDecode(req.query.key, user.xor_key);
-    if (!decodedUrl) {
+    const desc = decodeProxyTarget(req.query.key, user.xor_key);
+    if (!desc) {
       res.status(400).send('Invalid encrypted key token');
       return;
     }
-    await proxyKeyResource(decodedUrl, res);
+    await proxyKeyResource(desc.url, res, desc.headers);
     return;
   }
 
-  // 3. Proxy Sub-Manifest (?chunks=ENC)
+  // 3. Proxy HLS Sub-Manifest (?chunks=ENC)
   if (typeof req.query.chunks === 'string' && req.query.chunks) {
-    const decodedUrl = xorDecode(req.query.chunks, user.xor_key);
-    if (!decodedUrl) {
+    const desc = decodeProxyTarget(req.query.chunks, user.xor_key);
+    if (!desc) {
       res.status(400).send('Invalid encrypted chunk token');
       return;
     }
-    await proxySubManifest(decodedUrl, selfEndpoint, user.xor_key, req, res);
+    await proxySubManifest(desc.url, selfEndpoint, user.xor_key, req, res, desc.headers);
+    return;
+  }
+
+  // 4. Proxy MPEG-DASH MPD Manifest (?mpd=ENC)
+  if (typeof req.query.mpd === 'string' && req.query.mpd) {
+    const desc = decodeProxyTarget(req.query.mpd, user.xor_key);
+    if (!desc) {
+      res.status(400).send('Invalid encrypted MPD token');
+      return;
+    }
+    await proxyDashManifest(desc.url, selfEndpoint, user.xor_key, req, res, desc.headers);
     return;
   }
 
@@ -167,7 +233,7 @@ export async function handlePlaylistAndProxy(req: Request, res: Response): Promi
     }
   }
 
-  // 4. Resolve & Stream Channel (?id=CHANNEL_ID)
+  // 5. Resolve & Stream Channel (?id=CHANNEL_ID)
   if (typeof req.query.id === 'string') {
     const channelId = req.query.id.trim();
     if (!channelId) {
@@ -201,12 +267,37 @@ export async function handlePlaylistAndProxy(req: Request, res: Response): Promi
     const proxyEnabled = forceProxy || user.stream_proxy === 'active';
 
     if (proxyEnabled) {
-      const lower = resolved.url.toLowerCase();
-      if (lower.includes('.m3u8') || lower.includes('.m3u')) {
-        await proxySubManifest(resolved.url, selfEndpoint, user.xor_key, req, res);
+      const kind = inferStreamKind(resolved.url, resolved.channel?.drm);
+      if (kind === 'dash') {
+        await proxyDashManifest(
+          resolved.url,
+          selfEndpoint,
+          user.xor_key,
+          req,
+          res,
+          resolved.streamHeaders
+        );
         return;
       }
-      await smartProxyLiveStream(resolved.url, selfEndpoint, user.xor_key, req, res);
+      if (kind === 'hls') {
+        await proxySubManifest(
+          resolved.url,
+          selfEndpoint,
+          user.xor_key,
+          req,
+          res,
+          resolved.streamHeaders
+        );
+        return;
+      }
+      await smartProxyLiveStream(
+        resolved.url,
+        selfEndpoint,
+        user.xor_key,
+        req,
+        res,
+        resolved.streamHeaders
+      );
       return;
     }
 
@@ -214,7 +305,7 @@ export async function handlePlaylistAndProxy(req: Request, res: Response): Promi
     return;
   }
 
-  // 5. Generate M3U8 Playlist
+  // 6. Generate Universal or Kodi-Compatible M3U8 Playlist
   const portalIdParam = typeof req.query.portal === 'string' ? req.query.portal : undefined;
   const portal = getPortalById(portalIdParam);
   if (!portal) {
@@ -236,6 +327,9 @@ export async function handlePlaylistAndProxy(req: Request, res: Response): Promi
 
   const filterGroup = typeof req.query.group === 'string' ? req.query.group.trim() : '';
   const onlyFavorites = req.query.fav === '1';
+  const kodiMode =
+    (typeof req.query.format === 'string' && req.query.format.toLowerCase() === 'kodi') ||
+    req.query.kodi === '1';
   const favSet = new Set(user.favorites[portal.id] || []);
 
   const baseFiltered = store.channels.filter((ch) => {
@@ -252,7 +346,9 @@ export async function handlePlaylistAndProxy(req: Request, res: Response): Promi
     user.secondaryLanguage || 'hindi'
   );
 
-  const safeFilename = portal.name.replace(/[^a-z0-9_-]/gi, '_') || 'NexusSTB';
+  const safeFilename =
+    (portal.name.replace(/[^a-z0-9_-]/gi, '_') || 'NexusSTB') +
+    (kodiMode ? '_Kodi' : '');
   if (req.query.dl === '1') {
     res.setHeader('Content-Type', 'application/octet-stream');
     res.setHeader('Content-Disposition', `attachment; filename="${safeFilename}.m3u"`);
@@ -267,7 +363,7 @@ export async function handlePlaylistAndProxy(req: Request, res: Response): Promi
 
   const proxyOn = user.stream_proxy === 'active';
   const lines: string[] = [
-    '#EXTM3U',
+    kodiMode ? '#EXTM3U catchup="default"' : '#EXTM3U',
     '#',
     '#  ███╗░░██╗███████╗██╗░░██╗██╗░░░██╗░██████╗░██████╗████████╗██████╗░',
     '#  ████╗░██║██╔════╝╚██╗██╔╝██║░░░██║██╔════╝██╔════╝╚══██╔══╝██╔══██╗',
@@ -276,10 +372,11 @@ export async function handlePlaylistAndProxy(req: Request, res: Response): Promi
     '#  ██║░╚███║███████╗██╔╝╚██╗╚██████╔╝██████╔╝██████╔╝░░░██║░░░██████╦╝',
     '#  ╚═╝░░╚══╝╚══════╝╚═╝░░╚═╝░╚═════╝░╚═════╝░╚═════╝░░░░╚═╝░░░╚═════╝░',
     '#',
-    '#  NexusSTB — Stalker Portal Manager & Live TV Suite',
+    '#  NexusSTB — Stalker Portal Manager, Kodi PVR & Universal DRM Suite',
     `#  Portal   : ${portal.name}`,
+    `#  Profile  : ${kodiMode ? 'Kodi PVR + InputStream Adaptive / FFmpegDirect' : 'Universal M3U8 (TiviMate / OTT / VLC / Kodi)'}`,
     `#  Channels : ${filteredChannels.length}`,
-    `#  Proxy    : ${proxyOn ? 'ON (XOR Encrypted)' : 'OFF (302 Direct)'}`,
+    `#  Proxy    : ${proxyOn ? 'ON (XOR Encrypted + DRM/DASH Relay)' : 'OFF (302 Direct)'}`,
     `#  Synced   : ${store.fetched_at}`,
     `#  Generated: ${new Date().toISOString()}`,
     '#',
@@ -296,9 +393,29 @@ export async function handlePlaylistAndProxy(req: Request, res: Response): Promi
       ? `${baseUrl}/api/logo?portal=${encodeURIComponent(portal.id)}&ch=${encodeURIComponent(ch.id)}`
       : '';
 
+    let proxiedLicenseEndpoint: string | undefined;
+    if (proxyOn && ch.drm?.licenseUrl) {
+      const encLic = encodeURIComponent(
+        encodeProxyTarget(ch.drm.licenseUrl, user.xor_key, ch.drm.licenseHeaders)
+      );
+      proxiedLicenseEndpoint = `${baseUrl}/api/drm/license?lic=${encLic}`;
+    }
+
     lines.push(
       `#EXTINF:-1 tvg-id="${escapeM3uAttr(ch.id)}" tvg-name="${escapeM3uAttr(ch.name)}" tvg-logo="${escapeM3uAttr(logoUrl)}" group-title="${escapeM3uAttr(ch.genre_name || 'General')}" tvg-chno="${Number(ch.number) || 0}",${ch.name}`
     );
+
+    const propLines = formatKodiPropsForM3u({
+      drm: ch.drm,
+      streamHeaders: ch.streamHeaders,
+      streamUrl: ch.cmd,
+      kodiMode,
+      proxiedLicenseEndpoint,
+    });
+    for (const pLine of propLines) {
+      lines.push(pLine);
+    }
+
     lines.push(streamLink);
   }
 
@@ -307,6 +424,119 @@ export async function handlePlaylistAndProxy(req: Request, res: Response): Promi
 
 export function createPlayerApiRouter(): Router {
   const router = Router();
+
+  // MPEG-DASH (.mpd) Relative Segment & Init Map Proxy (/api/dash/:token/*)
+  router.get(
+    '/dash/:token/*',
+    asyncHandler(async (req, res) => {
+      const user = loadUserAccount();
+      if (!user?.xor_key) {
+        res.status(503).end();
+        return;
+      }
+
+      const desc = decodeUrlSafeXor(req.params.token, user.xor_key);
+      if (!desc || !desc.url) {
+        res.status(400).send('Invalid DASH segment token');
+        return;
+      }
+
+      const wildcardPath = (req.params as unknown as Record<string, string>)[0] || '';
+      if (wildcardPath.includes('..')) {
+        res.status(400).send('Invalid segment path');
+        return;
+      }
+
+      const qIdx = req.originalUrl.indexOf('?');
+      const rawQuery = qIdx >= 0 ? req.originalUrl.slice(qIdx) : '';
+
+      let resolvedSegUrl: string;
+      try {
+        resolvedSegUrl = new URL(wildcardPath + rawQuery, desc.url).toString();
+      } catch {
+        res.status(400).send('Malformed DASH segment URL');
+        return;
+      }
+
+      await proxyBinarySegment(
+        resolvedSegUrl,
+        req,
+        res,
+        'video/iso.segment',
+        desc.headers
+      );
+    })
+  );
+
+  // Universal DRM License Proxy (Widevine, PlayReady, FairPlay & Remote ClearKey)
+  router.options('/drm/license', (_req, res) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', '*');
+    res.status(204).end();
+  });
+
+  router.all(
+    '/drm/license',
+    express.raw({ type: '*/*', limit: '4mb' }),
+    asyncHandler(async (req, res) => {
+      const user = loadUserAccount();
+      if (!user?.xor_key) {
+        res.status(503).send('Server uninitialized');
+        return;
+      }
+
+      const licToken = typeof req.query.lic === 'string' ? req.query.lic : '';
+      if (!licToken) {
+        res.status(400).send('Missing license token');
+        return;
+      }
+
+      const desc = decodeProxyTarget(licToken, user.xor_key);
+      if (!desc || !isSafeStreamTarget(desc.url)) {
+        res.status(400).send('Blocked or invalid DRM license URL');
+        return;
+      }
+
+      const method = req.method === 'POST' ? 'POST' : 'GET';
+      const bodyBuf =
+        method === 'POST' && Buffer.isBuffer(req.body)
+          ? req.body
+          : method === 'POST' && typeof req.body === 'string'
+            ? Buffer.from(req.body)
+            : undefined;
+
+      const forwardHeaders: Record<string, string> = {
+        ...getStreamHeaders(desc.headers),
+      };
+      if (typeof req.headers['content-type'] === 'string' && !desc.headers?.['Content-Type']) {
+        forwardHeaders['Content-Type'] = req.headers['content-type'];
+      } else if (method === 'POST' && !forwardHeaders['Content-Type']) {
+        forwardHeaders['Content-Type'] = 'application/octet-stream';
+      }
+
+      const upstream = await httpFetchBuffer(desc.url, {
+        method,
+        body: bodyBuf,
+        headers: forwardHeaders,
+        timeoutMs: 15_000,
+      });
+
+      if (upstream.statusCode === 0 || upstream.statusCode >= 500) {
+        res.status(502).send('DRM license server unreachable');
+        return;
+      }
+
+      res.status(upstream.statusCode);
+      res.setHeader(
+        'Content-Type',
+        String(upstream.headers['content-type'] || 'application/octet-stream')
+      );
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('Access-Control-Allow-Origin', '*');
+      res.send(upstream.buffer);
+    })
+  );
 
   // Public-safe Channel Logo Proxy (handles HTTP Stalker logos on HTTPS pages)
   router.get(
@@ -365,7 +595,7 @@ export function createPlayerApiRouter(): Router {
     })
   );
 
-  // Protected Web STB Player Stream Resolver
+  // Protected Web STB Player Stream Resolver (returns stream + DRM + header proxy hints)
   router.get(
     '/player/resolve/:portalId/:channelId',
     requireAuth,
@@ -400,9 +630,30 @@ export function createPlayerApiRouter(): Router {
         return;
       }
 
+      const drm = resolved.channel?.drm;
       const proxyEnabled = user?.stream_proxy === 'active';
       const isDirectHttps = /^https:\/\//i.test(resolved.url);
-      const streamKind = inferStreamKind(resolved.url);
+      const streamKind = inferStreamKind(resolved.url, drm);
+      const requiresHeaderProxy = Boolean(
+        resolved.streamHeaders && Object.keys(resolved.streamHeaders).length > 0
+      );
+
+      let clientDrm:
+        | (ChannelDrmConfig & { proxiedLicenseUrl?: string })
+        | undefined;
+      if (drm) {
+        let proxiedLicenseUrl: string | undefined;
+        if (drm.licenseUrl && user?.xor_key) {
+          const encLic = encodeURIComponent(
+            encodeProxyTarget(drm.licenseUrl, user.xor_key, drm.licenseHeaders)
+          );
+          proxiedLicenseUrl = `/api/drm/license?lic=${encLic}`;
+        }
+        clientDrm = {
+          ...drm,
+          proxiedLicenseUrl,
+        };
+      }
 
       // Relative URL so browser always uses its current origin/preview host
       const proxyStreamUrl = `/playlist.m3u?id=${encodeURIComponent(channelId)}&portal=${encodeURIComponent(portal.id)}&force_proxy=1`;
@@ -413,10 +664,12 @@ export function createPlayerApiRouter(): Router {
         channelId,
         isDemo: Boolean(portal.isDemo),
         proxyEnabled,
+        requiresHeaderProxy,
         proxyStreamUrl,
         directStreamUrl: resolved.url,
         isDirectHttps,
         streamKind,
+        drm: clientDrm,
       });
     })
   );

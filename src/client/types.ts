@@ -52,6 +52,20 @@ export interface PortalsState {
   portals: PortalConfig[];
 }
 
+export type DrmScheme = 'clearkey' | 'widevine' | 'playready' | 'fairplay' | 'aes-128';
+
+export interface ChannelDrmInfo {
+  scheme: DrmScheme;
+  kodiLicenseType?: string;
+  rawLicenseKey?: string;
+  clearKeys?: Record<string, string>;
+  licenseUrl?: string;
+  proxiedLicenseUrl?: string;
+  licenseHeaders?: Record<string, string>;
+  serverCertificate?: string;
+  manifestType?: 'mpd' | 'hls' | 'ism';
+}
+
 export interface ChannelItem {
   id: string;
   name: string;
@@ -65,6 +79,8 @@ export interface ChannelItem {
   directHttps?: boolean;
   censored?: boolean;
   lang?: DetectedLanguage;
+  drm?: ChannelDrmInfo;
+  streamHeaders?: Record<string, string>;
 }
 
 export interface GenreSummary {
@@ -124,10 +140,12 @@ export interface ResolvedStreamInfo {
   channelId: string;
   isDemo: boolean;
   proxyEnabled: boolean;
+  requiresHeaderProxy?: boolean;
   proxyStreamUrl: string;
   directStreamUrl: string;
   isDirectHttps: boolean;
-  streamKind: 'hls' | 'mpegts' | 'mp4';
+  streamKind: 'dash' | 'hls' | 'mpegts' | 'mp4';
+  drm?: ChannelDrmInfo;
   error?: string;
 }
 

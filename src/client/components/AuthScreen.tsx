@@ -51,20 +51,20 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
 
   return (
     <div className="min-h-screen nexus-grid-bg flex flex-col items-center justify-center p-4">
-      <div className="w-full max-w-md space-y-5">
+      <div className="nexus-page-enter w-full max-w-md space-y-5">
         {/* Brand Header Card */}
-        <div className="relative overflow-hidden rounded-2xl bg-gradient-to-r from-sky-600 via-blue-600 to-indigo-600 p-5 shadow-2xl shadow-sky-900/30 border border-white/15">
+        <div className="relative overflow-hidden rounded-3xl bg-gradient-to-r from-sky-600 via-blue-600 to-indigo-600 p-5 shadow-[0_24px_60px_-12px_rgba(14,165,233,0.35)] border border-white/20">
           <div className="flex items-center gap-4">
             <img
               src="/logo.png"
               alt="NexusSTB"
-              className="w-12 h-12 rounded-xl shadow-lg ring-1 ring-white/20 object-cover bg-slate-950"
+              className="w-12 h-12 rounded-2xl shadow-lg ring-1 ring-white/25 object-cover bg-slate-950"
             />
             <div>
               <div className="flex items-center gap-2">
-                <h1 className="text-xl font-bold tracking-tight text-white">NexusSTB</h1>
+                <h1 className="text-xl font-extrabold tracking-tight text-white">NexusSTB</h1>
                 <span className="text-[10px] font-mono uppercase tracking-wider px-2 py-0.5 rounded-full bg-white/15 text-sky-100 border border-white/20">
-                  v2.0
+                  v2.1
                 </span>
               </div>
               <p className="text-xs text-sky-100/85 mt-0.5">
@@ -81,7 +81,7 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
         </div>
 
         {/* Auth Form Card */}
-        <div className="rounded-2xl bg-slate-900/90 backdrop-blur-xl border border-slate-800 shadow-2xl overflow-hidden">
+        <div className="rounded-3xl nexus-glass border border-white/12 overflow-hidden">
           <div className="px-6 py-4 border-b border-slate-800/80 bg-slate-950/40 flex items-center gap-3">
             <div
               className={`w-9 h-9 rounded-lg flex items-center justify-center ${

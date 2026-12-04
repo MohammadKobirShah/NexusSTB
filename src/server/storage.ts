@@ -19,6 +19,7 @@ import {
 } from './crypto.js';
 
 import type { DetectedLanguage, SupportedPriorityLang } from './contentClassifier.js';
+import type { ChannelDrmConfig } from './drmHelper.js';
 
 export interface UserAccount {
   username: string;
@@ -85,6 +86,8 @@ export interface ChannelItem {
   directHttps?: boolean;
   censored?: boolean;
   lang?: DetectedLanguage;
+  drm?: ChannelDrmConfig;
+  streamHeaders?: Record<string, string>;
 }
 
 export interface ChannelStore {

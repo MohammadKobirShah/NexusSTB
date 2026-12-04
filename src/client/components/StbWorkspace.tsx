@@ -18,6 +18,7 @@ import {
   MonitorPlay,
 } from 'lucide-react';
 import { api } from '../api';
+import { triggerImmediateAudioUnlock } from '../audioUnlocker';
 import type {
   AspectRatioMode,
   ChannelItem,
@@ -96,8 +97,26 @@ export const StbWorkspace: React.FC<StbWorkspaceProps> = ({
   const [theaterMode, setTheaterMode] = useState(false);
   const [guideOverlayOpen, setGuideOverlayOpen] = useState(false);
 
-  const [volume, setVolume] = useState(0.85);
+  const [volume, setVolume] = useState<number>(() => {
+    try {
+      const saved = Number(localStorage.getItem('nexus_stb_volume'));
+      if (Number.isFinite(saved) && saved > 0 && saved <= 1) return saved;
+    } catch {
+      // ignore
+    }
+    return 1;
+  });
   const [aspectRatio, setAspectRatio] = useState<AspectRatioMode>('contain');
+
+  useEffect(() => {
+    try {
+      if (volume > 0) {
+        localStorage.setItem('nexus_stb_volume', String(volume));
+      }
+    } catch {
+      // ignore
+    }
+  }, [volume]);
   const [hudMessage, setHudMessage] = useState<string | null>(null);
   const [numericBuffer, setNumericBuffer] = useState('');
   const [osdTrigger, setOsdTrigger] = useState(0);
@@ -265,6 +284,8 @@ export const StbWorkspace: React.FC<StbWorkspaceProps> = ({
 
   const selectChannel = useCallback(
     (ch: ChannelItem) => {
+      setIsMuted(false);
+      triggerImmediateAudioUnlock();
       setMiniDismissed(false);
       setSelectedChannelId((prev) => {
         if (prev && prev !== ch.id) {
@@ -274,7 +295,7 @@ export const StbWorkspace: React.FC<StbWorkspaceProps> = ({
       });
       onRecordRecent(ch.id);
     },
-    [onRecordRecent]
+    [onRecordRecent, setIsMuted]
   );
 
   // Load Short EPG when channel changes
@@ -584,16 +605,19 @@ export const StbWorkspace: React.FC<StbWorkspaceProps> = ({
   // Empty State when no portal is connected yet
   if (!activePortal) {
     return (
-      <div className="flex-1 flex items-center justify-center p-4 sm:p-6 overflow-y-auto">
-        <div className="max-w-xl w-full rounded-3xl bg-slate-900/90 border border-slate-800 p-6 sm:p-8 text-center shadow-2xl">
-          <div className="w-16 h-16 rounded-2xl bg-gradient-to-br from-sky-500/20 to-indigo-500/20 border border-sky-500/30 flex items-center justify-center mx-auto mb-5">
-            <Tv className="w-8 h-8 text-sky-400" />
+      <div className="nexus-page-enter flex-1 flex items-center justify-center p-4 sm:p-6 overflow-y-auto">
+        <div className="max-w-xl w-full rounded-3xl nexus-card-premium p-6 sm:p-9 text-center">
+          <div className="relative w-16 h-16 mx-auto mb-5">
+            <div className="absolute -inset-2 rounded-3xl bg-gradient-to-tr from-sky-500/30 to-indigo-500/30 blur-xl" />
+            <div className="relative w-16 h-16 rounded-2xl bg-gradient-to-br from-sky-500/20 to-indigo-500/20 border border-sky-400/35 flex items-center justify-center shadow-lg">
+              <Tv className="w-8 h-8 text-sky-400" />
+            </div>
           </div>
-          <h2 className="text-lg sm:text-xl font-bold text-white mb-2">
+          <h2 className="text-lg sm:text-xl font-extrabold tracking-tight text-white mb-2">
             Welcome to NexusSTB Live TV
           </h2>
           <p className="text-xs sm:text-sm text-slate-400 leading-relaxed mb-6">
-            Adaptive Live TV Player optimized for <strong>Mobile Touch</strong>,{' '}
+            Adaptive Live TV Player crafted for <strong>Mobile Touch</strong>,{' '}
             <strong>Smart TV D-Pad</strong>, and <strong>PC Workstation</strong>. Connect
             your Stalker Portal or launch the built-in Demo STB Bouquet instantly.
           </p>
@@ -610,7 +634,7 @@ export const StbWorkspace: React.FC<StbWorkspaceProps> = ({
                   setDemoLoading(false);
                 }
               }}
-              className="w-full sm:w-auto px-5 py-3 rounded-xl bg-gradient-to-r from-sky-500 to-indigo-600 hover:from-sky-400 hover:to-indigo-500 text-white font-bold text-sm shadow-lg shadow-sky-500/25 flex items-center justify-center gap-2 cursor-pointer transition"
+              className="nexus-press w-full sm:w-auto px-5 py-3 rounded-xl bg-gradient-to-r from-sky-500 via-blue-500 to-indigo-600 hover:from-sky-400 hover:to-indigo-500 text-white font-bold text-sm shadow-[0_8px_28px_-6px_rgba(56,189,248,0.5)] flex items-center justify-center gap-2 cursor-pointer"
             >
               {demoLoading ? (
                 <span className="w-4 h-4 border-2 border-white/30 border-t-white rounded-full animate-spin" />
@@ -623,7 +647,7 @@ export const StbWorkspace: React.FC<StbWorkspaceProps> = ({
             <button
               type="button"
               onClick={onGoToPortals}
-              className="w-full sm:w-auto px-5 py-3 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-100 border border-slate-700 font-semibold text-sm flex items-center justify-center gap-2 cursor-pointer transition"
+              className="nexus-press w-full sm:w-auto px-5 py-3 rounded-xl bg-slate-900/90 hover:bg-slate-800 text-slate-100 border border-white/10 hover:border-sky-400/35 font-semibold text-sm flex items-center justify-center gap-2 cursor-pointer"
             >
               <Plug className="w-4 h-4 text-sky-400" />
               <span>Connect Stalker Portal</span>
@@ -747,7 +771,7 @@ export const StbWorkspace: React.FC<StbWorkspaceProps> = ({
 
         {/* Desktop Compact Bottom EPG & Stream Bar (Zero page scroll!) */}
         {!isTvMode && activeChannel && (
-          <div className="hidden lg:flex flex-col shrink-0 rounded-2xl bg-slate-900/85 border border-slate-800/90 overflow-hidden">
+          <div className="hidden lg:flex flex-col shrink-0 rounded-2xl nexus-card-premium overflow-hidden">
             <div className="px-3.5 py-2 bg-slate-950/65 flex items-center justify-between gap-2">
               <div className="flex items-center gap-1.5">
                 <button
@@ -942,22 +966,33 @@ export const StbWorkspace: React.FC<StbWorkspaceProps> = ({
       {/* ── STAGE 2: Channel & Bouquet Browser (Below Video on Mobile, Left Dock on PC!) ── */}
       {!isTvMode && !theaterMode && (
         <div
-          className={`flex-1 lg:flex-initial flex flex-col lg:flex-row min-h-0 overflow-hidden bg-slate-950/75 lg:border-r border-slate-800/90 ${
+          className={`flex-1 lg:flex-initial flex flex-col lg:flex-row min-h-0 overflow-hidden bg-[#050814]/82 backdrop-blur-2xl lg:border-r border-white/[0.075] transition-[width] duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] ${
             showBouquetRailDesktop
               ? 'lg:w-[440px] xl:w-[480px]'
               : 'lg:w-[300px] xl:w-[320px]'
           }`}
         >
-          {/* Mobile Sub-Navigation Bar (Channels | Live EPG | Stream Info) */}
-          <div className="lg:hidden shrink-0 border-b border-slate-800/90 bg-slate-950">
-            <div className="grid grid-cols-3 p-1.5 gap-1">
+          {/* Mobile Sub-Navigation Bar (Channels | Live EPG | Stream Info) with Sliding Pill */}
+          <div className="lg:hidden shrink-0 border-b border-white/[0.07] bg-[#040711]/95">
+            <div className="relative grid grid-cols-3 p-1.5 m-1.5 rounded-2xl bg-slate-950/90 border border-white/[0.07]">
+              <div
+                aria-hidden="true"
+                style={{
+                  transform: `translate3d(${
+                    mobileSubTab === 'channels'
+                      ? 0
+                      : mobileSubTab === 'epg'
+                        ? 100
+                        : 200
+                  }%, 0, 0)`,
+                }}
+                className="absolute top-1.5 bottom-1.5 left-1.5 w-[calc((100%-0.75rem)/3)] rounded-xl bg-gradient-to-r from-sky-500/25 to-indigo-500/25 border border-sky-400/35 shadow-[0_4px_14px_rgba(56,189,248,0.2)] transition-transform duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] pointer-events-none"
+              />
               <button
                 type="button"
                 onClick={() => setMobileSubTab('channels')}
-                className={`py-2 rounded-xl text-xs font-bold transition cursor-pointer ${
-                  mobileSubTab === 'channels'
-                    ? 'bg-sky-500/20 text-sky-300 border border-sky-500/35'
-                    : 'text-slate-400'
+                className={`relative z-10 py-1.5 rounded-xl text-xs font-bold transition-colors duration-200 cursor-pointer ${
+                  mobileSubTab === 'channels' ? 'text-sky-200' : 'text-slate-400'
                 }`}
               >
                 Channels ({filteredChannels.length})
@@ -965,10 +1000,8 @@ export const StbWorkspace: React.FC<StbWorkspaceProps> = ({
               <button
                 type="button"
                 onClick={() => setMobileSubTab('epg')}
-                className={`py-2 rounded-xl text-xs font-bold transition cursor-pointer ${
-                  mobileSubTab === 'epg'
-                    ? 'bg-sky-500/20 text-sky-300 border border-sky-500/35'
-                    : 'text-slate-400'
+                className={`relative z-10 py-1.5 rounded-xl text-xs font-bold transition-colors duration-200 cursor-pointer ${
+                  mobileSubTab === 'epg' ? 'text-sky-200' : 'text-slate-400'
                 }`}
               >
                 Live EPG ({epg.length})
@@ -976,10 +1009,8 @@ export const StbWorkspace: React.FC<StbWorkspaceProps> = ({
               <button
                 type="button"
                 onClick={() => setMobileSubTab('info')}
-                className={`py-2 rounded-xl text-xs font-bold transition cursor-pointer ${
-                  mobileSubTab === 'info'
-                    ? 'bg-sky-500/20 text-sky-300 border border-sky-500/35'
-                    : 'text-slate-400'
+                className={`relative z-10 py-1.5 rounded-xl text-xs font-bold transition-colors duration-200 cursor-pointer ${
+                  mobileSubTab === 'info' ? 'text-sky-200' : 'text-slate-400'
                 }`}
               >
                 Stream &amp; VLC
@@ -988,18 +1019,25 @@ export const StbWorkspace: React.FC<StbWorkspaceProps> = ({
 
             {/* Mobile Horizontal Swipeable Bouquet Chips */}
             {mobileSubTab === 'channels' && (
-              <div className="flex items-center gap-1.5 px-2.5 pb-2 overflow-x-auto no-scrollbar">
+              <div className="flex items-center gap-1.5 px-2.5 pb-2.5 overflow-x-auto no-scrollbar">
                 {mobileCategoryPills.map((pill) => {
                   const active = selectedCategory === pill.key;
                   return (
                     <button
                       key={pill.key}
                       type="button"
-                      onClick={() => setSelectedCategory(pill.key)}
-                      className={`shrink-0 px-3 py-1.5 rounded-full text-xs font-semibold border transition cursor-pointer ${
+                      onClick={(e) => {
+                        setSelectedCategory(pill.key);
+                        e.currentTarget.scrollIntoView({
+                          behavior: 'smooth',
+                          inline: 'center',
+                          block: 'nearest',
+                        });
+                      }}
+                      className={`nexus-press shrink-0 px-3.5 py-1.5 rounded-full text-xs font-semibold border cursor-pointer ${
                         active
-                          ? 'bg-sky-500 text-slate-950 border-sky-400 font-bold'
-                          : 'bg-slate-900 text-slate-300 border-slate-800'
+                          ? 'bg-gradient-to-r from-sky-500 to-indigo-600 text-white border-sky-400/60 font-bold shadow-[0_4px_14px_rgba(56,189,248,0.35)]'
+                          : 'bg-slate-900/85 text-slate-300 border-white/[0.07] hover:border-white/15'
                       }`}
                     >
                       {pill.label}
@@ -1316,8 +1354,20 @@ export const StbWorkspace: React.FC<StbWorkspaceProps> = ({
               }}
             >
               {loadingChannels ? (
-                <div className="py-12 text-center text-xs text-slate-400">
-                  Loading channels...
+                <div className="p-2 space-y-2">
+                  {Array.from({ length: 8 }).map((_, idx) => (
+                    <div
+                      key={idx}
+                      className="flex items-center gap-2.5 px-2.5 py-2 rounded-xl border border-white/[0.04] bg-white/[0.015]"
+                    >
+                      <div className="w-6 h-3.5 rounded nexus-shimmer shrink-0" />
+                      <div className="w-8 h-8 rounded-lg nexus-shimmer shrink-0" />
+                      <div className="flex-1 space-y-1.5">
+                        <div className="h-3 w-3/4 rounded nexus-shimmer" />
+                        <div className="h-2.5 w-1/2 rounded nexus-shimmer" />
+                      </div>
+                    </div>
+                  ))}
                 </div>
               ) : filteredChannels.length === 0 ? (
                 <div className="py-10 px-4 text-center space-y-3">
@@ -1345,13 +1395,17 @@ export const StbWorkspace: React.FC<StbWorkspaceProps> = ({
                   return (
                     <div
                       key={ch.id}
+                      onMouseEnter={() => api.prefetchStream(activePortal.id, ch.id)}
                       onClick={() => selectChannel(ch)}
-                      className={`group flex items-center gap-2.5 px-3 lg:px-2.5 py-2.5 lg:py-2 rounded-xl cursor-pointer transition border ${
+                      className={`relative group flex items-center gap-2.5 px-3 lg:px-2.5 py-2.5 lg:py-2 rounded-xl cursor-pointer border transition-all duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] ${
                         isSelected
-                          ? 'bg-gradient-to-r from-sky-500/20 to-indigo-500/15 border-sky-500/45 text-white shadow-sm'
-                          : 'bg-slate-900/35 lg:bg-transparent border-slate-800/40 lg:border-transparent hover:bg-slate-900/90 text-slate-200 active:bg-slate-800'
+                          ? 'bg-gradient-to-r from-sky-500/22 via-blue-500/14 to-indigo-500/15 border-sky-400/45 text-white shadow-[0_6px_22px_-8px_rgba(56,189,248,0.45),inset_0_1px_0_rgba(255,255,255,0.1)]'
+                          : 'bg-slate-900/30 lg:bg-transparent border-white/[0.04] lg:border-transparent hover:bg-white/[0.05] hover:border-white/[0.08] lg:hover:translate-x-0.5 text-slate-200 active:scale-[0.985]'
                       }`}
                     >
+                      {isSelected && (
+                        <span className="absolute left-0 top-2 bottom-2 w-1 rounded-r-full bg-gradient-to-b from-sky-400 to-indigo-500 shadow-[0_0_8px_#38bdf8]" />
+                      )}
                       <span
                         className={`w-8 text-center font-mono text-xs lg:text-[11px] font-bold shrink-0 ${
                           isSelected ? 'text-sky-300' : 'text-slate-500'
@@ -1396,6 +1450,11 @@ export const StbWorkspace: React.FC<StbWorkspaceProps> = ({
                           {ch.censored && (
                             <span className="text-[9px] font-mono font-bold px-1 rounded bg-rose-500/20 text-rose-300 border border-rose-500/35 shrink-0">
                               18+
+                            </span>
+                          )}
+                          {ch.drm && (
+                            <span className="text-[9px] font-mono font-bold px-1 rounded bg-purple-500/20 text-purple-300 border border-purple-400/35 shrink-0">
+                              DRM
                             </span>
                           )}
                           {ch.hd && (
