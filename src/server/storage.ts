@@ -31,6 +31,9 @@ export interface UserAccount {
   primaryLanguage: SupportedPriorityLang;
   secondaryLanguage: SupportedPriorityLang;
   idleTimeoutMinutes: number;
+  sessionEpoch?: number;
+  githubGistToken?: string;
+  githubGistId?: string;
   favorites: Record<string, string[]>;
   recentChannels: Array<{ portalId: string; channelId: string; watchedAt: number }>;
   created_at: string;
@@ -163,7 +166,12 @@ export function loadUserAccount(): UserAccount | null {
     primaryLanguage: validLang(raw.primaryLanguage, 'bangla'),
     secondaryLanguage: validLang(raw.secondaryLanguage, 'hindi'),
     idleTimeoutMinutes:
-      typeof raw.idleTimeoutMinutes === 'number' ? raw.idleTimeoutMinutes : 15,
+      typeof raw.idleTimeoutMinutes === 'number' ? raw.idleTimeoutMinutes : 0,
+    sessionEpoch: typeof raw.sessionEpoch === 'number' ? raw.sessionEpoch : 1,
+    githubGistToken:
+      typeof raw.githubGistToken === 'string' ? raw.githubGistToken : undefined,
+    githubGistId:
+      typeof raw.githubGistId === 'string' ? raw.githubGistId : undefined,
     favorites:
       raw.favorites && typeof raw.favorites === 'object'
         ? (raw.favorites as Record<string, string[]>)
@@ -191,7 +199,8 @@ export function createInitialUserAccount(username: string, password: string): Us
     adultFilterEnabled: true, // Default ON: Powerful Adult Filter active until unlocked with Parental Control Password
     primaryLanguage: 'bangla',
     secondaryLanguage: 'hindi',
-    idleTimeoutMinutes: 15,
+    idleTimeoutMinutes: 0, // Default Disabled (0) so sleeping/waking servers don't unexpectedly log out active devices
+    sessionEpoch: 1,
     favorites: {},
     recentChannels: [],
     created_at: new Date().toISOString(),
@@ -419,53 +428,110 @@ export function loadChannelsForPortal(portalId: string): ChannelStore | null {
   return store;
 }
 
-// ─── Session Store ───────────────────────────────────────────────────────────
+// ─── Stateless Restart-Proof Signed Session Store ───────────────────────────
 
-interface SessionRecord {
-  username: string;
-  createdAt: number;
-  lastActivity: number;
+export const SESSION_COOKIE_NAME = 'nexus_stb_sid';
+export const SESSION_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000; // 30 days
+
+// Track explicit logouts & rolling activity within the active process
+const revokedSessionTokens = new Set<string>();
+const sessionLastActivity = new Map<string, number>();
+
+function computeSessionHmac(payloadB64: string, user: UserAccount): string {
+  const secret = `${user.username}:${user.passwordHash}:${user.sessionEpoch || 1}`;
+  return crypto.createHmac('sha256', secret).update(payloadB64).digest('base64url');
 }
 
-const sessions = new Map<string, SessionRecord>();
-export const SESSION_COOKIE_NAME = 'nexus_stb_sid';
-
 export function createSession(username: string): string {
-  const sid = generateRandomToken(32);
+  const user = loadUserAccount();
+  const nonce = generateRandomToken(12);
   const now = Date.now();
-  sessions.set(sid, { username, createdAt: now, lastActivity: now });
-  return sid;
+
+  if (!user) {
+    const fallback = `mem.${nonce}`;
+    sessionLastActivity.set(fallback, now);
+    return fallback;
+  }
+
+  const payloadB64 = Buffer.from(
+    JSON.stringify({
+      u: username,
+      iat: now,
+      ep: user.sessionEpoch || 1,
+      n: nonce,
+    }),
+    'utf8'
+  ).toString('base64url');
+
+  const sig = computeSessionHmac(payloadB64, user);
+  const token = `s1.${payloadB64}.${sig}`;
+  sessionLastActivity.set(token, now);
+  return token;
 }
 
 export function validateSession(
   sid: string | undefined,
   touchActivity = true
 ): { valid: boolean; expired?: boolean; username?: string } {
-  if (!sid) return { valid: false };
-  const record = sessions.get(sid);
-  if (!record) return { valid: false };
+  if (!sid || revokedSessionTokens.has(sid)) {
+    return { valid: false };
+  }
 
   const user = loadUserAccount();
   if (!user) {
-    sessions.delete(sid);
     return { valid: false };
+  }
+
+  if (!sid.startsWith('s1.')) {
+    return { valid: false };
+  }
+
+  const parts = sid.split('.');
+  if (parts.length !== 3) return { valid: false };
+  const [, payloadB64, providedSig] = parts;
+
+  const expectedSig = computeSessionHmac(payloadB64, user);
+  const bufA = Buffer.from(providedSig, 'utf8');
+  const bufB = Buffer.from(expectedSig, 'utf8');
+  if (bufA.length !== bufB.length || !crypto.timingSafeEqual(bufA, bufB)) {
+    return { valid: false };
+  }
+
+  let parsed: { u?: string; iat?: number; ep?: number };
+  try {
+    parsed = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8'));
+  } catch {
+    return { valid: false };
+  }
+
+  if (!parsed.u || parsed.u !== user.username || (parsed.ep || 1) !== (user.sessionEpoch || 1)) {
+    return { valid: false };
+  }
+
+  const now = Date.now();
+  if (parsed.iat && now - parsed.iat > SESSION_MAX_AGE_MS) {
+    return { valid: false, expired: true };
   }
 
   const timeoutMin = user.idleTimeoutMinutes;
   if (timeoutMin > 0) {
-    const idleMs = Date.now() - record.lastActivity;
-    if (idleMs > timeoutMin * 60 * 1000) {
-      sessions.delete(sid);
+    const lastAct = sessionLastActivity.get(sid);
+    if (lastAct !== undefined && now - lastAct > timeoutMin * 60 * 1000) {
+      revokedSessionTokens.add(sid);
+      sessionLastActivity.delete(sid);
       return { valid: false, expired: true };
     }
   }
 
   if (touchActivity) {
-    record.lastActivity = Date.now();
+    sessionLastActivity.set(sid, now);
   }
-  return { valid: true, username: record.username };
+  return { valid: true, username: user.username };
 }
 
 export function destroySession(sid: string | undefined): void {
-  if (sid) sessions.delete(sid);
+  if (sid) {
+    revokedSessionTokens.add(sid);
+    sessionLastActivity.delete(sid);
+  }
 }

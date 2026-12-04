@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import { Router, type Request, type Response, type NextFunction } from 'express';
 import {
   SESSION_COOKIE_NAME,
+  SESSION_MAX_AGE_MS,
   createInitialUserAccount,
   createSession,
   destroySession,
@@ -9,6 +10,7 @@ import {
   loadChannelsForPortal,
   loadPortalsState,
   loadUserAccount,
+  sanitizePortalsStateForClient,
   saveChannelsForPortal,
   savePortalsState,
   saveUserAccount,
@@ -23,6 +25,13 @@ import {
 import { StalkerClient } from '../stalkerClient.js';
 import { asyncHandler } from '../asyncHandler.js';
 import type { SupportedPriorityLang } from '../contentClassifier.js';
+import {
+  exportSealedVault,
+  getKeepAliveStatus,
+  importSealedVault,
+  pushVaultToGitHubGistNow,
+  scheduleCloudVaultSync,
+} from '../persistenceVault.js';
 
 // Rate-limiter for Parental Control password unlock attempts (protects 4-digit MAG PINs)
 const parentalAttemptTracker = new Map<string, { count: number; lockUntil: number }>();
@@ -60,6 +69,8 @@ export function formatSafeUser(user: NonNullable<ReturnType<typeof loadUserAccou
     primaryLanguage: user.primaryLanguage,
     secondaryLanguage: user.secondaryLanguage,
     idleTimeoutMinutes: user.idleTimeoutMinutes,
+    githubGistConfigured: Boolean(user.githubGistToken || process.env.GITHUB_GIST_TOKEN),
+    githubGistId: user.githubGistId || process.env.GITHUB_GIST_ID || null,
     favorites: user.favorites,
     recentChannels: user.recentChannels,
     createdAt: user.created_at,
@@ -124,8 +135,10 @@ export function createAuthRouter(): Router {
     res.cookie(SESSION_COOKIE_NAME, sid, {
       httpOnly: true,
       sameSite: 'lax',
+      maxAge: SESSION_MAX_AGE_MS,
       path: '/',
     });
+    scheduleCloudVaultSync();
 
     res.json({
       success: true,
@@ -158,6 +171,7 @@ export function createAuthRouter(): Router {
     res.cookie(SESSION_COOKIE_NAME, sid, {
       httpOnly: true,
       sameSite: 'lax',
+      maxAge: SESSION_MAX_AGE_MS,
       path: '/',
     });
 
@@ -179,6 +193,117 @@ export function createAuthRouter(): Router {
     res.json({ ok: true, ts: Date.now() });
   });
 
+  // Export AES-256-GCM Sealed Recovery Vault (for Browser IndexedDB/localStorage + Manual Backup)
+  router.get('/vault', requireAuth, (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const compactSeed = exportSealedVault(false);
+    const fullVault = exportSealedVault(true);
+    res.json({
+      success: true,
+      compactSeed,
+      fullVault,
+      keepAlive: getKeepAliveStatus(),
+    });
+  });
+
+  // Rehydrate Server State After Ephemeral Sleep / Redeploy (or Authenticated Manual Restore)
+  router.post('/rehydrate', (req, res) => {
+    const existingUser = loadUserAccount();
+    const sid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
+    const callerAuthed = existingUser ? validateSession(sid, false).valid : false;
+
+    // Security Gate: Only allow rehydration when server woke up wiped/uninitialized OR caller is authenticated!
+    if (existingUser && !callerAuthed) {
+      res.status(403).json({
+        error: 'Server is already initialized. Sign in first to restore a backup.',
+      });
+      return;
+    }
+
+    const vaultToken = String(req.body?.vault || '').trim();
+    if (!vaultToken) {
+      res.status(400).json({ error: 'Missing encrypted vault payload.' });
+      return;
+    }
+
+    try {
+      const info = importSealedVault(vaultToken);
+      const restoredUser = loadUserAccount()!;
+
+      // Check if existing signed cookie matches, or issue a fresh signed cookie since the caller
+      // possessed the authentic AES-256-GCM server-sealed admin vault!
+      const checkAfter = validateSession(sid, true);
+      if (!checkAfter.valid) {
+        const freshSid = createSession(restoredUser.username);
+        res.cookie(SESSION_COOKIE_NAME, freshSid, {
+          httpOnly: true,
+          sameSite: 'lax',
+          maxAge: SESSION_MAX_AGE_MS,
+          path: '/',
+        });
+      }
+
+      res.json({
+        success: true,
+        authenticated: true,
+        restoredPortals: info.restoredPortals,
+        restoredChannels: info.restoredChannels,
+        user: formatSafeUser(restoredUser),
+        state: sanitizePortalsStateForClient(loadPortalsState()),
+      });
+    } catch (err) {
+      res.status(400).json({
+        error: (err as Error).message || 'Failed to restore vault.',
+      });
+    }
+  });
+
+  // Configure Optional Secret GitHub Gist Cloud Auto-Backup
+  router.post(
+    '/cloud-gist',
+    requireAuth,
+    asyncHandler(async (req, res) => {
+      const user = loadUserAccount();
+      if (!user) {
+        res.status(404).json({ error: 'Account not found.' });
+        return;
+      }
+
+      const clear = Boolean(req.body?.clear);
+      if (clear) {
+        delete user.githubGistToken;
+        delete user.githubGistId;
+        saveUserAccount(user);
+        res.json({ success: true, user: formatSafeUser(user) });
+        return;
+      }
+
+      const token = String(req.body?.token || user.githubGistToken || '').trim();
+      const gistId = String(req.body?.gistId ?? user.githubGistId ?? '').trim();
+      if (!token) {
+        res.status(400).json({ error: 'GitHub Personal Access Token (gist scope) is required.' });
+        return;
+      }
+
+      user.githubGistToken = token;
+      if (gistId) user.githubGistId = gistId;
+      saveUserAccount(user);
+
+      const syncRes = await pushVaultToGitHubGistNow(token, gistId);
+      if (!syncRes.success) {
+        res.status(400).json({ error: syncRes.error || 'GitHub Gist sync failed.' });
+        return;
+      }
+
+      const updatedUser = loadUserAccount()!;
+      res.json({
+        success: true,
+        gistId: syncRes.gistId,
+        user: formatSafeUser(updatedUser),
+      });
+    })
+  );
+
   // Parental Control / Adult Filter Lock & Password-Protected Unlock
   router.post(
     '/adult-filter',
@@ -196,6 +321,7 @@ export function createAuthRouter(): Router {
       if (enabled) {
         user.adultFilterEnabled = true;
         saveUserAccount(user);
+        scheduleCloudVaultSync();
         res.json({
           success: true,
           user: formatSafeUser(user),
@@ -310,6 +436,7 @@ export function createAuthRouter(): Router {
       parentalAttemptTracker.delete(clientKey);
       user.adultFilterEnabled = false;
       saveUserAccount(user);
+      scheduleCloudVaultSync();
 
       // Auto-backfill censored=1 Stalker genres if an already-connected portal was synced before adultGenresSynced!
       const stateForBackfill = loadPortalsState();
@@ -390,6 +517,7 @@ export function createAuthRouter(): Router {
       user.playlistToken = generateRandomToken(18);
     }
 
+    let passwordUpdated = false;
     if (newPassword) {
       if (!currentPassword || !verifyPassword(String(currentPassword), user.passwordHash)) {
         res.status(400).json({ error: 'Current password is incorrect.' });
@@ -400,9 +528,23 @@ export function createAuthRouter(): Router {
         return;
       }
       user.passwordHash = hashPassword(String(newPassword));
+      user.sessionEpoch = (user.sessionEpoch || 1) + 1;
+      passwordUpdated = true;
     }
 
     saveUserAccount(user);
+    scheduleCloudVaultSync();
+
+    if (passwordUpdated) {
+      const freshSid = createSession(user.username);
+      res.cookie(SESSION_COOKIE_NAME, freshSid, {
+        httpOnly: true,
+        sameSite: 'lax',
+        maxAge: SESSION_MAX_AGE_MS,
+        path: '/',
+      });
+    }
+
     res.json({
       success: true,
       user: formatSafeUser(user),

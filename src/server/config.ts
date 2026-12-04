@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import path from 'node:path';
 import type { Request } from 'express';
 
@@ -5,7 +6,23 @@ export const PORT = Number(process.env.PORT || 3000);
 export const HOST = process.env.HOST || '0.0.0.0';
 export const IS_PROD = process.env.NODE_ENV === 'production';
 
-export const DATA_DIR = path.resolve(process.cwd(), process.env.DATA_DIR || 'data');
+function resolveDefaultDataDir(): string {
+  if (process.env.DATA_DIR) {
+    return path.resolve(process.cwd(), process.env.DATA_DIR);
+  }
+  // Auto-detect Render / Cloud persistent disk mount at /var/data if available and writable
+  try {
+    if (fs.existsSync('/var/data')) {
+      fs.accessSync('/var/data', fs.constants.W_OK);
+      return '/var/data/nexusstb';
+    }
+  } catch {
+    // fallback to local ./data
+  }
+  return path.resolve(process.cwd(), 'data');
+}
+
+export const DATA_DIR = resolveDefaultDataDir();
 export const USERS_FILE = path.join(DATA_DIR, 'users_account.json');
 export const PORTALS_FILE = path.join(DATA_DIR, 'portals.json');
 export const LEGACY_PORTAL_FILE = path.join(DATA_DIR, 'portal.json');

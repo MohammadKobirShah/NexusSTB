@@ -20,10 +20,10 @@ async function runFinalTests() {
   const baseUrl = 'http://127.0.0.1:3498';
   let sessionCookie = '';
 
-  const pass = (step: number, label: string) => console.log(`  ✅ [${String(step).padStart(2, '0')}/22] ${label}`);
+  const pass = (step: number, label: string) => console.log(`  ✅ [${String(step).padStart(2, '0')}/24] ${label}`);
 
   try {
-    console.log('\n🔬 Running NexusSTB Final Verification Suite (22 Checks)...\n');
+    console.log('\n🔬 Running NexusSTB Final Verification Suite (24 Checks)...\n');
 
     // 01. /data HTTP Protection
     for (const p of ['/data', '/data/', '/data/users_account.json', '/data/portals.json']) {
@@ -373,6 +373,7 @@ async function runFinalTests() {
       body: JSON.stringify({ username: 'nexusadmin', password: 'UpdatedPass#2026' }),
     });
     assert.equal(newLogin.status, 200);
+    sessionCookie = (newLogin.headers.get('set-cookie') || '').split(';')[0];
 
     // Test SPA HTML, logo & forwarded preview headers (X-Forwarded-Host / X-Forwarded-Proto)
     const spaRes = await fetch(`${baseUrl}/`, {
@@ -597,7 +598,91 @@ async function runFinalTests() {
     assert.ok(afterBackfill.genres.some((g: { name: string }) => g.name === 'For Adults 18+'));
     pass(22, 'MAG270 support & automatic censored=1 genre backfill on Adult Filter unlock verified');
 
-    console.log('\n🎉 ALL 22/22 FINAL TESTS PASSED SUCCESSFULLY!\n');
+    // Re-lock Adult Filter before testing sleep persistence
+    await fetch(`${baseUrl}/api/auth/adult-filter`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: sessionCookie },
+      body: JSON.stringify({ enabled: true }),
+    });
+
+    // 23. Ephemeral Cloud Sleep Total Disk Wipe -> AES-256-GCM Vault Rehydration + Stateless Session + Lazy Sync
+    const preSleepXorKey = loadUserAccount()!.xor_key;
+    const vaultRes = await fetch(`${baseUrl}/api/auth/vault`, {
+      headers: { Cookie: sessionCookie },
+    });
+    assert.equal(vaultRes.status, 200);
+    const { compactSeed, fullVault } = await vaultRes.json();
+    assert.ok(compactSeed.startsWith('nxv2.') && fullVault.startsWith('nxv2.'));
+
+    // Unauthenticated attacker cannot overwrite an already-initialized server!
+    const blockedOverwrite = await fetch(`${baseUrl}/api/auth/rehydrate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ vault: compactSeed }),
+    });
+    assert.equal(blockedOverwrite.status, 403);
+
+    // SIMULATE CLOUD SERVER SLEEP WIPE: completely delete all files inside DATA_DIR!
+    fs.rmSync(tmpDataDir, { recursive: true, force: true });
+    const wipedStatus = await (await fetch(`${baseUrl}/api/auth/status`)).json();
+    assert.equal(wipedStatus.isSetupRequired, true);
+
+    // Tampered vault ciphertext must fail AES-256-GCM auth tag verification (400)
+    const tamperedVault = compactSeed.slice(0, -4) + 'AAAA';
+    const tamperedRes = await fetch(`${baseUrl}/api/auth/rehydrate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ vault: tamperedVault }),
+    });
+    assert.equal(tamperedRes.status, 400);
+
+    // Rehydrate using compactSeed (which has NO Stalker channel arrays — tests lazy sync too!)
+    const rehydRes = await fetch(`${baseUrl}/api/auth/rehydrate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: sessionCookie },
+      body: JSON.stringify({ vault: compactSeed }),
+    });
+    assert.equal(rehydRes.status, 200);
+    const rehydJson = await rehydRes.json();
+    assert.equal(rehydJson.authenticated, true);
+    assert.equal(rehydJson.restoredPortals, 4);
+
+    // Pre-sleep stateless HMAC session cookie STILL authenticates without re-login!
+    const portalsAfterWake = await fetch(`${baseUrl}/api/portals`, {
+      headers: { Cookie: sessionCookie },
+    });
+    assert.equal(portalsAfterWake.status, 200);
+
+    // Exact same 64-char XOR key preserved + /playlist.m3u lazy-syncs Stalker channels on the fly!
+    assert.equal(loadUserAccount()!.xor_key, preSleepXorKey);
+    const lazySyncedM3u = await fetch(`${baseUrl}/playlist.m3u?portal=${stalkerPortalId}`);
+    assert.equal(lazySyncedM3u.status, 200);
+    const lazyM3uText = await lazySyncedM3u.text();
+    assert.ok(lazyM3uText.includes('BD | Nexus Bangla Live 24/7 HD'));
+
+    // Locally-uploaded M3U channels were also preserved inside compactSeed!
+    const customM3uAfterWake = await (
+      await fetch(`${baseUrl}/playlist.m3u?portal=${customM3uPortalId}`)
+    ).text();
+    assert.ok(customM3uAfterWake.includes('Nature Earth HD'));
+    pass(23, 'Sleep-wipe recovery: AES-256-GCM vault rehydration, stateless session & lazy channel sync verified');
+
+    // 24. Cold-Boot NEXUS_BACKUP_SEED Auto-Restore & /api/health Keep-Alive Probe
+    const { restoreStateOnServerBoot } = await import('../src/server/persistenceVault.js');
+    fs.rmSync(tmpDataDir, { recursive: true, force: true });
+    assert.equal(loadUserAccount(), null);
+
+    process.env.NEXUS_BACKUP_SEED = compactSeed;
+    await restoreStateOnServerBoot();
+    delete process.env.NEXUS_BACKUP_SEED;
+
+    assert.equal(loadUserAccount()?.username, 'nexusadmin');
+    const healthRes = await (await fetch(`${baseUrl}/api/health`)).json();
+    assert.equal(healthRes.status, 'ok');
+    assert.equal(healthRes.initialized, true);
+    pass(24, 'Headless cold-boot NEXUS_BACKUP_SEED recovery & /api/health keep-alive endpoint verified');
+
+    console.log('\n🎉 ALL 24/24 FINAL TESTS PASSED SUCCESSFULLY!\n');
   } finally {
     server.close();
     fs.rmSync(tmpDataDir, { recursive: true, force: true });

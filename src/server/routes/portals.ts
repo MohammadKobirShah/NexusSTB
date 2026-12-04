@@ -21,6 +21,10 @@ import {
   isAdultChannel,
   sortChannelsByLanguagePriority,
 } from '../contentClassifier.js';
+import {
+  ensurePortalChannelsLoaded,
+  scheduleCloudVaultSync,
+} from '../persistenceVault.js';
 import { computeStalkerDeviceInfo, type DeviceExtras } from '../crypto.js';
 import { StalkerClient, type EpgEntry } from '../stalkerClient.js';
 import { DEMO_PORTAL_MAC, DEMO_PORTAL_URL } from '../demoPortal.js';
@@ -119,6 +123,7 @@ export function createPortalsRouter(): Router {
       if (channels.length > 0) {
         saveChannelsForPortal(portalId, channels);
       }
+      scheduleCloudVaultSync();
 
       const updatedState = sanitizePortalsStateForClient(loadPortalsState());
       res.json({
@@ -174,6 +179,7 @@ export function createPortalsRouter(): Router {
       upsertPortal(portal, true);
       const channels = await client.getChannels();
       saveChannelsForPortal(portalId, channels);
+      scheduleCloudVaultSync();
 
       res.json({
         success: true,
@@ -245,6 +251,7 @@ export function createPortalsRouter(): Router {
 
       upsertPortal(portal, true);
       saveChannelsForPortal(portalId, channels);
+      scheduleCloudVaultSync();
 
       res.json({
         success: true,
@@ -266,6 +273,7 @@ export function createPortalsRouter(): Router {
     }
     state.activePortalId = portalId;
     savePortalsState(state);
+    scheduleCloudVaultSync();
     res.json({ success: true, state: sanitizePortalsStateForClient(state) });
   });
 
@@ -332,72 +340,75 @@ export function createPortalsRouter(): Router {
     })
   );
 
-  // Get Channels for Portal (Enforces Adult Filter & Bangla -> Hindi Language Priority!)
-  router.get('/:portalId/channels', (req, res) => {
-    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
-    res.setHeader('Pragma', 'no-cache');
+  // Get Channels for Portal (Enforces Adult Filter, Bangla -> Hindi Priority & Lazy Wake-Up Sync!)
+  router.get(
+    '/:portalId/channels',
+    asyncHandler(async (req, res) => {
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
+      res.setHeader('Pragma', 'no-cache');
 
-    const portal = getPortalById(req.params.portalId);
-    if (!portal) {
-      res.status(404).json({ error: 'Portal not found.' });
-      return;
-    }
+      const portal = getPortalById(req.params.portalId);
+      if (!portal) {
+        res.status(404).json({ error: 'Portal not found.' });
+        return;
+      }
 
-    const user = loadUserAccount();
-    const adultFilterOn = user ? user.adultFilterEnabled : true;
-    const primaryLang = user?.primaryLanguage || 'bangla';
-    const secondaryLang = user?.secondaryLanguage || 'hindi';
+      const user = loadUserAccount();
+      const adultFilterOn = user ? user.adultFilterEnabled : true;
+      const primaryLang = user?.primaryLanguage || 'bangla';
+      const secondaryLang = user?.secondaryLanguage || 'hindi';
 
-    const store = loadChannelsForPortal(portal.id);
-    if (!store) {
+      const store = await ensurePortalChannelsLoaded(portal);
+      if (!store) {
+        res.json({
+          portalId: portal.id,
+          fetched_at: null,
+          count: 0,
+          adultBlockedCount: 0,
+          genres: [],
+          channels: [],
+        });
+        return;
+      }
+
+      let adultBlockedCount = 0;
+      const enriched: typeof store.channels = [];
+
+      for (const ch of store.channels) {
+        const adult = isAdultChannel(ch);
+        if (adult) {
+          adultBlockedCount++;
+          if (adultFilterOn) continue;
+        }
+        enriched.push({
+          ...ch,
+          censored: adult,
+          lang: detectChannelLanguage(ch),
+        });
+      }
+
+      const sortedChannels = sortChannelsByLanguagePriority(
+        enriched,
+        primaryLang,
+        secondaryLang
+      );
+      const sortedGenres = buildSortedGenreSummaries(
+        sortedChannels,
+        primaryLang,
+        secondaryLang,
+        !adultFilterOn
+      );
+
       res.json({
         portalId: portal.id,
-        fetched_at: null,
-        count: 0,
-        adultBlockedCount: 0,
-        genres: [],
-        channels: [],
+        fetched_at: store.fetched_at,
+        count: sortedChannels.length,
+        adultBlockedCount,
+        genres: sortedGenres,
+        channels: sortedChannels,
       });
-      return;
-    }
-
-    let adultBlockedCount = 0;
-    const enriched: typeof store.channels = [];
-
-    for (const ch of store.channels) {
-      const adult = isAdultChannel(ch);
-      if (adult) {
-        adultBlockedCount++;
-        if (adultFilterOn) continue;
-      }
-      enriched.push({
-        ...ch,
-        censored: adult,
-        lang: detectChannelLanguage(ch),
-      });
-    }
-
-    const sortedChannels = sortChannelsByLanguagePriority(
-      enriched,
-      primaryLang,
-      secondaryLang
-    );
-    const sortedGenres = buildSortedGenreSummaries(
-      sortedChannels,
-      primaryLang,
-      secondaryLang,
-      !adultFilterOn
-    );
-
-    res.json({
-      portalId: portal.id,
-      fetched_at: store.fetched_at,
-      count: sortedChannels.length,
-      adultBlockedCount,
-      genres: sortedGenres,
-      channels: sortedChannels,
-    });
-  });
+    })
+  );
 
   // Get Short EPG for Channel
   router.get(
@@ -440,12 +451,14 @@ export function createPortalsRouter(): Router {
   // Delete single portal
   router.delete('/:portalId', (req, res) => {
     const state = deletePortal(req.params.portalId);
+    scheduleCloudVaultSync();
     res.json({ success: true, state: sanitizePortalsStateForClient(state) });
   });
 
   // Clear all portals
   router.delete('/', (_req, res) => {
     clearAllPortals();
+    scheduleCloudVaultSync();
     res.json({
       success: true,
       state: { activePortalId: null, portals: [] },

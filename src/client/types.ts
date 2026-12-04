@@ -104,6 +104,8 @@ export interface UserState {
   primaryLanguage: SupportedPriorityLang;
   secondaryLanguage: SupportedPriorityLang;
   idleTimeoutMinutes: number;
+  githubGistConfigured?: boolean;
+  githubGistId?: string | null;
   favorites: Record<string, string[]>;
   recentChannels: Array<{ portalId: string; channelId: string; watchedAt: number }>;
   createdAt: string;

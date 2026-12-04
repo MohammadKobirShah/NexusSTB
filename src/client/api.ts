@@ -8,6 +8,7 @@ import type {
   SupportedPriorityLang,
   UserState,
 } from './types';
+import { loadBestStoredVault, wasExplicitlyLoggedOut } from './vaultStorage';
 
 class ApiError extends Error {
   status: number;
@@ -17,7 +18,48 @@ class ApiError extends Error {
   }
 }
 
-async function requestJson<T>(url: string, options: RequestInit = {}): Promise<T> {
+let inFlightAutoRehydrate: Promise<boolean> | null = null;
+
+async function attemptTransparentSleepRecovery(): Promise<boolean> {
+  if (wasExplicitlyLoggedOut()) return false;
+  if (inFlightAutoRehydrate) return inFlightAutoRehydrate;
+
+  inFlightAutoRehydrate = (async () => {
+    try {
+      const vault = await loadBestStoredVault();
+      if (!vault) return false;
+
+      const statusRes = await fetch('/api/auth/status', {
+        credentials: 'same-origin',
+        cache: 'no-store',
+      });
+      const statusData = (await statusRes.json().catch(() => ({}))) as AuthStatusResponse;
+      if (!statusData.isSetupRequired) {
+        return false;
+      }
+
+      const rehydRes = await fetch('/api/auth/rehydrate', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ vault }),
+      });
+      return rehydRes.ok;
+    } catch {
+      return false;
+    } finally {
+      inFlightAutoRehydrate = null;
+    }
+  })();
+
+  return inFlightAutoRehydrate;
+}
+
+async function requestJson<T>(
+  url: string,
+  options: RequestInit = {},
+  allowRetry = true
+): Promise<T> {
   const res = await fetch(url, {
     credentials: 'same-origin',
     cache: 'no-store',
@@ -28,6 +70,21 @@ async function requestJson<T>(url: string, options: RequestInit = {}): Promise<T
     ...options,
   });
 
+  // Transparently recover if an ephemeral cloud server slept & wiped disk mid-session
+  if (
+    allowRetry &&
+    (res.status === 401 || res.status === 503) &&
+    !url.startsWith('/api/auth/login') &&
+    !url.startsWith('/api/auth/setup') &&
+    !url.startsWith('/api/auth/rehydrate') &&
+    !url.startsWith('/api/auth/status')
+  ) {
+    const recovered = await attemptTransparentSleepRecovery();
+    if (recovered) {
+      return requestJson<T>(url, options, false);
+    }
+  }
+
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
     throw new ApiError(data?.error || `Request failed (${res.status})`, res.status);
@@ -36,29 +93,79 @@ async function requestJson<T>(url: string, options: RequestInit = {}): Promise<T
 }
 
 export const api = {
-  getAuthStatus: () => requestJson<AuthStatusResponse>('/api/auth/status'),
+  getAuthStatus: () => requestJson<AuthStatusResponse>('/api/auth/status', {}, false),
 
   setupAccount: (username: string, password: string) =>
-    requestJson<{ success: boolean; user: UserState }>('/api/auth/setup', {
-      method: 'POST',
-      body: JSON.stringify({ username, password }),
-    }),
+    requestJson<{ success: boolean; user: UserState }>(
+      '/api/auth/setup',
+      {
+        method: 'POST',
+        body: JSON.stringify({ username, password }),
+      },
+      false
+    ),
 
   login: (username: string, password: string) =>
-    requestJson<{ success: boolean; user: UserState }>('/api/auth/login', {
-      method: 'POST',
-      body: JSON.stringify({ username, password }),
-    }),
+    requestJson<{ success: boolean; user: UserState }>(
+      '/api/auth/login',
+      {
+        method: 'POST',
+        body: JSON.stringify({ username, password }),
+      },
+      false
+    ),
 
   logout: () =>
-    requestJson<{ success: boolean }>('/api/auth/logout', {
-      method: 'POST',
-    }),
+    requestJson<{ success: boolean }>(
+      '/api/auth/logout',
+      {
+        method: 'POST',
+      },
+      false
+    ),
 
   heartbeat: () =>
     requestJson<{ ok: boolean }>('/api/auth/heartbeat', {
       method: 'POST',
     }),
+
+  getVault: () =>
+    requestJson<{
+      success: boolean;
+      compactSeed: string;
+      fullVault: string;
+      keepAlive: {
+        enabled: boolean;
+        targetOrigin: string | null;
+        lastPingAt: string | null;
+      };
+    }>('/api/auth/vault'),
+
+  rehydrateVault: (vault: string) =>
+    requestJson<{
+      success: boolean;
+      authenticated: boolean;
+      restoredPortals: number;
+      restoredChannels: number;
+      user: UserState;
+      state: PortalsState;
+    }>(
+      '/api/auth/rehydrate',
+      {
+        method: 'POST',
+        body: JSON.stringify({ vault }),
+      },
+      false
+    ),
+
+  configureCloudGist: (payload: { token?: string; gistId?: string; clear?: boolean }) =>
+    requestJson<{ success: boolean; gistId?: string; user: UserState }>(
+      '/api/auth/cloud-gist',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    ),
 
   setAdultFilter: (payload: {
     enabled: boolean;
