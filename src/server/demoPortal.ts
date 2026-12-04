@@ -533,5 +533,49 @@ export function createDemoPortalRouter(): Router {
     }
   );
 
+  // JioTV-Go / Kodi Widevine MPD + Set-Cookie (__hdnea__) + Root-Relative /render.dash Test Suite
+  router.get('/jtv/live/:id', (_req, res) => {
+    res.setHeader(
+      'Set-Cookie',
+      '__hdnea__=st=1700000000~acl=/*~hmac=jtvsecret999; Path=/'
+    );
+    res.setHeader('Content-Type', 'application/dash+xml');
+    res.send(`<?xml version="1.0" encoding="utf-8"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="dynamic">
+  <Period id="0">
+    <AdaptationSet mimeType="video/mp4" contentType="video">
+      <ContentProtection schemeIdUri="urn:uuid:edef8ba9-79d6-4ace-a3c8-27dcd51d21ed" />
+      <SegmentTemplate initialization="/demo-stalker/jtv/render.dash?auth=tok457&amp;init=1" media="/demo-stalker/jtv/render.dash?auth=tok457&amp;seg=$RepresentationID$-$Time$.dash" startNumber="1" />
+      <Representation id="1080p" width="1920" height="1080" bandwidth="5000000" />
+    </AdaptationSet>
+  </Period>
+</MPD>`);
+  });
+
+  router.get('/jtv/render.dash', (req, res) => {
+    const cookieHdr = String(req.headers.cookie || '');
+    const authQ = String(req.query.auth || '');
+    const segQ = String(req.query.seg || req.query.init || '');
+    res.setHeader('Content-Type', 'video/iso.segment');
+    res.send(Buffer.from(`JTV_DASH_OK|cookie=${cookieHdr}|auth=${authQ}|seg=${segQ}`));
+  });
+
+  router.post(
+    '/jtv/live/key/:id',
+    express.raw({ type: () => true, limit: '1mb' }),
+    (req, res) => {
+      const cookieHdr = String(req.headers.cookie || '');
+      const seenCt = String(req.headers['content-type'] || '');
+      const rawBody = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+      res.setHeader('Content-Type', 'application/octet-stream');
+      res.send(
+        Buffer.concat([
+          Buffer.from(`JTV_WV_LIC|ct=${seenCt}|cookie=${cookieHdr}|`),
+          rawBody,
+        ])
+      );
+    }
+  );
+
   return router;
 }

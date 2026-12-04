@@ -478,7 +478,16 @@ export const TvGuideOverlay: React.FC<TvGuideOverlayProps> = ({
                             alt=""
                             loading="lazy"
                             onError={(e) => {
-                              e.currentTarget.style.display = 'none';
+                              const img = e.currentTarget;
+                              if (
+                                ch.logo?.startsWith('https://') &&
+                                img.dataset.directTried !== '1'
+                              ) {
+                                img.dataset.directTried = '1';
+                                img.src = ch.logo;
+                                return;
+                              }
+                              img.style.display = 'none';
                             }}
                             className="w-full h-full object-contain p-0.5"
                           />

@@ -31,16 +31,33 @@ export async function createApp() {
   app.set('trust proxy', true);
   app.disable('x-powered-by');
 
-  app.use(express.json({ limit: '25mb' }));
-  app.use(express.urlencoded({ extended: true, limit: '25mb' }));
+  const jsonParser = express.json({ limit: '25mb' });
+  const urlencodedParser = express.urlencoded({ extended: true, limit: '25mb' });
+
+  // Never run JSON / form body parsers on /api/drm/* so raw binary Widevine/PlayReady EME
+  // challenges (which Shaka sends with Content-Type: application/x-www-form-urlencoded) stay intact!
+  app.use((req, res, next) => {
+    if (req.path.startsWith('/api/drm/')) {
+      next();
+      return;
+    }
+    jsonParser(req, res, next);
+  });
+  app.use((req, res, next) => {
+    if (req.path.startsWith('/api/drm/')) {
+      next();
+      return;
+    }
+    urlencodedParser(req, res, next);
+  });
   app.use(cookieParser());
 
   // Learn public HTTPS host on Render/Koyeb/Railway/Fly for anti-sleep self-pinging
-  // and explicitly permit unmuted autoplay, fullscreen, and PiP in all contexts
+  // and explicitly permit unmuted autoplay, Widevine/PlayReady EME encrypted-media, fullscreen, and PiP
   app.use((req, res, next) => {
     res.setHeader(
       'Permissions-Policy',
-      'autoplay=*, fullscreen=*, picture-in-picture=*'
+      'autoplay=*, encrypted-media=*, fullscreen=*, picture-in-picture=*'
     );
     const proto =
       (req.headers['x-forwarded-proto'] as string | undefined)?.split(',')[0]?.trim() ||

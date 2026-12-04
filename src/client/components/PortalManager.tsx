@@ -185,20 +185,41 @@ export const PortalManager: React.FC<PortalManagerProps> = ({
 
   const handleImportM3u = async (e: React.FormEvent) => {
     e.preventDefault();
+    const effectiveName = m3uName.trim() || 'Kodi / Custom M3U';
     setImportingM3u(true);
     try {
-      const res = await api.importM3u({
-        name: m3uName,
-        url: m3uUrl,
-        content: m3uContent,
-      });
+      let res;
+      try {
+        res = await api.importM3u({
+          name: effectiveName,
+          url: m3uUrl,
+          content: m3uContent,
+        });
+      } catch (serverErr) {
+        // Fallback: if Remote M3U URL is on the user's home LAN / local DNS (e.g. tv.home.*)
+        // or unreachable from cloud egress, download directly in the browser and upload content!
+        if (m3uUrl.trim() && !m3uContent.trim()) {
+          const browserFetch = await fetch(m3uUrl.trim());
+          if (!browserFetch.ok) {
+            throw serverErr;
+          }
+          const browserText = await browserFetch.text();
+          res = await api.importM3u({
+            name: effectiveName,
+            url: m3uUrl.trim(),
+            content: browserText,
+          });
+        } else {
+          throw serverErr;
+        }
+      }
       onStateUpdated(res.state, true);
       setM3uName('');
       setM3uUrl('');
       setM3uContent('');
       showToast(
         'success',
-        `Imported "${m3uName}" (${res.syncedCount.toLocaleString()} channels)!`
+        `Imported "${effectiveName}" (${res.syncedCount.toLocaleString()} channels)!`
       );
     } catch (err) {
       showToast('error', (err as Error).message || 'M3U import failed');
@@ -619,10 +640,9 @@ export const PortalManager: React.FC<PortalManagerProps> = ({
                 </label>
                 <input
                   type="text"
-                  required
                   value={m3uName}
                   onChange={(e) => setM3uName(e.target.value)}
-                  placeholder="Sports M3U"
+                  placeholder="Kodi / JioTV M3U (auto-named if blank)"
                   className="w-full bg-slate-950 border border-slate-700/80 focus:border-indigo-500 rounded-xl px-3 py-2 text-xs text-white placeholder:text-slate-600 outline-none"
                 />
               </div>

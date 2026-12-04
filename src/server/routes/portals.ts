@@ -206,6 +206,7 @@ export function createPortalsRouter(): Router {
       }
 
       let playlistText = rawContent;
+      let effectiveBaseUrl = m3uUrl || undefined;
       if (!playlistText && m3uUrl) {
         const fetched = await httpFetchBuffer(m3uUrl, { timeoutMs: 25_000 });
         if (fetched.statusCode !== 200 || !fetched.body) {
@@ -215,9 +216,10 @@ export function createPortalsRouter(): Router {
           return;
         }
         playlistText = fetched.body;
+        effectiveBaseUrl = fetched.finalUrl || m3uUrl;
       }
 
-      const channels = parseM3uPlaylist(playlistText);
+      const channels = parseM3uPlaylist(playlistText, effectiveBaseUrl);
       if (channels.length === 0) {
         res.status(400).json({ error: 'No valid HTTP(S) stream entries found in M3U playlist.' });
         return;
@@ -297,7 +299,7 @@ export function createPortalsRouter(): Router {
           res.status(400).json({ error: 'Failed to re-fetch M3U URL.' });
           return;
         }
-        const channels = parseM3uPlaylist(fetched.body);
+        const channels = parseM3uPlaylist(fetched.body, fetched.finalUrl || portal.url);
         saveChannelsForPortal(portal.id, channels);
         res.json({
           success: true,

@@ -194,27 +194,52 @@ export function parseClearKeyValue(rawKey: string): {
   return {};
 }
 
+export function normalizeManifestType(
+  rawManifest?: string
+): 'mpd' | 'hls' | 'ism' | undefined {
+  const clean = (rawManifest || '').trim().toLowerCase();
+  if (clean === 'mpd' || clean === 'dash' || clean === 'application/dash+xml') {
+    return 'mpd';
+  }
+  if (clean === 'hls' || clean === 'm3u8' || clean === 'application/x-mpegurl') {
+    return 'hls';
+  }
+  if (clean === 'ism') {
+    return 'ism';
+  }
+  return undefined;
+}
+
+function resolveMaybeRelativeUrl(rawUrl: string, baseUrl?: string): string {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return '';
+  if (/^https?:\/\//i.test(trimmed)) return trimmed;
+  if (baseUrl && /^https?:\/\//i.test(baseUrl)) {
+    try {
+      return new URL(trimmed, baseUrl).toString();
+    } catch {
+      return trimmed;
+    }
+  }
+  return trimmed;
+}
+
 /**
  * Parses Kodi license_key for Widevine / PlayReady / FairPlay / ClearKey:
  * Supports Kodi's `URL|Header1=Val1&Header2=Val2|R{SSM}|` syntax.
  */
-export function buildDrmConfigFromProps(props: {
-  licenseType?: string;
-  licenseKey?: string;
-  manifestType?: string;
-  serverCertificate?: string;
-}): ChannelDrmConfig | undefined {
+export function buildDrmConfigFromProps(
+  props: {
+    licenseType?: string;
+    licenseKey?: string;
+    manifestType?: string;
+    serverCertificate?: string;
+  },
+  baseUrl?: string
+): ChannelDrmConfig | undefined {
   const rawType = (props.licenseType || '').trim();
   const rawKey = (props.licenseKey || '').trim();
-  const rawManifest = (props.manifestType || '').trim().toLowerCase();
-  const manifestType: 'mpd' | 'hls' | 'ism' | undefined =
-    rawManifest === 'mpd' || rawManifest === 'dash'
-      ? 'mpd'
-      : rawManifest === 'hls'
-        ? 'hls'
-        : rawManifest === 'ism'
-          ? 'ism'
-          : undefined;
+  const manifestType = normalizeManifestType(props.manifestType);
 
   let normalized = normalizeLicenseScheme(rawType);
 
@@ -223,7 +248,7 @@ export function buildDrmConfigFromProps(props: {
     const ckProbe = parseClearKeyValue(rawKey);
     if (ckProbe.clearKeys) {
       normalized = { scheme: 'clearkey', kodiLicenseType: 'org.w3.clearkey' };
-    } else if (/^https?:\/\//i.test(rawKey)) {
+    } else if (/^(https?:\/\/|\/)/i.test(rawKey)) {
       normalized = { scheme: 'widevine', kodiLicenseType: 'com.widevine.alpha' };
     }
   }
@@ -243,7 +268,13 @@ export function buildDrmConfigFromProps(props: {
   if (normalized.scheme === 'clearkey' && rawKey) {
     const ck = parseClearKeyValue(rawKey);
     if (ck.clearKeys) config.clearKeys = ck.clearKeys;
-    if (ck.licenseUrl) config.licenseUrl = ck.licenseUrl;
+    if (ck.licenseUrl) {
+      config.licenseUrl = resolveMaybeRelativeUrl(ck.licenseUrl, baseUrl);
+    } else if (rawKey.startsWith('/') && baseUrl) {
+      const [relPart, hdrPart] = rawKey.split('|');
+      config.licenseUrl = resolveMaybeRelativeUrl(relPart, baseUrl);
+      if (hdrPart) config.licenseHeaders = parseHeaderQueryPairs(hdrPart);
+    }
     if (ck.licenseHeaders && Object.keys(ck.licenseHeaders).length > 0) {
       config.licenseHeaders = ck.licenseHeaders;
     }
@@ -253,7 +284,7 @@ export function buildDrmConfigFromProps(props: {
   if (rawKey) {
     // Kodi syntax: LicenseURL|Headers|PostData|Response
     const parts = rawKey.split('|');
-    const urlCandidate = parts[0]?.trim() || '';
+    const urlCandidate = resolveMaybeRelativeUrl(parts[0]?.trim() || '', baseUrl);
     if (/^https?:\/\//i.test(urlCandidate)) {
       config.licenseUrl = urlCandidate;
     }
@@ -286,24 +317,27 @@ export function clearKeysToJwkJson(clearKeys: Record<string, string>): string {
  */
 export function formatKodiPropsForM3u(opts: {
   drm?: ChannelDrmConfig;
+  manifestType?: 'mpd' | 'hls' | 'ism';
   streamHeaders?: Record<string, string>;
   streamUrl: string;
   kodiMode: boolean;
   proxiedLicenseEndpoint?: string;
 }): string[] {
   const lines: string[] = [];
-  const { drm, streamHeaders, streamUrl, kodiMode, proxiedLicenseEndpoint } = opts;
+  const { drm, manifestType, streamHeaders, streamUrl, kodiMode, proxiedLicenseEndpoint } =
+    opts;
 
+  const effectiveManifest = drm?.manifestType || manifestType;
   const lowerUrl = streamUrl.toLowerCase();
   const isDash =
-    drm?.manifestType === 'mpd' ||
+    effectiveManifest === 'mpd' ||
     lowerUrl.includes('.mpd') ||
     lowerUrl.includes('manifest=mpd');
 
-  if (drm || isDash) {
+  if (drm || isDash || effectiveManifest === 'ism') {
     lines.push('#KODIPROP:inputstream=inputstream.adaptive');
     lines.push(
-      `#KODIPROP:inputstream.adaptive.manifest_type=${isDash ? 'mpd' : drm?.manifestType || 'hls'}`
+      `#KODIPROP:inputstream.adaptive.manifest_type=${isDash ? 'mpd' : effectiveManifest || 'hls'}`
     );
 
     if (drm) {

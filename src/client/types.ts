@@ -80,6 +80,7 @@ export interface ChannelItem {
   censored?: boolean;
   lang?: DetectedLanguage;
   drm?: ChannelDrmInfo;
+  manifestType?: 'mpd' | 'hls' | 'ism';
   streamHeaders?: Record<string, string>;
 }
 

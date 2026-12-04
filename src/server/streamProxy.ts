@@ -8,15 +8,26 @@ import { httpFetchBuffer, openUpstreamStream } from './httpHelper.js';
 export interface ProxyTargetDescriptor {
   url: string;
   headers?: Record<string, string>;
+  defaultQuery?: string;
 }
 
 export function encodeProxyTarget(
   url: string,
   xorKey: string,
-  headers?: Record<string, string>
+  headers?: Record<string, string>,
+  defaultQuery?: string
 ): string {
-  if (headers && Object.keys(headers).length > 0) {
-    return xorEncode(JSON.stringify({ u: url, h: headers }), xorKey);
+  const hasHeaders = Boolean(headers && Object.keys(headers).length > 0);
+  const cleanQuery = defaultQuery ? defaultQuery.replace(/^\?/, '') : '';
+  if (hasHeaders || cleanQuery) {
+    return xorEncode(
+      JSON.stringify({
+        u: url,
+        ...(hasHeaders ? { h: headers } : {}),
+        ...(cleanQuery ? { q: cleanQuery } : {}),
+      }),
+      xorKey
+    );
   }
   return xorEncode(url, xorKey);
 }
@@ -29,9 +40,17 @@ export function decodeProxyTarget(
   if (!raw) return null;
   if (raw.startsWith('{')) {
     try {
-      const parsed = JSON.parse(raw) as { u?: string; h?: Record<string, string> };
+      const parsed = JSON.parse(raw) as {
+        u?: string;
+        h?: Record<string, string>;
+        q?: string;
+      };
       if (typeof parsed.u === 'string' && parsed.u) {
-        return { url: parsed.u, headers: parsed.h };
+        return {
+          url: parsed.u,
+          headers: parsed.h,
+          defaultQuery: parsed.q,
+        };
       }
     } catch {
       return null;
@@ -43,9 +62,10 @@ export function decodeProxyTarget(
 export function encodeUrlSafeXor(
   url: string,
   xorKey: string,
-  headers?: Record<string, string>
+  headers?: Record<string, string>,
+  defaultQuery?: string
 ): string {
-  return encodeProxyTarget(url, xorKey, headers)
+  return encodeProxyTarget(url, xorKey, headers, defaultQuery)
     .replace(/\+/g, '-')
     .replace(/\//g, '_')
     .replace(/=+$/, '');
@@ -216,17 +236,54 @@ export function rewriteHlsManifest(
   return outLines.join('\n');
 }
 
+function unescapeXmlUrl(val: string): string {
+  return val
+    .replace(/&amp;/g, '&')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>');
+}
+
+function escapeXmlUrl(val: string): string {
+  return val.replace(/&/g, '&amp;').replace(/"/g, '&quot;');
+}
+
+function extractUrlQuery(rawUrl: string): string {
+  try {
+    const u = new URL(rawUrl);
+    return u.search ? u.search.slice(1) : '';
+  } catch {
+    const qIdx = rawUrl.indexOf('?');
+    return qIdx >= 0 ? rawUrl.slice(qIdx + 1) : '';
+  }
+}
+
 function getBaseDirectoryUrl(manifestUrl: string): string {
   try {
-    return new URL('./', manifestUrl).toString();
+    const u = new URL('./', manifestUrl);
+    u.search = '';
+    u.hash = '';
+    return u.toString();
   } catch {
-    const slashIdx = manifestUrl.lastIndexOf('/');
-    return slashIdx > 8 ? manifestUrl.slice(0, slashIdx + 1) : manifestUrl;
+    const noQuery = manifestUrl.split('?')[0];
+    const slashIdx = noQuery.lastIndexOf('/');
+    return slashIdx > 8 ? noQuery.slice(0, slashIdx + 1) : noQuery;
+  }
+}
+
+function getOriginRootUrl(manifestUrl: string): string {
+  try {
+    const u = new URL(manifestUrl);
+    return `${u.protocol}//${u.host}/`;
+  } catch {
+    return getBaseDirectoryUrl(manifestUrl);
   }
 }
 
 /**
- * Rewrites MPEG-DASH (.mpd) XML manifests so all segment templates ($RepresentationID$, $Number$, $Time$),
+ * Rewrites MPEG-DASH (.mpd) XML manifests so ALL segment templates ($RepresentationID$, $Number$, $Time$),
+ * root-relative JioTV-Go paths (/render.dash?auth=..., /bpk-tv/...), absolute CDN URLs,
  * initialization maps, <BaseURL> entries, and live <Location> updates flow cleanly through the XOR proxy!
  */
 export function rewriteDashManifest(
@@ -238,45 +295,98 @@ export function rewriteDashManifest(
   customHeaders?: Record<string, string>
 ): string {
   const manifestDir = getBaseDirectoryUrl(sourceUrl);
-  const rootToken = encodeUrlSafeXor(manifestDir, xorKey, customHeaders);
+  const originRoot = getOriginRootUrl(sourceUrl);
+  const manifestQuery = extractUrlQuery(sourceUrl);
+  const rootToken = encodeUrlSafeXor(
+    manifestDir,
+    xorKey,
+    customHeaders,
+    manifestQuery || undefined
+  );
   const proxiedRootBase = `${publicBaseUrl}/api/dash/${rootToken}/`;
 
   let xml = mpdXml;
 
-  // 1. Rewrite dynamic <Location>https://...</Location> so live MPD refreshes stay proxied
+  // 1. Rewrite dynamic <Location>...</Location> so live MPD refreshes stay proxied
   xml = xml.replace(/<Location>\s*([^<]+?)\s*<\/Location>/gi, (_m, locRef: string) => {
-    let fullLoc = locRef.trim();
+    const rawLoc = unescapeXmlUrl(locRef.trim());
+    let fullLoc = rawLoc;
     try {
-      fullLoc = new URL(fullLoc, sourceUrl).toString();
+      fullLoc = new URL(rawLoc, sourceUrl).toString();
     } catch {
       // keep raw
     }
     const enc = encodeURIComponent(encodeProxyTarget(fullLoc, xorKey, customHeaders));
-    return `<Location>${proxyEndpoint}?mpd=${enc}</Location>`;
+    return `<Location>${escapeXmlUrl(`${proxyEndpoint}?mpd=${enc}`)}</Location>`;
   });
 
-  // 2. Rewrite absolute http(s) <BaseURL>https://cdn.example.com/sub/</BaseURL>
-  xml = xml.replace(/<BaseURL>\s*(https?:\/\/[^<]+?)\s*<\/BaseURL>/gi, (_m, absUrl: string) => {
-    const clean = absUrl.trim();
-    const endsWithSlash = clean.endsWith('/');
-    const baseDir = endsWithSlash ? clean : getBaseDirectoryUrl(clean);
-    const tail = endsWithSlash ? '' : clean.slice(baseDir.length);
-    const tok = encodeUrlSafeXor(baseDir, xorKey, customHeaders);
-    return `<BaseURL>${publicBaseUrl}/api/dash/${tok}/${tail}</BaseURL>`;
+  // 2. Rewrite ALL <BaseURL>...</BaseURL> (absolute https://..., root-relative /bpk-tv/..., or relative subdirs)
+  xml = xml.replace(/<BaseURL>\s*([^<]+?)\s*<\/BaseURL>/gi, (_m, rawBaseContent: string) => {
+    const clean = unescapeXmlUrl(rawBaseContent.trim());
+    if (!clean || clean.includes('/api/dash/')) {
+      return `<BaseURL>${escapeXmlUrl(clean)}</BaseURL>`;
+    }
+
+    let resolvedBase: string;
+    try {
+      resolvedBase = new URL(clean, sourceUrl).toString();
+    } catch {
+      return `<BaseURL>${escapeXmlUrl(clean)}</BaseURL>`;
+    }
+
+    const baseQuery = extractUrlQuery(resolvedBase) || manifestQuery;
+    const withoutQuery = resolvedBase.split('?')[0];
+    const endsWithSlash = withoutQuery.endsWith('/');
+    const baseDir = endsWithSlash ? withoutQuery : getBaseDirectoryUrl(withoutQuery);
+    const tail = endsWithSlash ? '' : withoutQuery.slice(baseDir.length);
+    const tok = encodeUrlSafeXor(
+      baseDir,
+      xorKey,
+      customHeaders,
+      baseQuery || undefined
+    );
+    return `<BaseURL>${escapeXmlUrl(`${publicBaseUrl}/api/dash/${tok}/${tail}`)}</BaseURL>`;
   });
 
-  // 3. Rewrite absolute initialization="https://..." or media="https://..." attributes while keeping $Number$ intact
+  // 3. Rewrite absolute (https?://...) AND root-relative (/render.dash?..., /bpk-tv/...)
+  // initialization, media, and index attributes while keeping $RepresentationID$/$Number$/$Time$ macros intact!
   xml = xml.replace(
-    /\b(initialization|media|index)="(https?:\/\/[^"]+)"/gi,
-    (_m, attrName: string, absAttrUrl: string) => {
-      const slashIdx = absAttrUrl.lastIndexOf('/');
-      if (slashIdx > 8) {
-        const dirUrl = absAttrUrl.slice(0, slashIdx + 1);
-        const fileTemplate = absAttrUrl.slice(slashIdx + 1);
-        const tok = encodeUrlSafeXor(dirUrl, xorKey, customHeaders);
-        return `${attrName}="${publicBaseUrl}/api/dash/${tok}/${fileTemplate}"`;
+    /\b(initialization|media|index)="((?:https?:\/\/|\/)[^"]+)"/gi,
+    (_m, attrName: string, rawAttrVal: string) => {
+      const unescaped = unescapeXmlUrl(rawAttrVal.trim());
+      if (unescaped.includes('/api/dash/')) {
+        return `${attrName}="${escapeXmlUrl(unescaped)}"`;
       }
-      return `${attrName}="${absAttrUrl}"`;
+
+      if (unescaped.startsWith('/')) {
+        // Root-relative path (e.g. JioTV-Go `/render.dash?auth=...&seg=$Time$` or `/bpk-tv/out/seg-$Number$.m4s`)
+        const relTrimmed = unescaped.replace(/^\/+/, '');
+        const tok = encodeUrlSafeXor(
+          originRoot,
+          xorKey,
+          customHeaders,
+          manifestQuery || undefined
+        );
+        return `${attrName}="${escapeXmlUrl(`${publicBaseUrl}/api/dash/${tok}/${relTrimmed}`)}"`;
+      }
+
+      // Absolute http(s):// attribute URL (keep query string & $Time$/$Number$ template intact!)
+      const qIdx = unescaped.indexOf('?');
+      const pathPart = qIdx >= 0 ? unescaped.slice(0, qIdx) : unescaped;
+      const queryPart = qIdx >= 0 ? unescaped.slice(qIdx) : '';
+      const slashIdx = pathPart.lastIndexOf('/');
+      if (slashIdx > 8) {
+        const dirUrl = pathPart.slice(0, slashIdx + 1);
+        const fileTemplate = pathPart.slice(slashIdx + 1) + queryPart;
+        const tok = encodeUrlSafeXor(
+          dirUrl,
+          xorKey,
+          customHeaders,
+          manifestQuery || undefined
+        );
+        return `${attrName}="${escapeXmlUrl(`${publicBaseUrl}/api/dash/${tok}/${fileTemplate}`)}"`;
+      }
+      return `${attrName}="${escapeXmlUrl(unescaped)}"`;
     }
   );
 
@@ -284,11 +394,12 @@ export function rewriteDashManifest(
   const mpdOpenMatch = xml.match(/<MPD\b[^>]*>/i);
   if (mpdOpenMatch && mpdOpenMatch.index !== undefined) {
     const insertPos = mpdOpenMatch.index + mpdOpenMatch[0].length;
-    const beforePeriod = xml.slice(insertPos, xml.indexOf('<Period', insertPos));
+    const periodPos = xml.indexOf('<Period', insertPos);
+    const beforePeriod = periodPos >= 0 ? xml.slice(insertPos, periodPos) : xml.slice(insertPos);
     if (!/<BaseURL>/i.test(beforePeriod)) {
       xml =
         xml.slice(0, insertPos) +
-        `\n  <BaseURL>${proxiedRootBase}</BaseURL>` +
+        `\n  <BaseURL>${escapeXmlUrl(proxiedRootBase)}</BaseURL>` +
         xml.slice(insertPos);
     }
   }

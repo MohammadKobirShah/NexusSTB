@@ -133,10 +133,12 @@ function escapeM3uAttr(val: string): string {
 
 export function inferStreamKind(
   url: string,
-  drm?: ChannelDrmConfig
+  drm?: ChannelDrmConfig,
+  manifestType?: 'mpd' | 'hls' | 'ism'
 ): 'dash' | 'hls' | 'mpegts' | 'mp4' {
-  if (drm?.manifestType === 'mpd') return 'dash';
-  if (drm?.manifestType === 'hls') return 'hls';
+  const effectiveManifest = drm?.manifestType || manifestType;
+  if (effectiveManifest === 'mpd' || effectiveManifest === 'ism') return 'dash';
+  if (effectiveManifest === 'hls') return 'hls';
 
   const lowerFull = url.toLowerCase();
   const lowerPath = lowerFull.split('?')[0];
@@ -267,7 +269,11 @@ export async function handlePlaylistAndProxy(req: Request, res: Response): Promi
     const proxyEnabled = forceProxy || user.stream_proxy === 'active';
 
     if (proxyEnabled) {
-      const kind = inferStreamKind(resolved.url, resolved.channel?.drm);
+      const kind = inferStreamKind(
+        resolved.url,
+        resolved.channel?.drm,
+        resolved.channel?.manifestType
+      );
       if (kind === 'dash') {
         await proxyDashManifest(
           resolved.url,
@@ -407,6 +413,7 @@ export async function handlePlaylistAndProxy(req: Request, res: Response): Promi
 
     const propLines = formatKodiPropsForM3u({
       drm: ch.drm,
+      manifestType: ch.manifestType,
       streamHeaders: ch.streamHeaders,
       streamUrl: ch.cmd,
       kodiMode,
@@ -448,7 +455,10 @@ export function createPlayerApiRouter(): Router {
       }
 
       const qIdx = req.originalUrl.indexOf('?');
-      const rawQuery = qIdx >= 0 ? req.originalUrl.slice(qIdx) : '';
+      let rawQuery = qIdx >= 0 ? req.originalUrl.slice(qIdx) : '';
+      if (!rawQuery && desc.defaultQuery) {
+        rawQuery = `?${desc.defaultQuery}`;
+      }
 
       let resolvedSegUrl: string;
       try {
@@ -473,12 +483,13 @@ export function createPlayerApiRouter(): Router {
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
     res.setHeader('Access-Control-Allow-Headers', '*');
+    res.setHeader('Access-Control-Expose-Headers', '*');
     res.status(204).end();
   });
 
   router.all(
     '/drm/license',
-    express.raw({ type: '*/*', limit: '4mb' }),
+    express.raw({ type: () => true, limit: '4mb' }),
     asyncHandler(async (req, res) => {
       const user = loadUserAccount();
       if (!user?.xor_key) {
@@ -503,15 +514,26 @@ export function createPlayerApiRouter(): Router {
         method === 'POST' && Buffer.isBuffer(req.body)
           ? req.body
           : method === 'POST' && typeof req.body === 'string'
-            ? Buffer.from(req.body)
+            ? Buffer.from(req.body, 'binary')
             : undefined;
+
+      const explicitCt =
+        desc.headers?.['Content-Type'] || desc.headers?.['content-type'];
+      const incomingCt = String(req.headers['content-type'] || '').toLowerCase();
 
       const forwardHeaders: Record<string, string> = {
         ...getStreamHeaders(desc.headers),
       };
-      if (typeof req.headers['content-type'] === 'string' && !desc.headers?.['Content-Type']) {
-        forwardHeaders['Content-Type'] = req.headers['content-type'];
-      } else if (method === 'POST' && !forwardHeaders['Content-Type']) {
+
+      if (explicitCt) {
+        forwardHeaders['Content-Type'] = explicitCt;
+      } else if (incomingCt.includes('xml') || incomingCt.includes('json')) {
+        // Preserve PlayReady SOAP XML & ClearKey EME JSON Content-Types
+        forwardHeaders['Content-Type'] = String(req.headers['content-type']);
+      } else if (method === 'POST') {
+        // Normalize Shaka's default Widevine `application/x-www-form-urlencoded` header
+        // to `application/octet-stream` so upstream license servers (e.g. JioTV-Go /live/key/:id)
+        // never misparse raw Widevine protobuf bytes as URL-encoded form fields!
         forwardHeaders['Content-Type'] = 'application/octet-stream';
       }
 
@@ -534,6 +556,7 @@ export function createPlayerApiRouter(): Router {
       );
       res.setHeader('Cache-Control', 'no-store');
       res.setHeader('Access-Control-Allow-Origin', '*');
+      res.setHeader('Access-Control-Expose-Headers', '*');
       res.send(upstream.buffer);
     })
   );
@@ -633,7 +656,11 @@ export function createPlayerApiRouter(): Router {
       const drm = resolved.channel?.drm;
       const proxyEnabled = user?.stream_proxy === 'active';
       const isDirectHttps = /^https:\/\//i.test(resolved.url);
-      const streamKind = inferStreamKind(resolved.url, drm);
+      const streamKind = inferStreamKind(
+        resolved.url,
+        drm,
+        resolved.channel?.manifestType
+      );
       const requiresHeaderProxy = Boolean(
         resolved.streamHeaders && Object.keys(resolved.streamHeaders).length > 0
       );
