@@ -15,6 +15,12 @@ import { PortalManager } from './components/PortalManager';
 import { PlaylistStudio } from './components/PlaylistStudio';
 import { VirtualRemote } from './components/VirtualRemote';
 import { ParentalUnlockModal } from './components/ParentalUnlockModal';
+import {
+  loadBestStoredVault,
+  saveBrowserVault,
+  setExplicitLogoutFlag,
+  wasExplicitlyLoggedOut,
+} from './vaultStorage';
 
 export const App: React.FC = () => {
   const [booting, setBooting] = useState(true);
@@ -63,20 +69,76 @@ export const App: React.FC = () => {
     return () => window.clearTimeout(t);
   }, [toast]);
 
-  // Initial auth check
+  // Initial auth check + Automatic Sleep/Redeploy Vault Rehydration
   useEffect(() => {
-    api
-      .getAuthStatus()
-      .then((res) => {
+    let mounted = true;
+
+    const initApp = async () => {
+      try {
+        const res = await api.getAuthStatus();
+        if (!mounted) return;
+
+        // If cloud container woke from sleep with wiped disk, auto-rehydrate from Browser Encrypted Vault!
+        if (res.isSetupRequired) {
+          const savedVault = await loadBestStoredVault();
+          if (savedVault) {
+            try {
+              const restored = await api.rehydrateVault(savedVault);
+              if (!mounted) return;
+              if (wasExplicitlyLoggedOut()) {
+                await api.logout().catch(() => {});
+                setIsSetupRequired(false);
+                setBooting(false);
+                return;
+              }
+              setIsSetupRequired(false);
+              setExpiredNotice(false);
+              setPortalsState(restored.state);
+              setUser(restored.user);
+              setBooting(false);
+              return;
+            } catch {
+              // Vault expired or invalid secret; proceed to normal setup
+            }
+          }
+        }
+
         setIsSetupRequired(res.isSetupRequired);
         setExpiredNotice(Boolean(res.expired));
         if (res.authenticated && res.user) {
+          setExplicitLogoutFlag(false);
           setUser(res.user);
         }
-      })
-      .catch(() => {})
-      .finally(() => setBooting(false));
+      } catch {
+        // ignore
+      } finally {
+        if (mounted) setBooting(false);
+      }
+    };
+
+    initApp();
+    return () => {
+      mounted = false;
+    };
   }, []);
+
+  // Automatically keep Browser Encrypted Vault synchronized whenever account, portals, or channels update
+  useEffect(() => {
+    if (!user) return;
+    const timer = window.setTimeout(() => {
+      api
+        .getVault()
+        .then((v) => saveBrowserVault(v.compactSeed, v.fullVault))
+        .catch(() => {});
+    }, 900);
+    return () => window.clearTimeout(timer);
+  }, [
+    user,
+    portalsState.activePortalId,
+    portalsState.portals.length,
+    channelStore?.portalId,
+    channelStore?.fetched_at,
+  ]);
 
   const refreshPortals = useCallback(async () => {
     try {
@@ -302,6 +364,7 @@ export const App: React.FC = () => {
   };
 
   const handleLogout = async () => {
+    setExplicitLogoutFlag(true);
     await api.logout().catch(() => {});
     setUser(null);
     setIsTvMode(false);
@@ -326,6 +389,7 @@ export const App: React.FC = () => {
         isSetup={isSetupRequired}
         expiredNotice={expiredNotice}
         onAuthenticated={(authedUser) => {
+          setExplicitLogoutFlag(false);
           setUser(authedUser);
           setIsSetupRequired(false);
           setExpiredNotice(false);

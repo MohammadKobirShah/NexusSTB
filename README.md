@@ -19,6 +19,10 @@
   - **Multi-Layer 18+ Adult Filter (ON by default)**: Blocks Stalker `censored=1` channels/genres, M3U adult flags, and 18+ bouquets/channels across Live TV, Smart TV Guide, stream resolver, and `/playlist.m3u` exports.
   - **Original Parental Control Password Gate**: Turning the Adult Filter **OFF** requires verifying the Stalker Portal account's original `parent_password` (never exposed to client JSON, protected by brute-force rate limiting); re-locking back **ON** is instant in 1 click.
   - **Primary Bangla (`#1`) & Secondary Hindi (`#2`) Priority**: Automatically prioritizes **Bangla** bouquets/channels first and **Hindi** second across channel lists, Smart TV Guide, `/playlist.m3u` exports, and multi-audio HLS stream selection.
+- **☁️ Zero-Data-Loss Sleep-Proof Cloud Persistence**:
+  - **Automatic AES-256-GCM Browser Vault (`IndexedDB` + `localStorage`)**: Continuously mirrors an encrypted, authenticated snapshot in your browser and transparently rehydrates the server if an ephemeral cloud container (e.g. Render Free Tier) sleeps or redeploys.
+  - **Stateless 30-Day HMAC Session Cookies + On-Demand Lazy Channel Sync**: Server restarts never log you out, and `/playlist.m3u` / Live TV automatically re-syncs missing Stalker channel caches on the fly.
+  - **Headless Cloud Persistence (`NEXUS_BACKUP_SEED` & Secret GitHub Gist Sync)** + **9-Minute Anti-Sleep Self-Pinger (`/api/health`)**.
 - **📟 Complete Stalker / Ministra Engine**:
   - Supports `MAG250`, `MAG254`, `MAG256`, `MAG270`, `MAG275`, `MAG322`, `MAG324`, `MAG349`, `MAG351`, `MAG420`, `MAG424`, `MAG520`, and `MAG524`.
   - Automatically computes `SN`, `SN Cut`, `Device ID 1`, `Device ID 2`, and `Signature` from your MAC address (with optional manual overrides).

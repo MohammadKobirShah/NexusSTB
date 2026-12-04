@@ -8,17 +8,46 @@ import { createAuthRouter, requireAuth } from './routes/auth.js';
 import { createPortalsRouter } from './routes/portals.js';
 import { createPlayerApiRouter, handlePlaylistAndProxy } from './routes/playlist.js';
 import { asyncHandler } from './asyncHandler.js';
-import { getActivePortal, saveChannelsForPortal, updatePortalToken } from './storage.js';
+import {
+  getActivePortal,
+  loadUserAccount,
+  saveChannelsForPortal,
+  updatePortalToken,
+} from './storage.js';
 import { StalkerClient } from './stalkerClient.js';
+import {
+  getKeepAliveStatus,
+  observeExternalOrigin,
+  restoreStateOnServerBoot,
+  startAntiSleepKeepAlive,
+} from './persistenceVault.js';
 
 export async function createApp() {
+  // Automatically restore state from Cloud Gist or NEXUS_BACKUP_SEED if ephemeral disk woke up empty
+  await restoreStateOnServerBoot();
+  startAntiSleepKeepAlive();
+
   const app = express();
   app.set('trust proxy', true);
   app.disable('x-powered-by');
 
-  app.use(express.json({ limit: '15mb' }));
-  app.use(express.urlencoded({ extended: true, limit: '15mb' }));
+  app.use(express.json({ limit: '25mb' }));
+  app.use(express.urlencoded({ extended: true, limit: '25mb' }));
   app.use(cookieParser());
+
+  // Learn public HTTPS host on Render/Koyeb/Railway/Fly for anti-sleep self-pinging
+  app.use((req, _res, next) => {
+    const proto =
+      (req.headers['x-forwarded-proto'] as string | undefined)?.split(',')[0]?.trim() ||
+      req.protocol ||
+      'http';
+    const host =
+      (req.headers['x-forwarded-host'] as string | undefined)?.split(',')[0]?.trim() ||
+      req.headers.host ||
+      '';
+    observeExternalOrigin(proto, host);
+    next();
+  });
 
   // Strictly block any direct HTTP access to /data directory
   app.use('/data', (_req, res) => {
@@ -28,9 +57,17 @@ export async function createApp() {
     });
   });
 
-  // Healthcheck
+  // Healthcheck & Anti-Sleep Keep-Alive Endpoint (for UptimeRobot / Cron-Job.org / Render)
   app.get('/api/health', (_req, res) => {
-    res.json({ status: 'ok', service: 'NexusSTB', version: '2.0.0' });
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      status: 'ok',
+      service: 'NexusSTB',
+      version: '2.1.0',
+      uptimeSec: Math.round(process.uptime()),
+      initialized: Boolean(loadUserAccount()),
+      keepAlive: getKeepAliveStatus(),
+    });
   });
 
   // Built-in Demo Stalker Portal Simulator

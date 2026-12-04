@@ -12,8 +12,12 @@ import {
   KeyRound,
   Lock,
   Clock,
+  Cloud,
+  Upload,
+  HeartPulse,
 } from 'lucide-react';
 import { api } from '../api';
+import { saveBrowserVault, getLastVaultSyncTime } from '../vaultStorage';
 import type {
   ChannelStore,
   PortalConfig,
@@ -53,6 +57,15 @@ export const PlaylistStudio: React.FC<PlaylistStudioProps> = ({
   const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [savingPass, setSavingPass] = useState(false);
+
+  // Cloud Persistence & Anti-Sleep State
+  const [copiedHealth, setCopiedHealth] = useState(false);
+  const [copiedSeed, setCopiedSeed] = useState(false);
+  const [gistToken, setGistToken] = useState('');
+  const [gistId, setGistId] = useState(user.githubGistId || '');
+  const [savingGist, setSavingGist] = useState(false);
+  const healthPingUrl = `${window.location.origin}/api/health`;
+  const lastVaultSync = getLastVaultSyncTime();
 
   const generatedPlaylistUrl = useMemo(() => {
     const origin = window.location.origin;
@@ -397,6 +410,235 @@ export const PlaylistStudio: React.FC<PlaylistStudioProps> = ({
                   <option value="english">🌐 English</option>
                   <option value="none">None</option>
                 </select>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        {/* Anti-Sleep & Cloud Persistence Vault Card */}
+        <div className="rounded-2xl bg-slate-900/90 border border-emerald-500/30 overflow-hidden shadow-xl">
+          <div className="px-6 py-4 bg-slate-950/60 border-b border-slate-800 flex items-center justify-between flex-wrap gap-3">
+            <div className="flex items-center gap-3">
+              <div className="w-9 h-9 rounded-lg bg-emerald-500/15 border border-emerald-500/35 text-emerald-400 flex items-center justify-center">
+                <Cloud className="w-4 h-4" />
+              </div>
+              <div>
+                <h3 className="text-sm font-bold text-white">
+                  Sleep-Proof Cloud Persistence &amp; Keep-Alive Vault
+                </h3>
+                <p className="text-xs text-slate-400">
+                  Protects your account, portals, MAC &amp; channels when free cloud servers sleep or redeploy
+                </p>
+              </div>
+            </div>
+            <span className="text-[10px] font-mono font-bold px-2.5 py-1 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/35">
+              AUTO-VAULT ACTIVE
+            </span>
+          </div>
+
+          <div className="p-6 space-y-5 text-xs">
+            {/* 1. Browser Auto-Vault + Export / Restore + Render Seed */}
+            <div className="p-4 rounded-xl bg-slate-950/75 border border-slate-800 space-y-3">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <div>
+                  <div className="font-bold text-slate-100">
+                    1. Automatic Browser Vault + Render Environment Seed
+                  </div>
+                  <p className="text-slate-400 mt-0.5">
+                    Your browser automatically stores an AES-256-GCM encrypted snapshot and restores the server on wake-up
+                    {lastVaultSync ? ` (Last synced: ${lastVaultSync.slice(11, 19)} UTC)` : ''}. For headless 24/7 TV players (TiviMate/VLC), copy <code className="text-sky-300">NEXUS_BACKUP_SEED</code> into your Render Environment Variables.
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2.5 pt-1">
+                <button
+                  type="button"
+                  onClick={async () => {
+                    try {
+                      const v = await api.getVault();
+                      await saveBrowserVault(v.compactSeed, v.fullVault);
+                      await navigator.clipboard?.writeText(v.compactSeed);
+                      setCopiedSeed(true);
+                      setTimeout(() => setCopiedSeed(false), 2200);
+                      showToast(
+                        'success',
+                        'Copied NEXUS_BACKUP_SEED! Paste it as an Environment Variable on Render for permanent headless persistence.'
+                      );
+                    } catch (err) {
+                      showToast('error', (err as Error).message || 'Could not export seed');
+                    }
+                  }}
+                  className="px-3.5 py-2 rounded-xl bg-sky-500 hover:bg-sky-400 text-slate-950 font-bold flex items-center gap-1.5 cursor-pointer transition"
+                >
+                  {copiedSeed ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                  <span>{copiedSeed ? 'Copied NEXUS_BACKUP_SEED!' : 'Copy NEXUS_BACKUP_SEED'}</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={async () => {
+                    try {
+                      const v = await api.getVault();
+                      await saveBrowserVault(v.compactSeed, v.fullVault);
+                      const blob = new Blob([v.fullVault], { type: 'text/plain;charset=utf-8' });
+                      const url = URL.createObjectURL(blob);
+                      const a = document.createElement('a');
+                      a.href = url;
+                      a.download = `nexusstb-backup-${new Date().toISOString().slice(0, 10)}.nexusvault`;
+                      a.click();
+                      URL.revokeObjectURL(url);
+                      showToast('success', 'Downloaded encrypted .nexusvault backup file!');
+                    } catch (err) {
+                      showToast('error', (err as Error).message || 'Backup export failed');
+                    }
+                  }}
+                  className="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-100 font-semibold flex items-center gap-1.5 cursor-pointer transition"
+                >
+                  <Download className="w-3.5 h-3.5 text-emerald-400" />
+                  <span>Download Backup</span>
+                </button>
+
+                <label className="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-100 font-semibold flex items-center gap-1.5 cursor-pointer transition">
+                  <Upload className="w-3.5 h-3.5 text-amber-400" />
+                  <span>Restore Backup</span>
+                  <input
+                    type="file"
+                    accept=".nexusvault,.txt"
+                    className="hidden"
+                    onChange={async (e) => {
+                      const file = e.target.files?.[0];
+                      e.target.value = '';
+                      if (!file) return;
+                      try {
+                        const text = (await file.text()).trim();
+                        const res = await api.rehydrateVault(text);
+                        onUserUpdated(res.user);
+                        onStateUpdated(res.state);
+                        const freshVault = await api.getVault();
+                        await saveBrowserVault(freshVault.compactSeed, freshVault.fullVault);
+                        showToast(
+                          'success',
+                          `Restored ${res.restoredPortals} portal(s) & ${res.restoredChannels.toLocaleString()} channels!`
+                        );
+                      } catch (err) {
+                        showToast('error', (err as Error).message || 'Invalid backup file');
+                      }
+                    }}
+                  />
+                </label>
+              </div>
+            </div>
+
+            {/* 2. Anti-Sleep Keep-Alive Health URL */}
+            <div className="p-4 rounded-xl bg-slate-950/75 border border-slate-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="min-w-0">
+                <div className="font-bold text-slate-100 flex items-center gap-1.5">
+                  <HeartPulse className="w-4 h-4 text-rose-400" />
+                  <span>2. Prevent Server Sleep Completely (UptimeRobot / Cron-Job.org)</span>
+                </div>
+                <p className="text-slate-400 mt-0.5">
+                  Built-in 9-minute self-pinger is active. Add <code className="text-emerald-300">{healthPingUrl}</code> to UptimeRobot (5-min HTTP monitor) so Render never spins down.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  navigator.clipboard?.writeText(healthPingUrl);
+                  setCopiedHealth(true);
+                  setTimeout(() => setCopiedHealth(false), 1800);
+                }}
+                className="px-3.5 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 font-semibold flex items-center gap-1.5 shrink-0 cursor-pointer"
+              >
+                {copiedHealth ? (
+                  <>
+                    <Check className="w-3.5 h-3.5 text-emerald-400" />
+                    <span>Copied Health URL</span>
+                  </>
+                ) : (
+                  <>
+                    <Copy className="w-3.5 h-3.5 text-sky-400" />
+                    <span>Copy /api/health</span>
+                  </>
+                )}
+              </button>
+            </div>
+
+            {/* 3. Optional Secret GitHub Gist Auto-Cloud Sync */}
+            <div className="p-4 rounded-xl bg-slate-950/75 border border-slate-800 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <div className="font-bold text-slate-100">
+                  3. Optional Automatic GitHub Secret Gist Sync
+                </div>
+                {user.githubGistConfigured && (
+                  <span className="text-[10px] font-mono text-emerald-300 bg-emerald-500/15 border border-emerald-500/30 px-2 py-0.5 rounded">
+                    Gist Linked: {user.githubGistId?.slice(0, 8)}...
+                  </span>
+                )}
+              </div>
+              <p className="text-slate-400">
+                Automatically backs up your encrypted vault to a private GitHub Gist on every portal/channel change. Set <code className="text-slate-300">GITHUB_GIST_TOKEN</code> &amp; <code className="text-slate-300">GITHUB_GIST_ID</code> on Render to auto-restore on cold boot.
+              </p>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                <input
+                  type="password"
+                  value={gistToken}
+                  onChange={(e) => setGistToken(e.target.value)}
+                  placeholder={
+                    user.githubGistConfigured
+                      ? '•••••••• (Token saved — enter new to update)'
+                      : 'ghp_... (GitHub Token with gist scope)'
+                  }
+                  className="bg-slate-900 border border-slate-800 rounded-xl px-3 py-2 text-xs text-white outline-none focus:border-sky-500"
+                />
+                <input
+                  type="text"
+                  value={gistId}
+                  onChange={(e) => setGistId(e.target.value)}
+                  placeholder="Optional existing Gist ID"
+                  className="bg-slate-900 border border-slate-800 rounded-xl px-3 py-2 text-xs text-white font-mono outline-none focus:border-sky-500"
+                />
+                <div className="flex gap-2">
+                  <button
+                    type="button"
+                    disabled={savingGist}
+                    onClick={async () => {
+                      setSavingGist(true);
+                      try {
+                        const res = await api.configureCloudGist({
+                          token: gistToken || undefined,
+                          gistId: gistId || undefined,
+                        });
+                        if (res.gistId) setGistId(res.gistId);
+                        setGistToken('');
+                        onUserUpdated(res.user);
+                        showToast('success', `Synced encrypted vault to Secret Gist (${res.gistId})!`);
+                      } catch (err) {
+                        showToast('error', (err as Error).message || 'GitHub Gist sync failed');
+                      } finally {
+                        setSavingGist(false);
+                      }
+                    }}
+                    className="flex-1 py-2 px-3 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold cursor-pointer transition disabled:opacity-50"
+                  >
+                    {savingGist ? 'Syncing...' : 'Sync Gist'}
+                  </button>
+                  {user.githubGistConfigured && (
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const res = await api.configureCloudGist({ clear: true });
+                        setGistId('');
+                        setGistToken('');
+                        onUserUpdated(res.user);
+                        showToast('success', 'Disconnected GitHub Gist sync.');
+                      }}
+                      className="py-2 px-3 rounded-xl bg-slate-800 hover:bg-rose-500/20 text-slate-300 hover:text-rose-300 border border-slate-700 cursor-pointer"
+                    >
+                      Clear
+                    </button>
+                  )}
+                </div>
               </div>
             </div>
           </div>

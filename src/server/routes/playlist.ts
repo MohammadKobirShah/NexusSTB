@@ -25,6 +25,7 @@ import {
   isAdultChannel,
   sortChannelsByLanguagePriority,
 } from '../contentClassifier.js';
+import { ensurePortalChannelsLoaded } from '../persistenceVault.js';
 
 // Short-lived stream link cache (20s) so double-requests from HLS players don't trigger 429
 const resolvedLinkCache = new Map<string, { url: string; expiresAt: number }>();
@@ -42,7 +43,7 @@ async function resolveChannelStreamUrl(
     return { url: cached.url };
   }
 
-  const store = loadChannelsForPortal(portal.id);
+  const store = await ensurePortalChannelsLoaded(portal);
   if (!store || store.channels.length === 0) {
     return { url: '', error: 'No channels synced for this portal.' };
   }
@@ -224,7 +225,7 @@ export async function handlePlaylistAndProxy(req: Request, res: Response): Promi
     return;
   }
 
-  const store = loadChannelsForPortal(portal.id);
+  const store = await ensurePortalChannelsLoaded(portal);
   if (!store || store.channels.length === 0) {
     res
       .status(503)
