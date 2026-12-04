@@ -36,7 +36,12 @@ export async function createApp() {
   app.use(cookieParser());
 
   // Learn public HTTPS host on Render/Koyeb/Railway/Fly for anti-sleep self-pinging
-  app.use((req, _res, next) => {
+  // and explicitly permit unmuted autoplay, fullscreen, and PiP in all contexts
+  app.use((req, res, next) => {
+    res.setHeader(
+      'Permissions-Policy',
+      'autoplay=*, fullscreen=*, picture-in-picture=*'
+    );
     const proto =
       (req.headers['x-forwarded-proto'] as string | undefined)?.split(',')[0]?.trim() ||
       req.protocol ||

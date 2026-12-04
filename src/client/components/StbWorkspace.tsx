@@ -18,6 +18,7 @@ import {
   MonitorPlay,
 } from 'lucide-react';
 import { api } from '../api';
+import { triggerImmediateAudioUnlock } from '../audioUnlocker';
 import type {
   AspectRatioMode,
   ChannelItem,
@@ -96,8 +97,26 @@ export const StbWorkspace: React.FC<StbWorkspaceProps> = ({
   const [theaterMode, setTheaterMode] = useState(false);
   const [guideOverlayOpen, setGuideOverlayOpen] = useState(false);
 
-  const [volume, setVolume] = useState(0.85);
+  const [volume, setVolume] = useState<number>(() => {
+    try {
+      const saved = Number(localStorage.getItem('nexus_stb_volume'));
+      if (Number.isFinite(saved) && saved > 0 && saved <= 1) return saved;
+    } catch {
+      // ignore
+    }
+    return 1;
+  });
   const [aspectRatio, setAspectRatio] = useState<AspectRatioMode>('contain');
+
+  useEffect(() => {
+    try {
+      if (volume > 0) {
+        localStorage.setItem('nexus_stb_volume', String(volume));
+      }
+    } catch {
+      // ignore
+    }
+  }, [volume]);
   const [hudMessage, setHudMessage] = useState<string | null>(null);
   const [numericBuffer, setNumericBuffer] = useState('');
   const [osdTrigger, setOsdTrigger] = useState(0);
@@ -265,6 +284,8 @@ export const StbWorkspace: React.FC<StbWorkspaceProps> = ({
 
   const selectChannel = useCallback(
     (ch: ChannelItem) => {
+      setIsMuted(false);
+      triggerImmediateAudioUnlock();
       setMiniDismissed(false);
       setSelectedChannelId((prev) => {
         if (prev && prev !== ch.id) {
@@ -274,7 +295,7 @@ export const StbWorkspace: React.FC<StbWorkspaceProps> = ({
       });
       onRecordRecent(ch.id);
     },
-    [onRecordRecent]
+    [onRecordRecent, setIsMuted]
   );
 
   // Load Short EPG when channel changes

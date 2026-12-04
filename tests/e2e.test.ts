@@ -677,10 +677,14 @@ async function runFinalTests() {
     delete process.env.NEXUS_BACKUP_SEED;
 
     assert.equal(loadUserAccount()?.username, 'nexusadmin');
-    const healthRes = await (await fetch(`${baseUrl}/api/health`)).json();
+    const healthHttpRes = await fetch(`${baseUrl}/api/health`);
+    assert.ok(
+      (healthHttpRes.headers.get('permissions-policy') || '').includes('autoplay=*')
+    );
+    const healthRes = await healthHttpRes.json();
     assert.equal(healthRes.status, 'ok');
     assert.equal(healthRes.initialized, true);
-    pass(24, 'Headless cold-boot NEXUS_BACKUP_SEED recovery & /api/health keep-alive endpoint verified');
+    pass(24, 'Headless cold-boot NEXUS_BACKUP_SEED recovery, Permissions-Policy autoplay=* & /api/health verified');
 
     console.log('\n🎉 ALL 24/24 FINAL TESTS PASSED SUCCESSFULLY!\n');
   } finally {

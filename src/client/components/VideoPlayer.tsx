@@ -28,6 +28,13 @@ import {
   ArrowUpRight,
 } from 'lucide-react';
 import { api } from '../api';
+import {
+  hasBrowserUserActivation,
+  primeVideoForUnmutedAutoplay,
+  registerActiveVideoElement,
+  syncAudioPreferences,
+  triggerImmediateAudioUnlock,
+} from '../audioUnlocker';
 import type {
   AspectRatioMode,
   ChannelItem,
@@ -146,6 +153,12 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   const osdTimerRef = useRef<number | null>(null);
   const volHudTimerRef = useRef<number | null>(null);
   const touchStartRef = useRef<{ x: number; y: number; t: number } | null>(null);
+  const volumeRef = useRef<number>(volume);
+  const isMutedRef = useRef<boolean>(isMuted);
+
+  volumeRef.current = volume;
+  isMutedRef.current = isMuted;
+  syncAudioPreferences(volume, isMuted);
 
   const revealOsd = useCallback(() => {
     setShowOsd(true);
@@ -173,13 +186,23 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     onTelemetryChange?.(telemetry);
   }, [telemetry, onTelemetryChange]);
 
-  // Sync volume & mute to <video>
+  // Register active <video> with global capture-phase audio unlocker and sync volume & mute
+  useEffect(() => {
+    const video = videoRef.current;
+    registerActiveVideoElement(video, () => setAutoMutedByBrowser(false));
+    return () => {
+      registerActiveVideoElement(null);
+    };
+  }, [channel?.id, miniMode]);
+
   useEffect(() => {
     const video = videoRef.current;
     if (!video) return;
-    video.volume = Math.max(0, Math.min(1, volume));
+    const effectiveVol = volume > 0 ? Math.min(1, volume) : 1;
+    video.volume = isMuted ? 0 : effectiveVol;
+    video.defaultMuted = false;
     video.muted = isMuted || autoMutedByBrowser;
-  }, [volume, isMuted, autoMutedByBrowser]);
+  }, [volume, isMuted, autoMutedByBrowser, miniMode, channel?.id]);
 
   // Show volume HUD whenever volume changes via remote/keys/wheel
   const prevVolRef = useRef(volume);
@@ -222,13 +245,36 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   }, []);
 
   const attemptAutoplay = useCallback((vid: HTMLVideoElement) => {
+    // Always force sound ON (defaultMuted=false, muted=false, full volume) before calling play()
+    // unless the user explicitly clicked Mute.
+    primeVideoForUnmutedAutoplay(vid, volumeRef.current, isMutedRef.current);
+
     vid
       .play()
       .then(() => {
+        if (!isMutedRef.current) {
+          vid.muted = false;
+          vid.volume = volumeRef.current > 0 ? Math.min(1, volumeRef.current) : 1;
+        }
         setAutoMutedByBrowser(false);
       })
       .catch(() => {
-        // Browser blocked unmuted autoplay — start muted & surface "Tap to Unmute" pill!
+        // Only if the OS/browser strictly blocks unmuted play on cold 0-gesture load:
+        // start playback immediately AND auto-unmute on the very first interaction anywhere!
+        if (hasBrowserUserActivation() && !isMutedRef.current) {
+          triggerImmediateAudioUnlock();
+          vid
+            .play()
+            .then(() => {
+              setAutoMutedByBrowser(false);
+            })
+            .catch(() => {
+              vid.muted = true;
+              setAutoMutedByBrowser(true);
+              vid.play().catch(() => {});
+            });
+          return;
+        }
         vid.muted = true;
         setAutoMutedByBrowser(true);
         vid.play().catch(() => {});
@@ -250,6 +296,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       destroyEngines();
       setLoading(true);
       setErrorMsg(null);
+      setAutoMutedByBrowser(false);
       setStudioFallbackActive(false);
       setQualities([]);
       setSelectedQuality(-1);
@@ -463,12 +510,17 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
             }
           );
           mpegtsRef.current = player;
+          primeVideoForUnmutedAutoplay(vid, volumeRef.current, isMutedRef.current);
           player.attachMediaElement(vid);
           player.load();
           player
             .play()
             ?.then(() => {
               if (!cancelled) {
+                if (!isMutedRef.current) {
+                  vid.muted = false;
+                  vid.volume = volumeRef.current > 0 ? Math.min(1, volumeRef.current) : 1;
+                }
                 setAutoMutedByBrowser(false);
                 setLoading(false);
                 setTelemetry({
@@ -533,7 +585,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       cancelled = true;
       destroyEngines();
     };
-  }, [portalId, channel?.id, reloadTrigger, destroyEngines, attemptAutoplay]);
+  }, [portalId, channel?.id, reloadTrigger, miniMode, destroyEngines, attemptAutoplay]);
 
   // Studio Calibration Signal Canvas for loopback XOR test channel
   useEffect(() => {
@@ -724,6 +776,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     if (miniMode) return null;
     return (
       <div className="relative w-full aspect-video bg-slate-950 lg:rounded-2xl border-b lg:border border-slate-800 flex flex-col items-center justify-center text-slate-400 p-6">
+        <video ref={videoRef} autoPlay playsInline className="hidden" />
         <Tv className="w-12 h-12 text-slate-700 mb-3" />
         <p className="text-sm font-medium text-slate-300">Select a channel to start watching</p>
         <p className="text-xs text-slate-500 mt-1 text-center">
@@ -739,8 +792,15 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       <div className="fixed bottom-20 md:bottom-5 left-4 z-40 w-72 sm:w-80 aspect-video rounded-2xl bg-black border-2 border-slate-700/90 shadow-2xl shadow-black/80 overflow-hidden group">
         <video
           ref={videoRef}
+          autoPlay
           playsInline
           onPlay={() => setIsPlaying(true)}
+          onPlaying={(e) => {
+            if (autoMutedByBrowser && !isMutedRef.current && hasBrowserUserActivation()) {
+              primeVideoForUnmutedAutoplay(e.currentTarget, volumeRef.current, false);
+              setAutoMutedByBrowser(false);
+            }
+          }}
           onPause={() => setIsPlaying(false)}
           onClick={onExpandFromMini}
           className="w-full h-full object-contain bg-black cursor-pointer"
@@ -847,10 +907,23 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       {/* HTML5 Video Element */}
       <video
         ref={videoRef}
+        autoPlay
         playsInline
         onPlay={() => {
           setIsPlaying(true);
           setTelemetry((prev) => ({ ...prev, status: 'playing' }));
+        }}
+        onPlaying={(e) => {
+          if (autoMutedByBrowser && !isMutedRef.current && hasBrowserUserActivation()) {
+            primeVideoForUnmutedAutoplay(e.currentTarget, volumeRef.current, false);
+            setAutoMutedByBrowser(false);
+          }
+        }}
+        onTimeUpdate={(e) => {
+          if (autoMutedByBrowser && !isMutedRef.current && hasBrowserUserActivation()) {
+            primeVideoForUnmutedAutoplay(e.currentTarget, volumeRef.current, false);
+            setAutoMutedByBrowser(false);
+          }
         }}
         onPause={() => {
           setIsPlaying(false);
