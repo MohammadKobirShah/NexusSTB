@@ -60,6 +60,8 @@ export interface PortalProfile {
   hasParentPassword?: boolean;
 }
 
+export type StalkerUaProfile = 'mag' | 'chrome-stb' | 'tivimate' | 'mag-modern';
+
 export interface PortalConfig {
   id: string;
   type: 'stalker' | 'm3u';
@@ -72,6 +74,7 @@ export interface PortalConfig {
   random: string;
   server_url: string;
   portal_base: string;
+  uaProfile?: StalkerUaProfile;
   device: ComputedDeviceInfo;
   extras?: DeviceExtras;
   proxyMode?: PortalProxyMode;

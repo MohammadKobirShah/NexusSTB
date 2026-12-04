@@ -14,12 +14,33 @@ import {
   type HttpFetchOptions,
   type HttpFetchResult,
 } from './httpHelper.js';
-import type { ChannelItem, PortalProfile } from './storage.js';
+import type { ChannelItem, PortalProfile, StalkerUaProfile } from './storage.js';
 import {
   detectChannelLanguage,
   isAdultChannel,
   isAdultGenreName,
 } from './contentClassifier.js';
+
+const ALL_UA_PROFILES: StalkerUaProfile[] = [
+  'mag',
+  'chrome-stb',
+  'tivimate',
+  'mag-modern',
+];
+
+export function resolveStalkerUserAgent(profile?: StalkerUaProfile): string {
+  switch (profile) {
+    case 'chrome-stb':
+      return 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+    case 'tivimate':
+      return 'TiviMate/5.1.5 (Linux; Android 12; TV Box)';
+    case 'mag-modern':
+      return 'Mozilla/5.0 (QtEmbedded; U; Linux; C) AppleWebKit/533.3 (KHTML, like Gecko) MAG200 stbapp ver: 4 rev: 2738 Mobile Safari/533.3';
+    case 'mag':
+    default:
+      return MAG_USER_AGENT;
+  }
+}
 
 export interface EpgEntry {
   id: string;
@@ -44,6 +65,8 @@ export class StalkerClient {
   private token: string;
   private random: string;
   private proxyUrl: string;
+  private uaProfile: StalkerUaProfile;
+  private usePostRequests = false;
   private tokenVerified = false;
   private lastProfileError = '';
 
@@ -56,7 +79,8 @@ export class StalkerClient {
     knownServerUrl = '',
     knownPortalBase = '',
     existingRandom = '',
-    proxyUrl = ''
+    proxyUrl = '',
+    uaProfile: StalkerUaProfile = 'mag'
   ) {
     this.rawPortalUrl = sanitizeStalkerPortalUrl(rawUrl);
     this.mac = sanitizeMacAddress(rawMac);
@@ -64,6 +88,7 @@ export class StalkerClient {
     this.token = existingToken || '';
     this.random = existingRandom || '';
     this.proxyUrl = (proxyUrl || '').trim();
+    this.uaProfile = ALL_UA_PROFILES.includes(uaProfile) ? uaProfile : 'mag';
     this.hasExplicitSignature = Boolean(sanitizeDeviceField(extras.signature));
     this.hasExplicitDeviceOverrides = Boolean(
       sanitizeDeviceField(extras.sn_cut) ||
@@ -84,6 +109,27 @@ export class StalkerClient {
   }
 
   private fetchPortal(url: string, options: HttpFetchOptions = {}): Promise<HttpFetchResult> {
+    if (this.usePostRequests && (!options.method || options.method === 'GET')) {
+      try {
+        const parsed = new URL(url);
+        if (parsed.search && parsed.search.length > 1) {
+          const formBody = Buffer.from(parsed.search.slice(1), 'utf8');
+          parsed.search = '';
+          return httpFetchBuffer(parsed.toString(), {
+            ...options,
+            method: 'POST',
+            body: formBody,
+            headers: {
+              ...(options.headers || {}),
+              'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+            },
+            ...(this.proxyUrl ? { proxyUrl: this.proxyUrl } : {}),
+          });
+        }
+      } catch {
+        // fallback to GET
+      }
+    }
     return httpFetchBuffer(url, {
       ...options,
       ...(this.proxyUrl ? { proxyUrl: this.proxyUrl } : {}),
@@ -95,6 +141,7 @@ export class StalkerClient {
   ): Array<{ serverUrl: string; portalBase: string }> {
     let clean = sanitizeStalkerPortalUrl(rawUrl).replace(/[?#].*$/, '').replace(/\/+$/, '');
     const hadStalkerPortal = /\/stalker_portal(\/|$)/i.test(clean);
+    const hadExplicitPortalPhp = /\/portal\.php$/i.test(clean);
 
     // Strip known endpoint suffixes to get clean base origin + optional subpath
     clean = clean
@@ -122,9 +169,38 @@ export class StalkerClient {
       portalBase: `${clean}/c/`,
     };
 
-    const ordered = hadStalkerPortal
-      ? [withStalkerLoad, withStalkerPortalPhp, rootPortalPhp, rootLoad]
-      : [rootPortalPhp, rootLoad, withStalkerLoad, withStalkerPortalPhp];
+    // Prioritize `/stalker_portal/server/load.php` & `/portal.php` BEFORE `/stalker_portal/portal.php`
+    // so Nginx `deny all;` rules on secondary PHP files never trigger unnecessary WAF 403s.
+    const ordered: Array<{ serverUrl: string; portalBase: string }> = hadExplicitPortalPhp
+      ? hadStalkerPortal
+        ? [withStalkerPortalPhp, withStalkerLoad, rootPortalPhp, rootLoad]
+        : [rootPortalPhp, rootLoad, withStalkerLoad, withStalkerPortalPhp]
+      : hadStalkerPortal
+        ? [withStalkerLoad, withStalkerPortalPhp, rootPortalPhp, rootLoad]
+        : [withStalkerLoad, rootPortalPhp, rootLoad, withStalkerPortalPhp];
+
+    // If `clean` had a custom subpath (e.g. `http://host/tv`), also append bare origin candidates
+    try {
+      const parsedOrigin = new URL(clean).origin;
+      if (parsedOrigin && parsedOrigin !== clean) {
+        ordered.push(
+          {
+            serverUrl: `${parsedOrigin}/stalker_portal/server/load.php`,
+            portalBase: `${parsedOrigin}/stalker_portal/c/`,
+          },
+          {
+            serverUrl: `${parsedOrigin}/portal.php`,
+            portalBase: `${parsedOrigin}/c/`,
+          },
+          {
+            serverUrl: `${parsedOrigin}/server/load.php`,
+            portalBase: `${parsedOrigin}/c/`,
+          }
+        );
+      }
+    } catch {
+      // ignore invalid URL
+    }
 
     const seen = new Set<string>();
     return ordered.filter((item) => {
@@ -156,17 +232,36 @@ export class StalkerClient {
     }
   }
 
-  private buildHeaders(includeAuth = true): Record<string, string> {
+  private buildHeaders(
+    includeAuth = true,
+    profileOverride?: StalkerUaProfile
+  ): Record<string, string> {
+    const activeProfile = profileOverride || this.uaProfile;
     // CRITICAL: Real Infomir MAG STBs, TiviMate, OTT Navigator, and StbEmu send literal colons
     // in the MAC cookie (`mac=00:1A:79:00:09:D9`), NOT URL-encoded `%3A`. Stream4K / XUI.one /
     // Nginx gateways validate raw `$http_cookie` regexes and reject `00%3A1A%3A79...`!
+    const linkType =
+      activeProfile === 'tivimate' || activeProfile === 'mag-modern' ? 'Ethernet' : 'WiFi';
     const headers: Record<string, string> = {
-      'User-Agent': MAG_USER_AGENT,
-      'X-User-Agent': `Model: ${this.model}; Link: WiFi`,
-      Accept: '*/*',
+      'User-Agent': resolveStalkerUserAgent(activeProfile),
+      'X-User-Agent': `Model: ${this.model}; Link: ${linkType}`,
+      Accept:
+        activeProfile === 'chrome-stb'
+          ? 'application/json, text/javascript, */*; q=0.01'
+          : '*/*',
+      'Accept-Language': 'en-US,en;q=0.9',
       Cookie: `mac=${this.mac}; stb_lang=en; timezone=GMT`,
       Referer: this.portalBase,
     };
+    if (activeProfile === 'chrome-stb') {
+      headers['X-Requested-With'] = 'XMLHttpRequest';
+      headers['Cache-Control'] = 'no-cache';
+      try {
+        headers.Origin = new URL(this.portalBase).origin;
+      } catch {
+        // omit Origin
+      }
+    }
     if (includeAuth && this.token) {
       headers.Authorization = `Bearer ${this.token}`;
     }
@@ -194,6 +289,38 @@ export class StalkerClient {
     }
   }
 
+  private isWafOrBotBlockStatus(statusCode: number, body: string): boolean {
+    if (statusCode === 403 || statusCode === 406 || statusCode === 503) return true;
+    if (statusCode === 200 && body) {
+      const low = body.toLowerCase();
+      if (
+        !low.includes('"token"') &&
+        (low.includes('just a moment...') ||
+          low.includes('cf_chl_opt') ||
+          low.includes('attention required! | cloudflare') ||
+          low.includes('ddos-guard'))
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private extractTokenFromHandshakeResponse(
+    res: HttpFetchResult
+  ): { token: string; random: string } | null {
+    if (res.statusCode !== 200 || !res.body) return null;
+    const parsed = this.parseJsonLoose(res.body);
+    const token = parsed?.js?.token || parsed?.token || '';
+    if (!token) return null;
+    const random = parsed?.js?.random
+      ? String(parsed.js.random).trim()
+      : parsed?.random
+        ? String(parsed.random).trim()
+        : '';
+    return { token: String(token).trim(), random };
+  }
+
   private async tryHandshakeOnCandidate(
     candidate: { serverUrl: string; portalBase: string }
   ): Promise<{
@@ -208,7 +335,6 @@ export class StalkerClient {
     this.serverUrl = candidate.serverUrl;
     this.portalBase = candidate.portalBase;
 
-    // 1. Standard Infomir MAG / TiviMate handshake (`prehash=0`)
     const handshakeQueries = [
       new URLSearchParams({
         type: 'stb',
@@ -217,7 +343,6 @@ export class StalkerClient {
         prehash: '0',
         JsHttpRequest: '1-xml',
       }),
-      // 2. Fallback without `prehash` for strict legacy/custom Stalker builds
       new URLSearchParams({
         type: 'stb',
         action: 'handshake',
@@ -226,43 +351,50 @@ export class StalkerClient {
       }),
     ];
 
+    // Order UA profiles starting with the portal's preferred/current profile
+    const profileOrder: StalkerUaProfile[] = [
+      this.uaProfile,
+      ...ALL_UA_PROFILES.filter((p) => p !== this.uaProfile),
+    ];
+
     let lastStatus = 0;
     let lastBody = '';
     let lastErr = '';
 
-    for (let i = 0; i < handshakeQueries.length; i++) {
-      const url = `${this.serverUrl}?${handshakeQueries[i].toString()}`;
-      const res = await this.fetchPortal(url, {
-        headers: this.buildHeaders(false),
-        timeoutMs: 14_000,
-      });
+    for (let pIdx = 0; pIdx < profileOrder.length; pIdx++) {
+      const profileToTry = profileOrder[pIdx];
 
-      lastStatus = res.statusCode;
-      lastBody = res.body;
-      lastErr = res.error || '';
+      for (let i = 0; i < handshakeQueries.length; i++) {
+        const qsStr = handshakeQueries[i].toString();
+        const url = `${this.serverUrl}?${qsStr}`;
+        const res = await httpFetchBuffer(url, {
+          headers: this.buildHeaders(false, profileToTry),
+          timeoutMs: 12_000,
+          ...(this.proxyUrl ? { proxyUrl: this.proxyUrl } : {}),
+        });
 
-      if (res.statusCode === 429) {
-        return {
-          success: false,
-          token: '',
-          statusCode: 429,
-          body: res.body,
-          error: 'Rate limited by portal (HTTP 429). Please wait a moment and try again.',
-          rateLimited: true,
-        };
-      }
+        lastStatus = res.statusCode;
+        lastBody = res.body;
+        lastErr = res.error || '';
 
-      if (res.statusCode === 200 && res.body) {
-        const parsed = this.parseJsonLoose(res.body);
-        const token = parsed?.js?.token || parsed?.token || '';
-        if (token) {
+        if (res.statusCode === 429) {
+          return {
+            success: false,
+            token: '',
+            statusCode: 429,
+            body: res.body,
+            error: 'Rate limited by portal (HTTP 429). Please wait a moment and try again.',
+            rateLimited: true,
+          };
+        }
+
+        const extracted = this.extractTokenFromHandshakeResponse(res);
+        if (extracted) {
+          this.uaProfile = profileToTry;
+          this.usePostRequests = false;
           this.syncEndpointFromRedirect(res.finalUrl);
-          this.token = String(token).trim();
-          this.random = parsed?.js?.random
-            ? String(parsed.js.random).trim()
-            : parsed?.random
-              ? String(parsed.random).trim()
-              : '';
+          this.token = extracted.token;
+          this.random = extracted.random;
           return {
             success: true,
             token: this.token,
@@ -272,10 +404,47 @@ export class StalkerClient {
             error: '',
           };
         }
+
+        // Only try the second query variant (without prehash) if HTTP 200 answered without a WAF challenge
+        if (res.statusCode !== 200 || this.isWafOrBotBlockStatus(res.statusCode, res.body)) {
+          break;
+        }
       }
 
-      // Only try the second query variant if the endpoint actually answered HTTP 200 without a token
-      if (res.statusCode !== 200) {
+      // If GET returned 403/405 with chrome-stb, also try POST form-urlencoded once (bypasses GET query WAF rules)
+      if ((lastStatus === 403 || lastStatus === 405) && profileToTry === 'chrome-stb') {
+        const postBody = Buffer.from(handshakeQueries[0].toString(), 'utf8');
+        const postRes = await httpFetchBuffer(this.serverUrl, {
+          method: 'POST',
+          body: postBody,
+          headers: {
+            ...this.buildHeaders(false, profileToTry),
+            'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+          },
+          timeoutMs: 12_000,
+          ...(this.proxyUrl ? { proxyUrl: this.proxyUrl } : {}),
+        });
+        const extractedPost = this.extractTokenFromHandshakeResponse(postRes);
+        if (extractedPost) {
+          this.uaProfile = profileToTry;
+          this.usePostRequests = true;
+          this.syncEndpointFromRedirect(postRes.finalUrl);
+          this.token = extractedPost.token;
+          this.random = extractedPost.random;
+          return {
+            success: true,
+            token: this.token,
+            random: this.random,
+            statusCode: 200,
+            body: postRes.body,
+            error: '',
+          };
+        }
+      }
+
+      // Only rotate User-Agent profiles if this candidate looked blocked by Cloudflare/WAF (403/406/503/challenge);
+      // if it returned 404 Not Found or network error, immediately move to the next URL candidate!
+      if (!this.isWafOrBotBlockStatus(lastStatus, lastBody)) {
         break;
       }
     }
@@ -289,51 +458,98 @@ export class StalkerClient {
     };
   }
 
-  private async discoverRedirectedCandidates(): Promise<
-    Array<{ serverUrl: string; portalBase: string }>
-  > {
-    if (!this.rawPortalUrl) return [];
-    const res = await this.fetchPortal(this.rawPortalUrl, {
-      headers: this.buildHeaders(false),
+  private async warmupAndDiscoverCandidates(
+    entryUrl: string,
+    knownServers: Set<string>
+  ): Promise<{
+    extraCandidates: Array<{ serverUrl: string; portalBase: string }>;
+    receivedCookies: boolean;
+  }> {
+    if (!entryUrl) return { extraCandidates: [], receivedCookies: false };
+
+    let res = await httpFetchBuffer(entryUrl, {
+      headers: this.buildHeaders(false, 'chrome-stb'),
       timeoutMs: 10_000,
+      ...(this.proxyUrl ? { proxyUrl: this.proxyUrl } : {}),
     });
 
+    if (res.statusCode === 403) {
+      const fallbackRes = await httpFetchBuffer(entryUrl, {
+        headers: this.buildHeaders(false, 'mag'),
+        timeoutMs: 8_000,
+        ...(this.proxyUrl ? { proxyUrl: this.proxyUrl } : {}),
+      });
+      if (fallbackRes.statusCode === 200 || fallbackRes.headers['set-cookie']) {
+        res = fallbackRes;
+      }
+    }
+
+    const receivedCookies = Boolean(res.headers['set-cookie']);
     const discoveredUrls = new Set<string>();
-    if (res.finalUrl && res.finalUrl !== this.rawPortalUrl) {
+    if (res.finalUrl && res.finalUrl !== entryUrl) {
       discoveredUrls.add(res.finalUrl);
     }
 
-    // Detect HTML meta-refresh or JS location redirects used by Stalker entry domains
+    // Detect HTML meta-refresh, JS location, or Stalker xpcom loader paths
     if (res.body) {
       const metaMatch = res.body.match(
         /http-equiv=["']?refresh["']?[^>]*content=["'][^"']*url=([^"'\s>]+)/i
       );
       if (metaMatch?.[1]) {
         try {
-          discoveredUrls.add(new URL(metaMatch[1], res.finalUrl || this.rawPortalUrl).toString());
+          discoveredUrls.add(new URL(metaMatch[1], res.finalUrl || entryUrl).toString());
         } catch {
           // ignore invalid URL
         }
       }
       const jsLocMatch = res.body.match(
-        /(?:window\.)?location(?:\.href)?\s*=\s*["'](https?:\/\/[^"']+)["']/i
+        /(?:window\.)?location(?:\.href|\.replace)?\s*(?:=|\()\s*["'](https?:\/\/[^"']+)["']/i
       );
       if (jsLocMatch?.[1]) {
         discoveredUrls.add(jsLocMatch[1]);
       }
-    }
-
-    const existingServers = new Set(this.candidateEndpoints.map((c) => c.serverUrl));
-    const extra: Array<{ serverUrl: string; portalBase: string }> = [];
-    for (const disc of discoveredUrls) {
-      for (const cand of this.buildCandidates(disc)) {
-        if (!existingServers.has(cand.serverUrl)) {
-          existingServers.add(cand.serverUrl);
-          extra.push(cand);
+      const apiPathMatch = res.body.match(
+        /["']((?:https?:\/\/[^"']+)?\/[A-Za-z0-9_/-]*?(?:server\/load|portal)\.php)["']/i
+      );
+      if (apiPathMatch?.[1]) {
+        try {
+          discoveredUrls.add(new URL(apiPathMatch[1], res.finalUrl || entryUrl).toString());
+        } catch {
+          // ignore
         }
       }
     }
-    return extra;
+
+    const extraCandidates: Array<{ serverUrl: string; portalBase: string }> = [];
+    for (const disc of discoveredUrls) {
+      for (const cand of this.buildCandidates(disc)) {
+        if (!knownServers.has(cand.serverUrl)) {
+          knownServers.add(cand.serverUrl);
+          extraCandidates.push(cand);
+        }
+      }
+    }
+    return { extraCandidates, receivedCookies };
+  }
+
+  private buildAlternateSchemeUrl(rawUrl: string): string | null {
+    try {
+      const parsed = new URL(rawUrl);
+      const isLocal =
+        parsed.hostname === 'localhost' ||
+        parsed.hostname === '127.0.0.1' ||
+        parsed.hostname.endsWith('.invalid');
+      if (isLocal) return null;
+      // Only auto-switch http <-> https when no custom non-standard port (like :8080) was specified
+      if (parsed.port && parsed.port !== '80' && parsed.port !== '443') {
+        return null;
+      }
+      parsed.port = '';
+      parsed.protocol = parsed.protocol === 'https:' ? 'http:' : 'https:';
+      return parsed.toString();
+    } catch {
+      return null;
+    }
   }
 
   public async handshake(): Promise<{
@@ -342,10 +558,43 @@ export class StalkerClient {
     random?: string;
     error?: string;
     raw?: string;
+    firewallBlocked?: boolean;
   }> {
     let lastStatus = 0;
     let lastBody = '';
     let lastErr = '';
+    let sawHttp200 = false;
+    let bestNon403Status = 0;
+    let bestNon403Body = '';
+    let sawFirewall403 = false;
+
+    const recordFailure = (attempt: {
+      statusCode: number;
+      body: string;
+      error: string;
+    }) => {
+      lastStatus = attempt.statusCode;
+      lastBody = attempt.body;
+      lastErr = attempt.error;
+
+      if (attempt.statusCode === 200 && !this.isWafOrBotBlockStatus(200, attempt.body)) {
+        sawHttp200 = true;
+        bestNon403Status = 200;
+        bestNon403Body = attempt.body;
+      } else if (
+        attempt.statusCode > 0 &&
+        attempt.statusCode !== 403 &&
+        attempt.statusCode !== 404 &&
+        bestNon403Status !== 200
+      ) {
+        bestNon403Status = attempt.statusCode;
+        bestNon403Body = attempt.body;
+      }
+
+      if (this.isWafOrBotBlockStatus(attempt.statusCode, attempt.body)) {
+        sawFirewall403 = true;
+      }
+    };
 
     // Put current serverUrl first, followed by other candidates
     const seen = new Set<string>();
@@ -360,55 +609,79 @@ export class StalkerClient {
 
     for (const candidate of ordered) {
       const attempt = await this.tryHandshakeOnCandidate(candidate);
-      lastStatus = attempt.statusCode;
-      lastBody = attempt.body;
-      lastErr = attempt.error;
-
       if (attempt.rateLimited) {
-        return {
-          success: false,
-          token: '',
-          error: attempt.error,
-        };
+        return { success: false, token: '', error: attempt.error };
       }
       if (attempt.success) {
-        return {
-          success: true,
-          token: attempt.token,
-          random: attempt.random || '',
-        };
+        return { success: true, token: attempt.token, random: attempt.random || '' };
       }
+      recordFailure(attempt);
     }
 
-    // Fallback: probe raw `/c/` portal URL for HTTP/HTML domain redirect and retry discovered endpoints
-    const redirectedCandidates = await this.discoverRedirectedCandidates();
-    for (const candidate of redirectedCandidates) {
-      const attempt = await this.tryHandshakeOnCandidate(candidate);
-      lastStatus = attempt.statusCode;
-      lastBody = attempt.body;
-      lastErr = attempt.error;
+    // Stage 2: Warmup `/c/` portal entry (captures Cloudflare `__cf_bm` / session cookies & discovers redirects)
+    const { extraCandidates, receivedCookies } = await this.warmupAndDiscoverCandidates(
+      this.rawPortalUrl,
+      seen
+    );
 
-      if (attempt.rateLimited) {
+    // If `/c/` issued upstream session/Cloudflare cookies, re-test primary candidate with those cookies!
+    if (receivedCookies && ordered[0]) {
+      const retryWithCookie = await this.tryHandshakeOnCandidate(ordered[0]);
+      if (retryWithCookie.rateLimited) {
+        return { success: false, token: '', error: retryWithCookie.error };
+      }
+      if (retryWithCookie.success) {
         return {
-          success: false,
-          token: '',
-          error: attempt.error,
+          success: true,
+          token: retryWithCookie.token,
+          random: retryWithCookie.random || '',
         };
+      }
+      recordFailure(retryWithCookie);
+    }
+
+    for (const candidate of extraCandidates) {
+      const attempt = await this.tryHandshakeOnCandidate(candidate);
+      if (attempt.rateLimited) {
+        return { success: false, token: '', error: attempt.error };
       }
       if (attempt.success) {
         this.candidateEndpoints.unshift({
           serverUrl: this.serverUrl,
           portalBase: this.portalBase,
         });
-        return {
-          success: true,
-          token: attempt.token,
-          random: attempt.random || '',
-        };
+        return { success: true, token: attempt.token, random: attempt.random || '' };
+      }
+      recordFailure(attempt);
+    }
+
+    // Stage 3: Automatic HTTP <-> HTTPS scheme fallback (many Cloudflare Stalker portals block HTTP API calls
+    // with 403 while allowing HTTPS, OR block HTTPS TLS JA3 while allowing plain HTTP on port 80!)
+    const altSchemeUrl = this.buildAlternateSchemeUrl(this.rawPortalUrl);
+    if (altSchemeUrl && (sawFirewall403 || lastErr || lastStatus >= 500 || lastStatus === 0)) {
+      const altCandidates = this.buildCandidates(altSchemeUrl).filter((c) => {
+        if (seen.has(c.serverUrl)) return false;
+        seen.add(c.serverUrl);
+        return true;
+      });
+
+      for (const candidate of altCandidates) {
+        const attempt = await this.tryHandshakeOnCandidate(candidate);
+        if (attempt.rateLimited) {
+          return { success: false, token: '', error: attempt.error };
+        }
+        if (attempt.success) {
+          this.candidateEndpoints.unshift({
+            serverUrl: this.serverUrl,
+            portalBase: this.portalBase,
+          });
+          return { success: true, token: attempt.token, random: attempt.random || '' };
+        }
+        recordFailure(attempt);
       }
     }
 
-    if (lastErr) {
+    if (lastErr && !sawHttp200 && !sawFirewall403) {
       return {
         success: false,
         token: '',
@@ -416,35 +689,56 @@ export class StalkerClient {
       };
     }
 
-    const lowerBody = (lastBody || '').toLowerCase();
-    if (
-      lastStatus === 403 &&
-      (lowerBody.includes('cloudflare') || lowerBody.includes('cf-ray') || lowerBody.includes('access denied'))
-    ) {
-      return {
-        success: false,
-        token: '',
-        error: 'Portal firewall / Cloudflare blocked server request (HTTP 403). Check portal URL or region lock.',
-        raw: lastBody.slice(0, 300),
-      };
-    }
+    // Avoid false-403 overwrite: if an earlier endpoint answered HTTP 200 (not a WAF page), report that!
+    const effectiveStatus = sawHttp200
+      ? 200
+      : bestNon403Status || lastStatus;
+    const effectiveBody = sawHttp200
+      ? bestNon403Body
+      : bestNon403Body || lastBody;
+    const lowerBody = (effectiveBody || lastBody || '').toLowerCase();
 
     if (lowerBody.includes('banned') || lowerBody.includes('your stb is blocked')) {
       return {
         success: false,
         token: '',
         error: 'Portal rejected MAC during handshake (MAC blocked or banned by provider).',
-        raw: lastBody.slice(0, 300),
+        raw: (effectiveBody || lastBody).slice(0, 300),
+      };
+    }
+
+    if (
+      !sawHttp200 &&
+      (sawFirewall403 ||
+        (effectiveStatus === 403 &&
+          (lowerBody.includes('cloudflare') ||
+            lowerBody.includes('cf-ray') ||
+            lowerBody.includes('access denied') ||
+            lowerBody.includes('forbidden'))))
+    ) {
+      const isInteractiveChallenge =
+        lowerBody.includes('just a moment...') || lowerBody.includes('cf_chl_opt');
+      const viaProxyNote = this.proxyUrl
+        ? ' Your active proxy IP is also blocked by this portal — switch to a Residential Proxy in the portal’s target country.'
+        : ' This cloud server’s datacenter IP is region/ASN-blocked by the portal — enable a Residential / SOCKS5 / Cloudflare Worker Proxy below to connect.';
+      return {
+        success: false,
+        token: '',
+        firewallBlocked: true,
+        error: isInteractiveChallenge
+          ? `Cloudflare Bot/JS Challenge blocked datacenter IP (HTTP ${lastStatus || 403}).${viaProxyNote}`
+          : `Portal firewall / Cloudflare blocked server IP (HTTP ${lastStatus || 403}).${viaProxyNote}`,
+        raw: (lastBody || effectiveBody).slice(0, 300),
       };
     }
 
     return {
       success: false,
       token: '',
-      error: lastBody
-        ? `No Stalker token received (HTTP ${lastStatus})`
-        : `Empty response from portal (HTTP ${lastStatus})`,
-      raw: lastBody.slice(0, 300),
+      error: effectiveBody
+        ? `No Stalker token received (HTTP ${effectiveStatus})`
+        : `Empty response from portal (HTTP ${effectiveStatus})`,
+      raw: (effectiveBody || lastBody).slice(0, 300),
     };
   }
 
@@ -730,10 +1024,12 @@ export class StalkerClient {
     device?: ComputedDeviceInfo;
     server_url?: string;
     portal_base?: string;
+    ua_profile?: StalkerUaProfile;
     profile?: PortalProfile;
     saved_at?: string;
     error?: string;
     raw?: string;
+    firewallBlocked?: boolean;
   }> {
     this.tokenVerified = false;
     if (!this.mac) {
@@ -749,6 +1045,7 @@ export class StalkerClient {
         success: false,
         error: hs.error || 'Handshake failed',
         raw: hs.raw || '',
+        firewallBlocked: hs.firewallBlocked,
       };
     }
 
@@ -772,6 +1069,7 @@ export class StalkerClient {
       device: this.deviceInfo,
       server_url: this.serverUrl,
       portal_base: this.portalBase,
+      ua_profile: this.uaProfile,
       profile,
       saved_at: new Date().toISOString(),
     };
@@ -1215,5 +1513,9 @@ export class StalkerClient {
 
   public getDeviceInfo(): ComputedDeviceInfo {
     return this.deviceInfo;
+  }
+
+  public getUaProfile(): StalkerUaProfile {
+    return this.uaProfile;
   }
 }

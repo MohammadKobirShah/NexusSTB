@@ -148,6 +148,7 @@ export function createPortalsRouter(): Router {
           success: false,
           error: conn.error || 'Stalker handshake failed. Check URL and MAC address.',
           raw: conn.raw || '',
+          firewallBlocked: Boolean(conn.firewallBlocked),
         });
         return;
       }
@@ -165,6 +166,7 @@ export function createPortalsRouter(): Router {
         random: conn.random || '',
         server_url: conn.server_url || client.getServerUrl(),
         portal_base: conn.portal_base || client.getPortalBase(),
+        uaProfile: conn.ua_profile || client.getUaProfile(),
         device: conn.device,
         extras,
         proxyMode,
@@ -418,7 +420,8 @@ export function createPortalsRouter(): Router {
         portal.server_url,
         portal.portal_base,
         portal.random,
-        effectivePortalProxy
+        effectivePortalProxy,
+        portal.uaProfile || 'mag'
       );
 
       const channels = await client.getChannels();
@@ -602,7 +605,8 @@ export function createPortalsRouter(): Router {
         portal.server_url,
         portal.portal_base,
         portal.random,
-        resolveEffectiveProxyUrl(portal, 'portal')
+        resolveEffectiveProxyUrl(portal, 'portal'),
+        portal.uaProfile || 'mag'
       );
       const epg = await client.getShortEpg(channelId, 8);
       const newToken = client.getToken();

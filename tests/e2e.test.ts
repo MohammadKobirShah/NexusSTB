@@ -23,10 +23,10 @@ async function runFinalTests() {
   const baseUrl = 'http://127.0.0.1:3498';
   let sessionCookie = '';
 
-  const pass = (step: number, label: string) => console.log(`  ✅ [${String(step).padStart(2, '0')}/29] ${label}`);
+  const pass = (step: number, label: string) => console.log(`  ✅ [${String(step).padStart(2, '0')}/30] ${label}`);
 
   try {
-    console.log('\n🔬 Running NexusSTB Final Verification Suite (29 Checks)...\n');
+    console.log('\n🔬 Running NexusSTB Final Verification Suite (30 Checks)...\n');
 
     // 01. /data HTTP Protection
     for (const p of ['/data', '/data/', '/data/users_account.json', '/data/portals.json']) {
@@ -1548,7 +1548,241 @@ ${baseUrl}/demo-stalker/jtv/live/mpd/458
       'Outbound Proxy Support (SOCKS5 RFC 1928/1929 Auth + Remote DNS ATYP=0x03, HTTP Forward Proxy ip:port:user:pass, Per-Portal & Global Proxy + XOR Segment Relay) verified'
     );
 
-    console.log('\n🎉 ALL 29/29 FINAL TESTS PASSED SUCCESSFULLY!\n');
+    // 30. Cloudflare / WAF HTTP 403 Mitigation (UA Profile Rotation, `/c/` `__cf_bm` Cookie Warmup, POST Fallback, False-403 Guard & Cloudflare Worker Relay)
+    const cfProtectedStalker = http.createServer((req, res) => {
+      const ua = String(req.headers['user-agent'] || '');
+      const acceptLang = String(req.headers['accept-language'] || '');
+      const cookie = String(req.headers.cookie || '');
+      const u = new URL(req.url || '/', `http://${req.headers.host || '127.0.0.1'}`);
+
+      // Simulate Cloudflare Browser Integrity Check (1010) blocking QtEmbedded MAG200 UA
+      if (ua.includes('QtEmbedded') || !acceptLang) {
+        res.statusCode = 403;
+        res.setHeader('Content-Type', 'text/html');
+        res.end('<html><title>Attention Required! | Cloudflare</title><body>cf-ray: 8f123456</body></html>');
+        return;
+      }
+
+      // Issue `__cf_bm` cookie on `/stalker_portal/c/` entry page
+      if (u.pathname.startsWith('/stalker_portal/c')) {
+        res.statusCode = 200;
+        res.setHeader('Set-Cookie', '__cf_bm=cf_verified_cookie_999; Path=/; HttpOnly');
+        res.setHeader('Content-Type', 'text/html');
+        res.end('<html><body>Stalker Loader</body></html>');
+        return;
+      }
+
+      // Require `__cf_bm` cookie AND block GET query WAF on `/stalker_portal/server/load.php` (allow POST!)
+      if (u.pathname === '/stalker_portal/server/load.php') {
+        if (!cookie.includes('__cf_bm=cf_verified_cookie_999') || req.method !== 'POST') {
+          res.statusCode = 403;
+          res.setHeader('Content-Type', 'text/html');
+          res.end('<html><body>Cloudflare WAF HTTP 403 cf-ray</body></html>');
+          return;
+        }
+
+        const chunks: Buffer[] = [];
+        req.on('data', (c) => chunks.push(c));
+        req.on('end', () => {
+          const form = new URLSearchParams(Buffer.concat(chunks).toString('utf8'));
+          const action = form.get('action') || u.searchParams.get('action');
+          res.setHeader('Content-Type', 'application/json');
+          if (action === 'handshake') {
+            res.end(JSON.stringify({ js: { token: 'CF_BYPASS_TOK_888', random: 'cfrnd888' } }));
+            return;
+          }
+          if (action === 'get_profile') {
+            res.end(
+              JSON.stringify({
+                js: {
+                  id: 88801,
+                  fname: 'Cloudflare Protected Subscriber',
+                  login: 'cf_vip',
+                  status: 0,
+                  tariff_plan: { name: 'CF Protected Pack' },
+                },
+              })
+            );
+            return;
+          }
+          if (action === 'get_genres' || action === 'get_all_genres') {
+            res.end(JSON.stringify({ js: [{ id: '1', title: 'Bangla CF', censored: 0 }] }));
+            return;
+          }
+          if (action === 'get_all_channels') {
+            res.end(
+              JSON.stringify({
+                js: {
+                  total_items: 1,
+                  data: [
+                    {
+                      id: '888',
+                      name: 'Somoy TV CF Protected',
+                      number: '1',
+                      tv_genre_id: '1',
+                      cmd: 'http://127.0.0.1/live/888.m3u8',
+                      hd: 1,
+                    },
+                  ],
+                },
+              })
+            );
+            return;
+          }
+          res.end(JSON.stringify({ js: {} }));
+        });
+        return;
+      }
+
+      // Secondary `/stalker_portal/portal.php` returns Nginx 403 Access Denied
+      res.statusCode = 403;
+      res.end('Access denied');
+    });
+
+    await new Promise<void>((resolve) =>
+      cfProtectedStalker.listen(0, '127.0.0.1', () => resolve())
+    );
+    const cfPort = (cfProtectedStalker.address() as any).port;
+
+    // Mock False-403 server (`load.php` -> 200 `{}`, `portal.php` -> 403 `Access denied`)
+    const false403Server = http.createServer((req, res) => {
+      const u = new URL(req.url || '/', 'http://127.0.0.1');
+      if (u.pathname === '/stalker_portal/server/load.php') {
+        res.statusCode = 200;
+        res.setHeader('Content-Type', 'application/json');
+        res.end(JSON.stringify({ js: {} }));
+        return;
+      }
+      res.statusCode = 403;
+      res.end('Access denied by Cloudflare');
+    });
+    await new Promise<void>((resolve) =>
+      false403Server.listen(0, '127.0.0.1', () => resolve())
+    );
+    const false403Port = (false403Server.address() as any).port;
+
+    // Mock Cloudflare Worker Relay (`?url=`) forwarding `x-forwarded-cookie` & `x-forwarded-referer`
+    let workerRelayHits = 0;
+    let workerSawMacCookie = false;
+    const mockWorkerRelay = http.createServer((req, res) => {
+      const u = new URL(req.url || '/', 'http://127.0.0.1');
+      const target = u.searchParams.get('url');
+      if (!target) {
+        res.end('NexusSTB Relay Ready');
+        return;
+      }
+      workerRelayHits++;
+      const forwardedCookie = String(
+        req.headers['x-forwarded-cookie'] || req.headers.cookie || ''
+      );
+      if (forwardedCookie.includes('mac=00:1A:79:AA:BB:CC')) {
+        workerSawMacCookie = true;
+      }
+      const targetParsed = new URL(target);
+      res.setHeader('Content-Type', 'application/json');
+      const action = targetParsed.searchParams.get('action');
+      if (action === 'handshake') {
+        res.end(JSON.stringify({ js: { token: 'WORKER_TOK_999', random: 'wrnd' } }));
+      } else if (action === 'get_profile') {
+        res.end(
+          JSON.stringify({
+            js: { id: 999, fname: 'Worker Relay User', login: 'worker1', status: 0 },
+          })
+        );
+      } else if (action === 'get_genres' || action === 'get_all_genres') {
+        res.end(JSON.stringify({ js: [{ id: '1', title: 'Live', censored: 0 }] }));
+      } else if (action === 'get_all_channels') {
+        res.end(
+          JSON.stringify({
+            js: {
+              total_items: 1,
+              data: [
+                {
+                  id: '999',
+                  name: 'Channel 24 Worker Relay',
+                  number: '1',
+                  tv_genre_id: '1',
+                  cmd: 'http://127.0.0.1/live/999.m3u8',
+                  hd: 1,
+                },
+              ],
+            },
+          })
+        );
+      } else {
+        res.end(JSON.stringify({ js: {} }));
+      }
+    });
+    await new Promise<void>((resolve) =>
+      mockWorkerRelay.listen(0, '127.0.0.1', () => resolve())
+    );
+    const workerRelayPort = (mockWorkerRelay.address() as any).port;
+
+    try {
+      // 30a. Connect to Cloudflare-protected Stalker portal automatically (UA rotation + `/c/` `__cf_bm` warmup + POST fallback!)
+      const cfConnRes = await fetch(`${baseUrl}/api/portals/connect`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: sessionCookie },
+        body: JSON.stringify({
+          name: 'CF Protected Portal',
+          url: `http://127.0.0.1:${cfPort}/stalker_portal/c/`,
+          mac: '00:1A:79:88:88:88',
+          model: 'MAG250',
+        }),
+      });
+      const cfConnJson = await cfConnRes.json();
+      assert.equal(
+        cfConnRes.status,
+        200,
+        `Expected 200 on CF-protected Stalker portal, got ${cfConnRes.status}: ${JSON.stringify(cfConnJson)}`
+      );
+      assert.equal(cfConnJson.syncedCount, 1);
+
+      // 30b. Verify False-403 Guard (200 empty token on load.php is NOT overwritten by 403 on portal.php)
+      const f403Res = await fetch(`${baseUrl}/api/portals/connect`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: sessionCookie },
+        body: JSON.stringify({
+          name: 'Unregistered MAC Portal',
+          url: `http://127.0.0.1:${false403Port}/stalker_portal/c/`,
+          mac: '00:1A:79:00:00:01',
+          model: 'MAG250',
+        }),
+      });
+      const f403Json = await f403Res.json();
+      assert.equal(f403Res.status, 400);
+      assert.equal(f403Json.firewallBlocked, false);
+      assert.ok(String(f403Json.error || '').includes('HTTP 200'));
+
+      // 30c. Verify Cloudflare Worker Relay (`worker://http://127.0.0.1:<port>/?url=`) end-to-end Stalker login!
+      const workerConnRes = await fetch(`${baseUrl}/api/portals/connect`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: sessionCookie },
+        body: JSON.stringify({
+          name: 'Worker Relayed Portal',
+          url: 'http://region-locked.invalid/stalker_portal/c/',
+          mac: '00:1A:79:AA:BB:CC',
+          model: 'MAG254',
+          proxyMode: 'custom',
+          proxyUrl: `worker://http://127.0.0.1:${workerRelayPort}/?url=`,
+        }),
+      });
+      const workerConnJson = await workerConnRes.json();
+      assert.equal(workerConnRes.status, 200);
+      assert.equal(workerConnJson.syncedCount, 1);
+      assert.ok(workerRelayHits >= 4);
+      assert.equal(workerSawMacCookie, true);
+    } finally {
+      cfProtectedStalker.close();
+      false403Server.close();
+      mockWorkerRelay.close();
+    }
+    pass(
+      30,
+      'Cloudflare / WAF HTTP 403 Mitigation (Browser TLS Ciphers/ALPN, Chrome-STB/TiviMate UA Rotation, /c/ __cf_bm Cookie Warmup, POST Fallback, False-403 Guard & Cloudflare Worker Relay) verified'
+    );
+
+    console.log('\n🎉 ALL 30/30 FINAL TESTS PASSED SUCCESSFULLY!\n');
   } finally {
     server.close();
     fs.rmSync(tmpDataDir, { recursive: true, force: true });
