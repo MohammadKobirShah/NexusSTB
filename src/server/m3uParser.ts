@@ -6,6 +6,7 @@ import {
   normalizeManifestType,
   parseHeaderQueryPairs,
   splitKodiPipeUrl,
+  unwrapMarkdownUrl,
 } from './drmHelper.js';
 
 interface PendingDrmAccum {
@@ -16,7 +17,7 @@ interface PendingDrmAccum {
 }
 
 function resolveAgainstPlaylistBase(rawRef: string, baseUrl?: string): string {
-  const trimmed = rawRef.trim();
+  const trimmed = unwrapMarkdownUrl(rawRef);
   if (!trimmed) return '';
   if (/^https?:\/\//i.test(trimmed)) return trimmed;
   if (baseUrl && /^https?:\/\//i.test(baseUrl)) {
@@ -179,8 +180,9 @@ export function parseM3uPlaylist(content: string, baseUrl?: string): ChannelItem
       continue;
     }
 
-    // 5. Stream URL line (supports absolute http(s) AND relative paths when baseUrl is known, plus |Headers)
-    const { url: rawUrlPart, headers: pipeHeaders } = splitKodiPipeUrl(line);
+    // 5. Stream URL line (supports Markdown-wrapped URLs, absolute http(s), relative paths, and |Headers)
+    const cleanedStreamLine = unwrapMarkdownUrl(line);
+    const { url: rawUrlPart, headers: pipeHeaders } = splitKodiPipeUrl(cleanedStreamLine);
     const resolvedStreamUrl = resolveAgainstPlaylistBase(rawUrlPart, baseUrl);
 
     if (/^https?:\/\//i.test(resolvedStreamUrl)) {

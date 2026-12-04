@@ -54,6 +54,19 @@ export interface PlayerTelemetry {
   drmLabel?: string | null;
 }
 
+// Session-level memory of upstream hosts (e.g. home-LAN `tv.home.*` or ISP-locked servers)
+// where server proxy returned 502/unreachable and direct browser HTTPS succeeded.
+const directPreferredHosts = new Set<string>();
+
+function extractUrlHost(rawUrl?: string): string {
+  if (!rawUrl) return '';
+  try {
+    return new URL(rawUrl).host.toLowerCase();
+  } catch {
+    return '';
+  }
+}
+
 interface VideoPlayerProps {
   portalId: string;
   channel: ChannelItem | null;
@@ -492,7 +505,24 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                 }
               }
 
+              const canFallbackDirect =
+                allowDirectFallback &&
+                Boolean(info.directStreamUrl) &&
+                info.directStreamUrl !== urlToPlay &&
+                (info.isDirectHttps || window.location.protocol === 'http:');
+
+              const directHost = extractUrlHost(info.directStreamUrl);
+
               sp.configure({
+                manifest: {
+                  retryParameters: {
+                    maxAttempts: canFallbackDirect ? 1 : 3,
+                    baseDelay: 250,
+                    backoffFactor: 1.5,
+                    fuzzFactor: 0.2,
+                    timeout: canFallbackDirect ? 8500 : 15000,
+                  },
+                },
                 streaming: {
                   bufferingGoal: 14,
                   rebufferingGoal: 1.5,
@@ -502,11 +532,11 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                   stallThreshold: 1.5,
                   stallSkip: 0.25,
                   retryParameters: {
-                    maxAttempts: 4,
+                    maxAttempts: canFallbackDirect ? 2 : 4,
                     baseDelay: 350,
                     backoffFactor: 1.5,
                     fuzzFactor: 0.3,
-                    timeout: 15000,
+                    timeout: 12000,
                   },
                 },
                 abr: {
@@ -516,11 +546,11 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                   defaultAudioRobustnessForWidevine: 'SW_SECURE_CRYPTO',
                   defaultVideoRobustnessForWidevine: 'SW_SECURE_CRYPTO',
                   retryParameters: {
-                    maxAttempts: 3,
-                    baseDelay: 350,
+                    maxAttempts: canFallbackDirect ? 1 : 3,
+                    baseDelay: 300,
                     backoffFactor: 1.5,
                     fuzzFactor: 0.2,
-                    timeout: 15000,
+                    timeout: 12000,
                   },
                   ...(clearKeysMap ? { clearKeys: clearKeysMap } : {}),
                   ...(Object.keys(drmServers).length > 0 ? { servers: drmServers } : {}),
@@ -545,12 +575,6 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                 }
               });
 
-              const canFallbackDirect =
-                allowDirectFallback &&
-                Boolean(info.directStreamUrl) &&
-                info.directStreamUrl !== urlToPlay &&
-                (info.isDirectHttps || window.location.protocol === 'http:');
-
               const formatDrmError = (code?: number, msg?: string) => {
                 if (code === 6001) {
                   return window.self !== window.top
@@ -568,6 +592,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                 const detail = (evt as CustomEvent).detail;
                 if (detail?.severity === 2) {
                   if (canFallbackDirect && detail?.code !== 6001) {
+                    if (directHost) directPreferredHosts.add(directHost);
                     sp.destroy().catch(() => {});
                     shakaRef.current = null;
                     tryPlayUrl(
@@ -938,12 +963,19 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       };
 
       const pageIsHttps = window.location.protocol === 'https:';
+      const upstreamHost = extractUrlHost(info.directStreamUrl);
+      const preferDirectForLanHost =
+        Boolean(upstreamHost && directPreferredHosts.has(upstreamHost)) &&
+        !info.requiresHeaderProxy &&
+        (info.isDirectHttps || !pageIsHttps);
+
       const mustTryProxyFirst =
-        info.proxyEnabled ||
-        info.streamKind === 'dash' ||
-        Boolean(activeDrm) ||
-        Boolean(info.requiresHeaderProxy) ||
-        (pageIsHttps && !info.isDirectHttps);
+        !preferDirectForLanHost &&
+        (info.proxyEnabled ||
+          info.streamKind === 'dash' ||
+          Boolean(activeDrm) ||
+          Boolean(info.requiresHeaderProxy) ||
+          (pageIsHttps && !info.isDirectHttps));
 
       if (mustTryProxyFirst) {
         tryPlayUrl(
