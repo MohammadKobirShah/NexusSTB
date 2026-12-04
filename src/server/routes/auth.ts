@@ -31,7 +31,7 @@ import {
   validateProxyUrl,
   type OutboundProxyScope,
 } from '../proxyAgent.js';
-import { StalkerClient } from '../stalkerClient.js';
+import { StalkerClient, resolveStalkerUserAgent } from '../stalkerClient.js';
 import { asyncHandler } from '../asyncHandler.js';
 import type { SupportedPriorityLang } from '../contentClassifier.js';
 import {
@@ -399,7 +399,8 @@ export function createAuthRouter(): Router {
             targetPortal.server_url,
             targetPortal.portal_base,
             targetPortal.random,
-            resolveEffectiveProxyUrl(targetPortal, 'portal')
+            resolveEffectiveProxyUrl(targetPortal, 'portal'),
+            targetPortal.uaProfile || 'mag'
           );
           if (await client.ensureToken()) {
             const freshProfile = await client.getProfile();
@@ -471,7 +472,8 @@ export function createAuthRouter(): Router {
               p.server_url,
               p.portal_base,
               p.random,
-              resolveEffectiveProxyUrl(p, 'portal')
+              resolveEffectiveProxyUrl(p, 'portal'),
+              p.uaProfile || 'mag'
             );
             const updatedChannels = await client.syncMissingAdultChannels(store.channels);
             saveChannelsForPortal(p.id, updatedChannels, store.fetched_at, true);
@@ -635,16 +637,43 @@ export function createAuthRouter(): Router {
       const startedAt = Date.now();
 
       if (customTarget) {
-        const probe = await httpFetchBuffer(customTarget, {
-          headers: { 'User-Agent': MAG_USER_AGENT },
+        let probe = await httpFetchBuffer(customTarget, {
+          headers: {
+            'User-Agent': MAG_USER_AGENT,
+            'Accept-Language': 'en-US,en;q=0.9',
+          },
           timeoutMs: 12_000,
           proxyUrl: check.normalized,
         });
+        if (probe.statusCode === 403 || probe.statusCode === 503) {
+          const retryProbe = await httpFetchBuffer(customTarget, {
+            headers: {
+              'User-Agent': resolveStalkerUserAgent('chrome-stb'),
+              'Accept-Language': 'en-US,en;q=0.9',
+            },
+            timeoutMs: 10_000,
+            proxyUrl: check.normalized,
+          });
+          if (retryProbe.statusCode > 0 && retryProbe.statusCode !== 407) {
+            probe = retryProbe;
+          }
+        }
         const latencyMs = Date.now() - startedAt;
         if (probe.statusCode === 0 || probe.statusCode === 407) {
           res.status(400).json({
             success: false,
             error: probe.error || `Proxy connection failed (HTTP ${probe.statusCode}).`,
+          });
+          return;
+        }
+        if (
+          probe.statusCode === 403 &&
+          /cloudflare|cf-ray|access denied/i.test(probe.body || '')
+        ) {
+          res.status(400).json({
+            success: false,
+            error:
+              'Proxy connected, but this proxy IP is ALSO blocked by the portal firewall / Cloudflare (HTTP 403). Use a Residential Proxy in the portal’s country or a Cloudflare Worker Relay.',
           });
           return;
         }

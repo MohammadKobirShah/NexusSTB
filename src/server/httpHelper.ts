@@ -3,6 +3,7 @@ import https from 'node:https';
 import zlib from 'node:zlib';
 import { URL } from 'node:url';
 import {
+  BROWSER_TLS_CIPHERS,
   buildProxyAuthHeader,
   buildRelayTargetUrl,
   createProxyTunnelAgent,
@@ -35,6 +36,10 @@ const insecureHttpsAgent = new https.Agent({
   maxSockets: 128,
   maxFreeSockets: 32,
   scheduling: 'lifo',
+  ALPNProtocols: ['http/1.1'],
+  ciphers: BROWSER_TLS_CIPHERS,
+  ecdhCurve: 'X25519:P-256:P-384',
+  minVersion: 'TLSv1.2',
   rejectUnauthorized: false,
 });
 
@@ -190,8 +195,16 @@ function createOutboundRequest(
       const isRelayHttps = relayUrl.protocol === 'https:';
       const relayLib = isRelayHttps ? https : http;
       const relayHeaders: Record<string, string> = { ...reqHeaders };
+      delete relayHeaders.Host;
+      delete relayHeaders.host;
       if (relayHeaders.Referer) {
         relayHeaders['X-Forwarded-Referer'] = relayHeaders.Referer;
+      }
+      if (relayHeaders.Cookie) {
+        relayHeaders['X-Forwarded-Cookie'] = relayHeaders.Cookie;
+      }
+      if (relayHeaders['User-Agent']) {
+        relayHeaders['X-Forwarded-User-Agent'] = relayHeaders['User-Agent'];
       }
       const req = relayLib.request(
         relayUrl,

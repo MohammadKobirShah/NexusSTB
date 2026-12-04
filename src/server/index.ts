@@ -124,7 +124,8 @@ export async function createApp() {
         portal.server_url,
         portal.portal_base,
         portal.random,
-        resolveEffectiveProxyUrl(portal, 'portal')
+        resolveEffectiveProxyUrl(portal, 'portal'),
+        portal.uaProfile || 'mag'
       );
       const channels = await client.getChannels();
       if (channels.length === 0) {

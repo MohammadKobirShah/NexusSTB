@@ -44,6 +44,30 @@ const STB_MODELS = [
   'MAG524',
 ];
 
+const CLOUDFLARE_WORKER_RELAY_SCRIPT = `export default {
+  async fetch(request) {
+    const u = new URL(request.url);
+    const target = u.searchParams.get("url");
+    if (!target) return new Response("NexusSTB Relay Ready", { status: 200 });
+    const h = new Headers();
+    for (const [k, v] of request.headers.entries()) {
+      if (!/^(host|cf-|x-forwarded-|cdn-loop)/i.test(k)) h.set(k, v);
+    }
+    const cookie = request.headers.get("x-forwarded-cookie") || request.headers.get("cookie");
+    const referer = request.headers.get("x-forwarded-referer") || request.headers.get("referer");
+    const ua = request.headers.get("x-forwarded-user-agent") || request.headers.get("user-agent");
+    if (cookie) h.set("Cookie", cookie);
+    if (referer) h.set("Referer", referer);
+    if (ua) h.set("User-Agent", ua);
+    return fetch(target, {
+      method: request.method,
+      headers: h,
+      body: request.method !== "GET" && request.method !== "HEAD" ? request.body : undefined,
+      redirect: "follow",
+    });
+  },
+};`;
+
 interface PortalManagerProps {
   portalsState: PortalsState;
   activePortal: PortalConfig | null;
@@ -158,6 +182,9 @@ export const PortalManager: React.FC<PortalManagerProps> = ({
   const [proxyUrl, setProxyUrl] = useState('');
   const [testingProxy, setTestingProxy] = useState(false);
   const [proxyTestInfo, setProxyTestInfo] = useState<ProxyTestResult | null>(null);
+  const [firewallBlockError, setFirewallBlockError] = useState<string | null>(null);
+  const [showWorkerHelper, setShowWorkerHelper] = useState(false);
+  const [copiedWorkerCode, setCopiedWorkerCode] = useState(false);
   const [computedPreview, setComputedPreview] = useState<ComputedDeviceInfo | null>(null);
 
   const applySmartBlockIfPresent = (rawText: string): boolean => {
@@ -257,6 +284,8 @@ export const PortalManager: React.FC<PortalManagerProps> = ({
     setProxyMode('inherit');
     setProxyUrl('');
     setProxyTestInfo(null);
+    setFirewallBlockError(null);
+    setShowWorkerHelper(false);
   };
 
   const handleTestPortalProxy = async () => {
@@ -309,7 +338,15 @@ export const PortalManager: React.FC<PortalManagerProps> = ({
       }
     }
 
+    const effectiveProxyMode: PortalProxyMode =
+      proxyMode === 'direct'
+        ? 'direct'
+        : proxyUrl.trim()
+          ? 'custom'
+          : proxyMode;
+
     setConnecting(true);
+    setFirewallBlockError(null);
     try {
       const res = await api.connectPortal({
         id: editingId || undefined,
@@ -321,8 +358,8 @@ export const PortalManager: React.FC<PortalManagerProps> = ({
         signature: cleanDeviceInput(signature),
         device_id: cleanDeviceInput(deviceId),
         device_id2: cleanDeviceInput(deviceId2),
-        proxyMode,
-        proxyUrl: proxyMode === 'custom' ? proxyUrl.trim() : '',
+        proxyMode: effectiveProxyMode,
+        proxyUrl: effectiveProxyMode === 'custom' ? proxyUrl.trim() : '',
       });
       onStateUpdated(res.state, res.syncedCount > 0);
       resetForm();
@@ -335,7 +372,14 @@ export const PortalManager: React.FC<PortalManagerProps> = ({
         );
       }
     } catch (err) {
-      showToast('error', (err as Error).message || 'Stalker handshake failed');
+      const errMsg = (err as Error).message || 'Stalker handshake failed';
+      if (/403|cloudflare|firewall|region/i.test(errMsg)) {
+        setFirewallBlockError(errMsg);
+        if (proxyMode === 'inherit' && !user?.outboundProxy?.enabled) {
+          setProxyMode('custom');
+        }
+      }
+      showToast('error', errMsg);
     } finally {
       setConnecting(false);
     }
@@ -883,6 +927,34 @@ export const PortalManager: React.FC<PortalManagerProps> = ({
                   </div>
                 </div>
 
+                {firewallBlockError && (
+                  <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-500/35 space-y-2 text-xs">
+                    <div className="flex items-start gap-2 text-amber-200">
+                      <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                      <div className="space-y-1">
+                        <div className="font-bold text-amber-200">
+                          Cloudflare / Region-Lock Blocked Server IP (HTTP 403)
+                        </div>
+                        <p className="text-[11px] text-amber-100/85 leading-relaxed">
+                          This portal blocks cloud datacenter IPs (AWS / GCP / Render). Paste a{' '}
+                          <span className="font-mono text-white">SOCKS5 / HTTP Residential Proxy</span>{' '}
+                          below, <span className="font-bold text-white">OR</span> deploy a{' '}
+                          <button
+                            type="button"
+                            onClick={() => setShowWorkerHelper((v) => !v)}
+                            className="underline text-sky-300 hover:text-sky-200 font-semibold cursor-pointer"
+                          >
+                            100% Free Cloudflare Worker Relay
+                          </button>{' '}
+                          in 20 seconds and paste its{' '}
+                          <span className="font-mono text-purple-200">https://...workers.dev/?url=</span>{' '}
+                          link below!
+                        </p>
+                      </div>
+                    </div>
+                  </div>
+                )}
+
                 {proxyMode === 'custom' && (
                   <div className="space-y-2">
                     <div className="flex flex-col sm:flex-row gap-2">
@@ -893,7 +965,7 @@ export const PortalManager: React.FC<PortalManagerProps> = ({
                           setProxyUrl(e.target.value);
                           setProxyTestInfo(null);
                         }}
-                        placeholder="socks5://user:pass@ip:port, http://user:pass@ip:port, or ip:port:user:pass"
+                        placeholder="socks5://user:pass@ip:port, ip:port:user:pass, or https://my-relay.workers.dev/?url="
                         className="flex-1 bg-slate-950 border border-slate-700/80 focus:border-purple-500 rounded-xl px-3 py-2 text-xs font-mono text-purple-200 placeholder:text-slate-600 outline-none"
                       />
                       <button
@@ -906,9 +978,65 @@ export const PortalManager: React.FC<PortalManagerProps> = ({
                         <span>{testingProxy ? 'Testing...' : 'Test Proxy'}</span>
                       </button>
                     </div>
-                    <p className="text-[11px] text-slate-400">
-                      Bypasses cloud datacenter / ISP blocks on Stalker handshake, profile auth, channel sync &amp; stream tokens.
-                    </p>
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
+                      <span>
+                        Supports <span className="font-mono text-slate-300">SOCKS5</span>,{' '}
+                        <span className="font-mono text-slate-300">HTTP/HTTPS</span>,{' '}
+                        <span className="font-mono text-slate-300">ip:port:user:pass</span> &amp;{' '}
+                        <span className="font-mono text-slate-300">Cloudflare Worker</span>.
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setShowWorkerHelper((v) => !v)}
+                        className="text-sky-400 hover:text-sky-300 font-semibold cursor-pointer"
+                      >
+                        {showWorkerHelper
+                          ? 'Hide Free Worker Script'
+                          : 'Need a Free Proxy? Copy Cloudflare Worker Script'}
+                      </button>
+                    </div>
+
+                    {showWorkerHelper && (
+                      <div className="p-3 rounded-xl bg-slate-900/95 border border-sky-500/30 space-y-2 text-[11px]">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-semibold text-sky-300">
+                            Free Cloudflare Worker Stalker Relay (dash.cloudflare.com → Workers → Create)
+                          </span>
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              await navigator.clipboard.writeText(CLOUDFLARE_WORKER_RELAY_SCRIPT);
+                              setCopiedWorkerCode(true);
+                              setTimeout(() => setCopiedWorkerCode(false), 2000);
+                              showToast('success', 'Copied Cloudflare Worker Relay script!');
+                            }}
+                            className="px-2.5 py-1 rounded-lg bg-sky-500/20 hover:bg-sky-500/30 border border-sky-400/35 text-sky-200 font-semibold flex items-center gap-1 cursor-pointer shrink-0"
+                          >
+                            {copiedWorkerCode ? (
+                              <>
+                                <Check className="w-3 h-3 text-emerald-400" />
+                                <span>Copied!</span>
+                              </>
+                            ) : (
+                              <>
+                                <Copy className="w-3 h-3" />
+                                <span>Copy Worker Code</span>
+                              </>
+                            )}
+                          </button>
+                        </div>
+                        <pre className="p-2.5 rounded-lg bg-slate-950 border border-slate-800 text-[10px] font-mono text-slate-300 overflow-x-auto max-h-36">
+                          {CLOUDFLARE_WORKER_RELAY_SCRIPT}
+                        </pre>
+                        <p className="text-slate-400">
+                          Deploy the Worker, then paste{' '}
+                          <span className="font-mono text-purple-300">
+                            https://your-worker.your-subdomain.workers.dev/?url=
+                          </span>{' '}
+                          into the Custom Proxy box above and click <strong>Connect &amp; Fetch Playlist</strong>.
+                        </p>
+                      </div>
+                    )}
                   </div>
                 )}
 

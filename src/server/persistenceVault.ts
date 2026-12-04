@@ -212,7 +212,8 @@ export async function ensurePortalChannelsLoaded(
         portal.server_url,
         portal.portal_base,
         portal.random,
-        effectivePortalProxy
+        effectivePortalProxy,
+        portal.uaProfile || 'mag'
       );
       const channels = await client.getChannels();
       if (channels.length === 0) return existing;

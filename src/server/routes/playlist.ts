@@ -97,7 +97,8 @@ async function resolveChannelStreamUrl(
     portal.server_url,
     portal.portal_base,
     portal.random,
-    resolveEffectiveProxyUrl(portal, 'portal')
+    resolveEffectiveProxyUrl(portal, 'portal'),
+    portal.uaProfile || 'mag'
   );
 
   let rawStreamUrl = await client.createLink(channel.cmd);
