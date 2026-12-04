@@ -9,6 +9,7 @@ import type {
   UserState,
 } from './types';
 import { loadBestStoredVault, wasExplicitlyLoggedOut } from './vaultStorage';
+import { getLocalTimezoneInfo } from './timezone';
 
 class ApiError extends Error {
   status: number;
@@ -336,10 +337,12 @@ export const api = {
   getChannels: (portalId: string) =>
     requestJson<ChannelStore>(`/api/portals/${encodeURIComponent(portalId)}/channels`),
 
-  getEpg: (portalId: string, channelId: string) =>
-    requestJson<{ epg: EpgEntry[] }>(
-      `/api/portals/${encodeURIComponent(portalId)}/epg/${encodeURIComponent(channelId)}`
-    ),
+  getEpg: (portalId: string, channelId: string) => {
+    const tz = getLocalTimezoneInfo().timeZone;
+    return requestJson<{ epg: EpgEntry[]; timeZone?: string }>(
+      `/api/portals/${encodeURIComponent(portalId)}/epg/${encodeURIComponent(channelId)}?tz=${encodeURIComponent(tz)}`
+    );
+  },
 
   resolveStream: (portalId: string, channelId: string, bypassCache = false) =>
     fetchResolvedStreamCached(portalId, channelId, bypassCache),

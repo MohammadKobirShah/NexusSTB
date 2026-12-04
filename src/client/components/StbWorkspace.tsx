@@ -29,6 +29,7 @@ import type {
 } from '../types';
 import { VideoPlayer, type PlayerTelemetry } from './VideoPlayer';
 import { TvGuideOverlay } from './TvGuideOverlay';
+import { formatEpgRangeLocal, getLocalTimezoneInfo } from '../timezone';
 
 const ASPECT_MODES: AspectRatioMode[] = ['contain', 'fill', 'cover', '4:3'];
 
@@ -426,6 +427,37 @@ export const StbWorkspace: React.FC<StbWorkspaceProps> = ({
         return;
       }
 
+      // Smart TV D-Pad horizontal navigation across Player OSD Control Bar buttons
+      const isOsdButtonFocused = target?.dataset?.osdControl === '1';
+      if (isOsdButtonFocused) {
+        if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+          const allBtns = Array.from(
+            document.querySelectorAll<HTMLButtonElement>('button[data-osd-control="1"]')
+          ).filter((b) => b.offsetParent !== null);
+          const curIdx = allBtns.indexOf(target as HTMLButtonElement);
+          if (curIdx >= 0 && allBtns.length > 1) {
+            e.preventDefault();
+            const nextIdx =
+              e.key === 'ArrowRight'
+                ? (curIdx + 1) % allBtns.length
+                : (curIdx - 1 + allBtns.length) % allBtns.length;
+            allBtns[nextIdx]?.focus();
+            window.dispatchEvent(new CustomEvent('nexus-keep-osd'));
+            return;
+          }
+        }
+        if (e.key === 'Enter' || e.key === ' ') {
+          // Let native button click fire on the focused OSD control!
+          window.dispatchEvent(new CustomEvent('nexus-keep-osd'));
+          return;
+        }
+        if (e.key === 'Escape' || e.key === 'BrowserBack' || e.key === 'GoBack') {
+          e.preventDefault();
+          (target as HTMLElement).blur();
+          return;
+        }
+      }
+
       if (e.key >= '0' && e.key <= '9') {
         e.preventDefault();
         pushDigit(Number(e.key));
@@ -452,15 +484,28 @@ export const StbWorkspace: React.FC<StbWorkspaceProps> = ({
       }
 
       switch (e.key) {
+        case ' ':
+        case 'k':
+        case 'K':
+        case 'MediaPlayPause':
+        case 'MediaPlay':
+        case 'MediaPause':
+          if (target?.tagName !== 'BUTTON' && target?.tagName !== 'A') {
+            e.preventDefault();
+            window.dispatchEvent(new CustomEvent('nexus-toggle-play'));
+          }
+          break;
         case 'ArrowUp':
         case 'PageUp':
         case 'ChannelUp':
+        case 'MediaTrackPrevious':
           e.preventDefault();
           stepChannel(-1);
           break;
         case 'ArrowDown':
         case 'PageDown':
         case 'ChannelDown':
+        case 'MediaTrackNext':
           e.preventDefault();
           stepChannel(1);
           break;
@@ -480,6 +525,7 @@ export const StbWorkspace: React.FC<StbWorkspaceProps> = ({
           break;
         case 'g':
         case 'G':
+        case 'ColorF3Blue':
           e.preventDefault();
           if (!isTvMode && !document.fullscreenElement) {
             setIsTvMode(true);
@@ -500,6 +546,7 @@ export const StbWorkspace: React.FC<StbWorkspaceProps> = ({
           break;
         case 'a':
         case 'A':
+        case 'ColorF1Green':
           e.preventDefault();
           cycleAspectRatio();
           break;
@@ -522,6 +569,7 @@ export const StbWorkspace: React.FC<StbWorkspaceProps> = ({
           break;
         case 's':
         case 'S':
+        case 'ColorF2Yellow':
           if (activeChannel) {
             e.preventDefault();
             onToggleFavorite(activeChannel.id);
@@ -532,9 +580,16 @@ export const StbWorkspace: React.FC<StbWorkspaceProps> = ({
         case 'Info':
           e.preventDefault();
           setOsdTrigger((n) => n + 1);
+          window.setTimeout(() => {
+            const firstBtn = document.querySelector<HTMLButtonElement>(
+              'button[data-osd-primary="1"]'
+            );
+            firstBtn?.focus();
+          }, 40);
           break;
         case 'r':
         case 'R':
+        case 'ColorF0Red':
           if (!e.ctrlKey && !e.metaKey) {
             e.preventDefault();
             setReloadTrigger((n) => n + 1);
@@ -786,7 +841,7 @@ export const StbWorkspace: React.FC<StbWorkspaceProps> = ({
                   }`}
                 >
                   <CalendarClock className="w-3.5 h-3.5" />
-                  <span>Live EPG</span>
+                  <span>Live EPG ({getLocalTimezoneInfo().offsetLabel})</span>
                 </button>
 
                 <button
@@ -873,7 +928,7 @@ export const StbWorkspace: React.FC<StbWorkspaceProps> = ({
                       >
                         <div className="flex items-center justify-between gap-2 mb-0.5">
                           <span className="text-[10px] font-mono text-sky-400 font-semibold">
-                            {prog.time} {prog.timeTo ? `– ${prog.timeTo}` : ''}
+                            {formatEpgRangeLocal(prog)}
                           </span>
                           {idx === 0 && (
                             <span className="text-[9px] font-bold uppercase px-1.5 py-0.2 rounded bg-emerald-500/20 text-emerald-300">

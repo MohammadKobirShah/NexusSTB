@@ -438,7 +438,7 @@ export function createPortalsRouter(): Router {
     })
   );
 
-  // Get Short EPG for Channel
+  // Get Short EPG for Channel (supports ?tz=Asia/Dhaka to localize time/timeTo to user's timezone)
   router.get(
     '/:portalId/epg/:channelId',
     asyncHandler(async (req, res) => {
@@ -448,11 +448,43 @@ export function createPortalsRouter(): Router {
         return;
       }
 
+      const rawTz = String(req.query.tz || req.headers['x-client-timezone'] || '').trim();
+      let validTz: string | null = null;
+      if (rawTz && rawTz.length <= 64 && /^[A-Za-z0-9_+-]+(?:\/[A-Za-z0-9_+-]+)*$/.test(rawTz)) {
+        try {
+          new Intl.DateTimeFormat('en-US', { timeZone: rawTz });
+          validTz = rawTz;
+        } catch {
+          validTz = null;
+        }
+      }
+
+      const localizeEpgEntries = (items: EpgEntry[]): EpgEntry[] => {
+        if (!validTz) return items;
+        const fmt = new Intl.DateTimeFormat('en-US', {
+          timeZone: validTz,
+          hour: 'numeric',
+          minute: '2-digit',
+          hour12: true,
+        });
+        return items.map((entry) => ({
+          ...entry,
+          time:
+            entry.startTimestamp > 0
+              ? fmt.format(new Date(entry.startTimestamp * 1000))
+              : entry.time,
+          timeTo:
+            entry.stopTimestamp > 0
+              ? fmt.format(new Date(entry.stopTimestamp * 1000))
+              : entry.timeTo,
+        }));
+      };
+
       const channelId = String(req.params.channelId || '');
       const cacheKey = `${portal.id}:${channelId}`;
       const cached = epgCache.get(cacheKey);
       if (cached && cached.expiresAt > Date.now()) {
-        res.json({ epg: cached.data });
+        res.json({ epg: localizeEpgEntries(cached.data), timeZone: validTz || 'UTC' });
         return;
       }
 
@@ -472,7 +504,7 @@ export function createPortalsRouter(): Router {
       }
 
       epgCache.set(cacheKey, { expiresAt: Date.now() + 60_000, data: epg });
-      res.json({ epg });
+      res.json({ epg: localizeEpgEntries(epg), timeZone: validTz || 'UTC' });
     })
   );
 

@@ -27,9 +27,18 @@ import {
   X,
   ArrowUpRight,
   KeyRound,
+  Lock,
+  Unlock,
+  Clock,
 } from 'lucide-react';
 import type shaka from 'shaka-player';
 import { api } from '../api';
+import {
+  formatEpgRangeLocal,
+  formatEpgStartLocal,
+  formatLocalClock,
+  getLocalTimezoneInfo,
+} from '../timezone';
 import {
   hasBrowserUserActivation,
   primeVideoForUnmutedAutoplay,
@@ -184,6 +193,9 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   const [audioTracks, setAudioTracks] = useState<Array<{ index: number; label: string }>>([]);
   const [selectedAudioTrack, setSelectedAudioTrack] = useState<number>(0);
   const [showAudioMenu, setShowAudioMenu] = useState(false);
+  const [showMobileVol, setShowMobileVol] = useState(false);
+  const [isScreenLocked, setIsScreenLocked] = useState(false);
+  const [localClock, setLocalClock] = useState(() => formatLocalClock(new Date()));
   const [volumeHud, setVolumeHud] = useState<number | null>(null);
   const [telemetry, setTelemetry] = useState<PlayerTelemetry>({
     engine: 'Idle',
@@ -192,13 +204,18 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     streamUrl: '',
     status: 'paused',
   });
+  const tzInfo = getLocalTimezoneInfo();
 
   const osdTimerRef = useRef<number | null>(null);
   const volHudTimerRef = useRef<number | null>(null);
-  const touchStartRef = useRef<{ x: number; y: number; t: number } | null>(null);
+  const touchStartRef = useRef<{ x: number; y: number; t: number; startVol: number } | null>(
+    null
+  );
+  const menuOpenRef = useRef<boolean>(false);
   const volumeRef = useRef<number>(volume);
   const isMutedRef = useRef<boolean>(isMuted);
 
+  menuOpenRef.current = showQualityMenu || showAudioMenu || showMobileVol;
   volumeRef.current = volume;
   isMutedRef.current = isMuted;
   syncAudioPreferences(volume, isMuted);
@@ -208,12 +225,50 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     if (osdTimerRef.current) {
       window.clearTimeout(osdTimerRef.current);
     }
+    const isCoarsePointer =
+      typeof window !== 'undefined' && window.matchMedia?.('(pointer: coarse)').matches;
+    const hideDelay = isCoarsePointer || isTvMode ? 5200 : 3800;
     osdTimerRef.current = window.setTimeout(() => {
+      if (menuOpenRef.current) return;
       setShowOsd(false);
-      setShowQualityMenu(false);
-      setShowAudioMenu(false);
-    }, 4200);
+    }, hideDelay);
+  }, [isTvMode]);
+
+  // Keep live local clock ticking for Smart TV / Fullscreen OSD & EPG progress bar
+  useEffect(() => {
+    const id = window.setInterval(() => {
+      setLocalClock(formatLocalClock(new Date()));
+    }, 10_000);
+    return () => window.clearInterval(id);
   }, []);
+
+  // Re-arm OSD auto-hide once menus close
+  useEffect(() => {
+    if (!showQualityMenu && !showAudioMenu && !showMobileVol && showOsd) {
+      revealOsd();
+    }
+  }, [showQualityMenu, showAudioMenu, showMobileVol, showOsd, revealOsd]);
+
+  // Support global keyboard/remote Play-Pause & Smart TV OSD D-Pad keep-alive
+  useEffect(() => {
+    const onTogglePlayEvt = () => {
+      const vid = videoRef.current;
+      if (!vid || studioFallbackActive) return;
+      if (vid.paused) {
+        vid.play().catch(() => {});
+      } else {
+        vid.pause();
+      }
+      revealOsd();
+    };
+    const onKeepOsdEvt = () => revealOsd();
+    window.addEventListener('nexus-toggle-play', onTogglePlayEvt);
+    window.addEventListener('nexus-keep-osd', onKeepOsdEvt);
+    return () => {
+      window.removeEventListener('nexus-toggle-play', onTogglePlayEvt);
+      window.removeEventListener('nexus-keep-osd', onKeepOsdEvt);
+    };
+  }, [studioFallbackActive, revealOsd]);
 
   const flashVolumeHud = useCallback((pct: number) => {
     setVolumeHud(pct);
@@ -1146,10 +1201,14 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       ctx.font = 'bold 22px system-ui, sans-serif';
       ctx.fillText(channel?.name || 'NEXUS TEST SIGNAL', w / 2, h / 2 + 2);
 
-      const utcClock = new Date().toISOString().replace('T', ' ').slice(0, 19) + ' UTC';
+      const localTimeStr = formatLocalClock(new Date(), true);
       ctx.fillStyle = '#94a3b8';
       ctx.font = '14px monospace';
-      ctx.fillText(`LIVE TIMECODE: ${utcClock}  •  1080p60`, w / 2, h / 2 + 40);
+      ctx.fillText(
+        `LOCAL TIME: ${localTimeStr} (${tzInfo.timeZone} • ${tzInfo.offsetLabel})  •  1080p60`,
+        w / 2,
+        h / 2 + 40
+      );
 
       animId = window.requestAnimationFrame(render);
     };
@@ -1207,10 +1266,21 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     const target = fullscreenContainerRef.current;
     if (!target) return;
     try {
+      const orient = (window.screen as Screen & {
+        orientation?: {
+          lock?: (mode: string) => Promise<void>;
+          unlock?: () => void;
+        };
+      })?.orientation;
+
       if (document.fullscreenElement) {
+        orient?.unlock?.();
         await document.exitFullscreen();
       } else {
         await target.requestFullscreen();
+        if (window.matchMedia?.('(pointer: coarse)').matches) {
+          orient?.lock?.('landscape').catch(() => {});
+        }
       }
     } catch {
       // ignore
@@ -1219,7 +1289,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
 
   // PC Mouse Wheel Volume Adjust
   const handleWheel = (e: React.WheelEvent) => {
-    if (miniMode || isGuideOverlayOpen) return;
+    if (miniMode || isGuideOverlayOpen || isScreenLocked) return;
     e.preventDefault();
     const delta = e.deltaY < 0 ? 0.05 : -0.05;
     const next = Math.max(0, Math.min(1, Number((volume + delta).toFixed(2))));
@@ -1227,18 +1297,46 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     onVolumeChange(next);
   };
 
-  // Mobile Touch Swipe Left/Right to Zap Channels + Tap to Toggle OSD
+  // Mobile Touch Gestures: Horizontal Swipe = Zap Channels, Right-Side Vertical Drag in Fullscreen = Volume
   const handleTouchStart = (e: React.TouchEvent) => {
     if (e.touches.length !== 1) return;
     touchStartRef.current = {
       x: e.touches[0].clientX,
       y: e.touches[0].clientY,
       t: Date.now(),
+      startVol: volume,
     };
+  };
+
+  const handleTouchMove = (e: React.TouchEvent) => {
+    if (isScreenLocked || !touchStartRef.current || e.touches.length !== 1) return;
+    if (!(isFullscreen || isTvMode)) return;
+    const curX = e.touches[0].clientX;
+    const curY = e.touches[0].clientY;
+    const dx = curX - touchStartRef.current.x;
+    const dy = touchStartRef.current.y - curY; // swipe up = increase volume
+    // Right half of screen vertical gesture adjusts volume smoothly on Mobile Landscape
+    if (
+      touchStartRef.current.x > window.innerWidth * 0.52 &&
+      Math.abs(dy) > 22 &&
+      Math.abs(dx) < 35
+    ) {
+      const volDelta = dy / 220;
+      const nextVol = Math.max(
+        0,
+        Math.min(1, Number((touchStartRef.current.startVol + volDelta).toFixed(2)))
+      );
+      setAutoMutedByBrowser(false);
+      onVolumeChange(nextVol);
+    }
   };
 
   const handleTouchEnd = (e: React.TouchEvent) => {
     if (!touchStartRef.current || e.changedTouches.length !== 1) return;
+    if (isScreenLocked) {
+      touchStartRef.current = null;
+      return;
+    }
     const dx = e.changedTouches[0].clientX - touchStartRef.current.x;
     const dy = e.changedTouches[0].clientY - touchStartRef.current.y;
     const dt = Date.now() - touchStartRef.current.t;
@@ -1401,14 +1499,30 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   }
 
   const isImmersive = isFullscreen || isTvMode;
+  const remainingMins =
+    currentProgram && currentProgram.stopTimestamp > nowSec
+      ? Math.max(1, Math.ceil((currentProgram.stopTimestamp - nowSec) / 60))
+      : null;
+
+  const osdBtnFocusClass =
+    'focus-visible:ring-2 focus-visible:ring-sky-400 focus-visible:bg-sky-500/30 focus-visible:text-white focus-visible:scale-105 outline-none';
 
   return (
     <div
-      onMouseMove={revealOsd}
+      onMouseMove={() => {
+        if (!isScreenLocked) revealOsd();
+      }}
       onWheel={handleWheel}
       onTouchStart={handleTouchStart}
+      onTouchMove={handleTouchMove}
       onTouchEnd={handleTouchEnd}
       onClick={() => {
+        if (showQualityMenu || showAudioMenu || showMobileVol) {
+          setShowQualityMenu(false);
+          setShowAudioMenu(false);
+          setShowMobileVol(false);
+          return;
+        }
         if (window.matchMedia('(pointer: coarse)').matches) {
           setShowOsd((prev) => !prev);
         } else {
@@ -1417,7 +1531,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       }}
       className={`relative w-full bg-black overflow-hidden select-none group flex items-center justify-center transition-all duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] ${
         isImmersive
-          ? 'h-full w-full rounded-none'
+          ? `h-full w-full rounded-none ${!showOsd ? 'cursor-none' : ''}`
           : 'aspect-video lg:rounded-2xl nexus-cinema-stage lg:max-h-[calc(100vh-12.5rem)]'
       }`}
     >
@@ -1457,7 +1571,9 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
             }));
           }
         }}
-        onDoubleClick={handleToggleFullscreen}
+        onDoubleClick={(e) => {
+          if (!isScreenLocked) handleToggleFullscreen(e);
+        }}
         className={`bg-black transition-opacity duration-150 ease-out ${
           loading ? 'opacity-85' : 'opacity-100'
         } ${videoFitClass} ${studioFallbackActive ? 'hidden' : 'block'}`}
@@ -1493,10 +1609,10 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         </button>
       )}
 
-      {/* Top Bar Inside Immersive / Fullscreen / Smart TV Mode */}
-      {isImmersive && !isGuideOverlayOpen && (
+      {/* Mobile Touch Screen Lock Pill (prevents accidental taps/swipes while holding phone) */}
+      {isScreenLocked && (
         <div
-          className={`absolute top-0 inset-x-0 z-30 p-4 bg-gradient-to-b from-slate-950/85 to-transparent flex items-center justify-between transition-opacity duration-300 ${
+          className={`absolute top-3 right-3 sm:top-4 sm:right-4 z-30 transition-opacity duration-300 ${
             showOsd ? 'opacity-100' : 'opacity-0 pointer-events-none'
           }`}
         >
@@ -1504,30 +1620,68 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
             type="button"
             onClick={(e) => {
               e.stopPropagation();
+              setIsScreenLocked(false);
+              revealOsd();
+            }}
+            className="px-3.5 py-2 rounded-full bg-amber-500/95 hover:bg-amber-400 text-slate-950 font-bold text-xs shadow-xl flex items-center gap-1.5 cursor-pointer active:scale-95 transition"
+          >
+            <Lock className="w-3.5 h-3.5" />
+            <span>Screen Locked • Tap to Unlock</span>
+          </button>
+        </div>
+      )}
+
+      {/* Top Bar Inside Immersive / Fullscreen / Smart TV Mode (with Live User Local Timezone Clock!) */}
+      {isImmersive && !isGuideOverlayOpen && !isScreenLocked && (
+        <div
+          className={`absolute top-0 inset-x-0 z-30 p-3 sm:p-4 bg-gradient-to-b from-slate-950/90 via-slate-950/45 to-transparent flex items-center justify-between gap-2 transition-opacity duration-300 ${
+            showOsd ? 'opacity-100' : 'opacity-0 pointer-events-none'
+          }`}
+        >
+          <button
+            type="button"
+            data-osd-control="1"
+            onClick={(e) => {
+              e.stopPropagation();
               onOpenGuideOverlay();
             }}
-            className="px-4 py-2 rounded-xl bg-slate-900/90 hover:bg-sky-500 hover:text-slate-950 text-white border border-slate-700 font-bold text-xs sm:text-sm flex items-center gap-2 shadow-lg cursor-pointer transition"
+            className={`px-3.5 sm:px-4 py-2 rounded-xl bg-slate-900/90 hover:bg-sky-500 hover:text-slate-950 text-white border border-slate-700 font-bold text-xs sm:text-sm flex items-center gap-2 shadow-lg cursor-pointer transition ${osdBtnFocusClass}`}
           >
             <List className="w-4 h-4" />
             <span>Channel Guide (OK)</span>
           </button>
 
-          {isTvMode && (
-            <button
-              type="button"
-              onClick={(e) => {
-                e.stopPropagation();
-                if (document.fullscreenElement) {
-                  document.exitFullscreen().catch(() => {});
-                }
-                onExitTvMode();
-              }}
-              className="px-3.5 py-2 rounded-xl bg-slate-900/90 hover:bg-rose-500/20 text-slate-200 hover:text-rose-200 border border-slate-700 text-xs sm:text-sm font-semibold flex items-center gap-1.5 cursor-pointer transition"
+          <div className="flex items-center gap-2">
+            {/* Live User Local Timezone Clock */}
+            <div
+              title={`Local Timezone: ${tzInfo.timeZone} (${tzInfo.offsetLabel})`}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-900/90 backdrop-blur-md border border-white/12 text-xs sm:text-sm font-mono text-white shadow-lg"
             >
-              <X className="w-4 h-4" />
-              <span>Exit TV Mode</span>
-            </button>
-          )}
+              <Clock className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+              <span className="font-bold">{localClock}</span>
+              <span className="hidden sm:inline text-[11px] text-sky-300/90 px-1.5 py-0.2 rounded bg-sky-500/15 border border-sky-400/25">
+                {tzInfo.cityLabel} • {tzInfo.offsetLabel}
+              </span>
+            </div>
+
+            {isTvMode && (
+              <button
+                type="button"
+                data-osd-control="1"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  if (document.fullscreenElement) {
+                    document.exitFullscreen().catch(() => {});
+                  }
+                  onExitTvMode();
+                }}
+                className={`px-3 sm:px-3.5 py-2 rounded-xl bg-slate-900/90 hover:bg-rose-500/20 text-slate-200 hover:text-rose-200 border border-slate-700 text-xs sm:text-sm font-semibold flex items-center gap-1.5 cursor-pointer transition ${osdBtnFocusClass}`}
+              >
+                <X className="w-4 h-4" />
+                <span className="hidden xs:inline sm:inline">Exit TV</span>
+              </button>
+            )}
+          </div>
         </div>
       )}
 
@@ -1572,7 +1726,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       )}
 
       {/* Mobile / Touch Centered Quick Transport Controls when OSD is visible */}
-      {showOsd && !loading && !errorMsg && !isGuideOverlayOpen && (
+      {showOsd && !loading && !errorMsg && !isGuideOverlayOpen && !isScreenLocked && (
         <div className="md:hidden absolute inset-0 z-20 flex items-center justify-center gap-7 pointer-events-none">
           <button
             type="button"
@@ -1581,7 +1735,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
               onPrevChannel();
               revealOsd();
             }}
-            className="pointer-events-auto w-11 h-11 rounded-full bg-slate-950/75 backdrop-blur-md border border-white/15 text-white flex items-center justify-center active:scale-90 transition"
+            className="pointer-events-auto w-11 h-11 rounded-full bg-slate-950/80 backdrop-blur-md border border-white/20 text-white shadow-lg flex items-center justify-center active:scale-90 transition"
             aria-label="Previous Channel"
           >
             <SkipBack className="w-5 h-5" />
@@ -1593,7 +1747,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
               handleTogglePlay(e);
               revealOsd();
             }}
-            className="pointer-events-auto w-14 h-14 rounded-full bg-sky-500/90 text-slate-950 shadow-lg shadow-sky-500/30 flex items-center justify-center active:scale-90 transition"
+            className="pointer-events-auto w-14 h-14 rounded-full bg-sky-500/95 text-slate-950 shadow-[0_8px_28px_rgba(56,189,248,0.45)] flex items-center justify-center active:scale-90 transition"
             aria-label="Play or Pause"
           >
             {isPlaying ? <Pause className="w-6 h-6" /> : <Play className="w-6 h-6 ml-0.5" />}
@@ -1606,7 +1760,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
               onNextChannel();
               revealOsd();
             }}
-            className="pointer-events-auto w-11 h-11 rounded-full bg-slate-950/75 backdrop-blur-md border border-white/15 text-white flex items-center justify-center active:scale-90 transition"
+            className="pointer-events-auto w-11 h-11 rounded-full bg-slate-950/80 backdrop-blur-md border border-white/20 text-white shadow-lg flex items-center justify-center active:scale-90 transition"
             aria-label="Next Channel"
           >
             <SkipForward className="w-5 h-5" />
@@ -1685,11 +1839,14 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         </div>
       )}
 
-      {/* Authentic STB On-Screen Display (OSD) Info Banner + Player Controls */}
-      {!isGuideOverlayOpen && (
+      {/* Authentic STB On-Screen Display (OSD) Info Banner + Multi-Device Player Controls */}
+      {!isGuideOverlayOpen && !isScreenLocked && (
         <div
-          onClick={(e) => e.stopPropagation()}
-          className={`absolute inset-x-0 bottom-0 z-20 transition-all duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] bg-gradient-to-t from-[#040711]/98 via-[#040711]/82 to-transparent pt-12 sm:pt-16 px-3 sm:px-5 pb-2.5 sm:pb-4 ${
+          onClick={(e) => {
+            e.stopPropagation();
+            revealOsd();
+          }}
+          className={`absolute inset-x-0 bottom-0 z-20 transition-all duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] bg-gradient-to-t from-[#040711]/98 via-[#040711]/84 to-transparent pt-10 sm:pt-16 px-2.5 sm:px-5 pb-2 sm:pb-4 ${
             showOsd || !isPlaying
               ? 'opacity-100 translate-y-0'
               : 'opacity-0 translate-y-3 pointer-events-none'
@@ -1697,8 +1854,8 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         >
           {/* Channel OSD Card (scales larger in Smart TV / Fullscreen mode for 10-foot viewing!) */}
           <div
-            className={`mb-2 sm:mb-3 rounded-xl sm:rounded-2xl bg-[#070b18]/86 backdrop-blur-2xl border border-white/[0.11] shadow-[0_18px_45px_rgba(0,0,0,0.75),inset_0_1px_0_rgba(255,255,255,0.08)] ${
-              isImmersive ? 'p-3.5 sm:p-4 max-w-5xl mx-auto' : 'p-2.5 sm:p-3'
+            className={`mb-2 sm:mb-3 rounded-xl sm:rounded-2xl bg-[#070b18]/88 backdrop-blur-2xl border border-white/[0.11] shadow-[0_18px_45px_rgba(0,0,0,0.75),inset_0_1px_0_rgba(255,255,255,0.08)] ${
+              isImmersive ? 'p-3 sm:p-4 max-w-5xl mx-auto' : 'p-2 sm:p-3'
             }`}
           >
             <div className="flex items-center gap-2.5 sm:gap-3.5">
@@ -1736,18 +1893,26 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                 ) : null}
               </div>
 
-              {/* Channel Title + EPG Now/Next */}
+              {/* Channel Title + Local Timezone EPG Now/Next */}
               <div className="min-w-0 flex-1">
-                <div className="flex items-center gap-2 flex-wrap">
-                  <h3
-                    className={`font-bold text-white truncate ${
-                      isImmersive ? 'text-base sm:text-xl' : 'text-xs sm:text-base'
-                    }`}
-                  >
-                    {channel.name}
-                  </h3>
-                  <span className="hidden sm:inline text-[10px] font-semibold px-2 py-0.5 rounded-full bg-slate-800 text-slate-300 border border-slate-700">
-                    {channel.genre_name}
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <h3
+                      className={`font-bold text-white truncate ${
+                        isImmersive ? 'text-sm sm:text-xl' : 'text-xs sm:text-base'
+                      }`}
+                    >
+                      {channel.name}
+                    </h3>
+                    <span className="hidden sm:inline text-[10px] font-semibold px-2 py-0.5 rounded-full bg-slate-800 text-slate-300 border border-slate-700 shrink-0">
+                      {channel.genre_name}
+                    </span>
+                  </div>
+
+                  {/* Compact Mobile Live + Local Clock pill */}
+                  <span className="sm:hidden inline-flex items-center gap-1 text-[10px] font-mono text-slate-300 shrink-0">
+                    <span className="w-1.5 h-1.5 rounded-full bg-rose-500 animate-pulse" />
+                    {localClock}
                   </span>
                 </div>
 
@@ -1758,16 +1923,22 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                         <span className="text-[10px] font-mono uppercase text-emerald-400 mr-1.5">
                           NOW
                         </span>
-                        {currentProgram.time && (
-                          <span className="font-mono text-slate-400 mr-1.5">
-                            {currentProgram.time}
+                        {formatEpgRangeLocal(currentProgram) && (
+                          <span className="font-mono text-slate-300 mr-1.5">
+                            {formatEpgRangeLocal(currentProgram)}
                           </span>
                         )}
                         {currentProgram.name}
+                        {remainingMins !== null && (
+                          <span className="hidden sm:inline text-[10px] font-mono text-slate-400 ml-1.5">
+                            ({remainingMins}m left)
+                          </span>
+                        )}
                       </span>
                       {nextProgram && (
-                        <span className="hidden md:inline text-[11px] text-slate-400 truncate shrink-0 max-w-[260px]">
-                          Next: {nextProgram.name}
+                        <span className="hidden md:inline text-[11px] text-slate-400 truncate shrink-0 max-w-[270px]">
+                          Next {formatEpgStartLocal(nextProgram) ? `${formatEpgStartLocal(nextProgram)}: ` : ': '}
+                          {nextProgram.name}
                         </span>
                       )}
                     </div>
@@ -1780,12 +1951,12 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                   </div>
                 ) : (
                   <p className="text-[11px] text-slate-400 mt-0.5 truncate">
-                    {channel.genre_name} • {telemetry.engine}
+                    {channel.genre_name} • {telemetry.engine} • {localClock} ({tzInfo.offsetLabel})
                   </p>
                 )}
               </div>
 
-              {/* Right Stream Badges */}
+              {/* Right Stream & Local Timezone Badges */}
               <div className="hidden sm:flex flex-col items-end gap-1 shrink-0">
                 <div className="flex items-center gap-1.5">
                   <span className="inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded bg-rose-500/20 text-rose-300 border border-rose-500/30">
@@ -1802,7 +1973,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                     {telemetry.resolution}
                   </span>
                 </div>
-                <span className="inline-flex items-center gap-1 text-[10px] font-medium text-slate-400">
+                <span className="inline-flex items-center gap-1.5 text-[10px] font-medium text-slate-400">
                   {telemetry.deliveryMode === 'XOR Proxy' ? (
                     <>
                       <Shield className="w-3 h-3 text-indigo-400" />
@@ -1814,24 +1985,30 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                       {telemetry.deliveryMode}
                     </>
                   )}
+                  <span className="text-slate-600">•</span>
+                  <span className="font-mono text-slate-300" title={tzInfo.timeZone}>
+                    {localClock} ({tzInfo.offsetLabel})
+                  </span>
                 </span>
               </div>
             </div>
           </div>
 
-          {/* Bottom Interactive Controls Row */}
+          {/* Bottom Interactive Controls Row — Adaptive for Mobile Touch, Smart TV D-Pad & PC */}
           <div
-            className={`flex items-center justify-between gap-2 ${
+            className={`flex items-center justify-between gap-1.5 sm:gap-2 ${
               isImmersive ? 'max-w-5xl mx-auto' : ''
             }`}
           >
-            <div className="flex items-center gap-1 sm:gap-2">
+            {/* Left Transport & Volume Cluster */}
+            <div className="flex items-center gap-1 sm:gap-1.5">
               {isImmersive && (
                 <button
                   type="button"
+                  data-osd-control="1"
                   onClick={onOpenGuideOverlay}
-                  title="Open Channel Guide (Enter / G)"
-                  className="px-2.5 py-2 rounded-lg bg-sky-500/20 hover:bg-sky-500/35 text-sky-300 border border-sky-500/30 text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                  title="Open Channel Guide (OK / G)"
+                  className={`px-2.5 py-2 rounded-lg bg-sky-500/20 hover:bg-sky-500/35 text-sky-300 border border-sky-500/30 text-xs font-bold flex items-center gap-1.5 cursor-pointer transition ${osdBtnFocusClass}`}
                 >
                   <List className="w-4 h-4" />
                   <span className="hidden sm:inline">Guide</span>
@@ -1840,53 +2017,69 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
 
               <button
                 type="button"
+                data-osd-control="1"
+                data-osd-primary="1"
                 onClick={handleTogglePlay}
-                title="Play / Pause (Space)"
-                className="p-2 rounded-lg bg-white/10 hover:bg-white/20 text-white transition cursor-pointer"
+                title="Play / Pause (Space / K)"
+                className={`p-2 sm:p-2.5 rounded-lg bg-white/12 hover:bg-white/22 text-white transition cursor-pointer ${osdBtnFocusClass}`}
               >
                 {isPlaying ? <Pause className="w-4 h-4" /> : <Play className="w-4 h-4" />}
               </button>
 
               <button
                 type="button"
+                data-osd-control="1"
                 onClick={onPrevChannel}
-                title="Previous Channel (↑)"
-                className="p-2 rounded-lg bg-white/5 hover:bg-white/15 text-slate-200 transition cursor-pointer hidden md:inline-flex"
+                title="Previous Channel (↑ / CH-)"
+                className={`p-2 sm:p-2.5 rounded-lg bg-white/5 hover:bg-white/15 text-slate-200 transition cursor-pointer hidden md:inline-flex ${osdBtnFocusClass}`}
               >
                 <SkipBack className="w-4 h-4" />
               </button>
 
               <button
                 type="button"
+                data-osd-control="1"
                 onClick={onNextChannel}
-                title="Next Channel (↓)"
-                className="p-2 rounded-lg bg-white/5 hover:bg-white/15 text-slate-200 transition cursor-pointer hidden md:inline-flex"
+                title="Next Channel (↓ / CH+)"
+                className={`p-2 sm:p-2.5 rounded-lg bg-white/5 hover:bg-white/15 text-slate-200 transition cursor-pointer hidden md:inline-flex ${osdBtnFocusClass}`}
               >
                 <SkipForward className="w-4 h-4" />
               </button>
 
               <button
                 type="button"
+                data-osd-control="1"
                 onClick={onRecallChannel}
-                title="Recall Last Watched Channel (Backspace)"
-                className="p-2 rounded-lg bg-white/5 hover:bg-white/15 text-slate-300 transition cursor-pointer"
+                title="Recall Previous Channel (Backspace)"
+                className={`p-2 sm:p-2.5 rounded-lg bg-white/5 hover:bg-white/15 text-slate-300 transition cursor-pointer ${osdBtnFocusClass}`}
               >
                 <RotateCcw className="w-4 h-4" />
               </button>
 
-              {/* Volume Control */}
-              <div className="flex items-center gap-1.5 pl-0.5">
+              {/* Adaptive Volume Control: Popover Slider on Mobile (< sm), Inline Slider on Tablet/PC/TV */}
+              <div className="relative flex items-center gap-1.5 pl-0.5">
                 <button
                   type="button"
+                  data-osd-control="1"
                   onClick={() => {
+                    if (window.innerWidth < 640) {
+                      setShowQualityMenu(false);
+                      setShowAudioMenu(false);
+                      if (autoMutedByBrowser) {
+                        setAutoMutedByBrowser(false);
+                      } else {
+                        setShowMobileVol((v) => !v);
+                      }
+                      return;
+                    }
                     if (autoMutedByBrowser) {
                       setAutoMutedByBrowser(false);
                     } else {
                       onToggleMute();
                     }
                   }}
-                  title="Mute / Unmute (M)"
-                  className="p-2 rounded-lg hover:bg-white/10 text-slate-200 cursor-pointer"
+                  title="Volume / Mute (M or Mouse Wheel)"
+                  className={`p-2 sm:p-2.5 rounded-lg hover:bg-white/10 text-slate-200 transition cursor-pointer ${osdBtnFocusClass}`}
                 >
                   {isMuted || autoMutedByBrowser || volume === 0 ? (
                     <VolumeX className="w-4 h-4 text-rose-400" />
@@ -1894,6 +2087,40 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                     <Volume2 className="w-4 h-4" />
                   )}
                 </button>
+
+                {/* Mobile Touch Volume Popover (< sm) */}
+                {showMobileVol && (
+                  <div className="sm:hidden nexus-popover-up absolute bottom-12 left-0 px-3 py-2.5 rounded-2xl bg-[#060a17]/96 backdrop-blur-2xl border border-white/15 shadow-2xl flex items-center gap-2.5 z-40">
+                    <button
+                      type="button"
+                      onClick={() => onToggleMute()}
+                      className="p-1.5 rounded-lg bg-slate-800 text-slate-200"
+                    >
+                      {isMuted || volume === 0 ? (
+                        <VolumeX className="w-3.5 h-3.5 text-rose-400" />
+                      ) : (
+                        <Volume2 className="w-3.5 h-3.5 text-sky-400" />
+                      )}
+                    </button>
+                    <input
+                      type="range"
+                      aria-label="Mobile Volume"
+                      min={0}
+                      max={1}
+                      step={0.05}
+                      value={isMuted || autoMutedByBrowser ? 0 : volume}
+                      onChange={(e) => {
+                        setAutoMutedByBrowser(false);
+                        onVolumeChange(Number(e.target.value));
+                      }}
+                      className="w-28 accent-sky-400"
+                    />
+                    <span className="text-[11px] font-mono font-bold text-white w-8 text-right">
+                      {isMuted ? 0 : Math.round(volume * 100)}%
+                    </span>
+                  </div>
+                )}
+
                 <input
                   type="range"
                   aria-label="Volume"
@@ -1910,13 +2137,15 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
               </div>
             </div>
 
+            {/* Right Utility, Audio/Quality, Screen-Lock & Fullscreen Cluster */}
             <div className="flex items-center gap-1 sm:gap-1.5">
               {/* Favorite Star */}
               <button
                 type="button"
+                data-osd-control="1"
                 onClick={onToggleFavorite}
-                title="Toggle Favorite (S)"
-                className={`p-2 rounded-lg transition cursor-pointer ${
+                title="Toggle Favorite (S / Yellow)"
+                className={`p-2 sm:p-2.5 rounded-lg transition cursor-pointer ${osdBtnFocusClass} ${
                   isFavorite
                     ? 'bg-amber-500/20 text-amber-400 border border-amber-500/40'
                     : 'bg-white/5 hover:bg-white/15 text-slate-300'
@@ -1928,35 +2157,39 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
               {/* Aspect Ratio Switcher */}
               <button
                 type="button"
+                data-osd-control="1"
                 onClick={onCycleAspectRatio}
-                title={`Aspect Ratio: ${aspectRatio.toUpperCase()} (Press A)`}
-                className="px-2 py-1.5 rounded-lg bg-white/5 hover:bg-white/15 text-[11px] font-mono text-slate-200 flex items-center gap-1 cursor-pointer"
+                title={`Aspect Ratio: ${aspectRatio.toUpperCase()} (A / Green)`}
+                className={`px-2 py-2 rounded-lg bg-white/5 hover:bg-white/15 text-[11px] font-mono text-slate-200 flex items-center gap-1 transition cursor-pointer ${osdBtnFocusClass}`}
               >
                 <Ratio className="w-3.5 h-3.5 text-sky-400" />
-                <span className="hidden sm:inline uppercase">{aspectRatio}</span>
+                <span className="hidden md:inline uppercase">{aspectRatio}</span>
               </button>
 
               {/* Reload Stream */}
               <button
                 type="button"
+                data-osd-control="1"
                 onClick={() => window.dispatchEvent(new CustomEvent('nexus-reload-stream'))}
-                title="Reload Stream (R)"
-                className="p-2 rounded-lg bg-white/5 hover:bg-white/15 text-slate-300 transition cursor-pointer"
+                title="Reload Stream (R / Red)"
+                className={`p-2 sm:p-2.5 rounded-lg bg-white/5 hover:bg-white/15 text-slate-300 transition cursor-pointer ${osdBtnFocusClass}`}
               >
                 <RefreshCw className="w-4 h-4" />
               </button>
 
-      {/* HLS Multi-Audio Language Selector */}
+              {/* Multi-Audio Language Selector (HLS & Shaka DASH/DRM) */}
               {audioTracks.length > 1 && (
                 <div className="relative">
                   <button
                     type="button"
+                    data-osd-control="1"
                     onClick={() => {
                       setShowQualityMenu(false);
+                      setShowMobileVol(false);
                       setShowAudioMenu((v) => !v);
                     }}
                     title="Audio Language Track (Auto-prefers Bangla, then Hindi)"
-                    className="px-2.5 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-xs font-mono text-slate-200 flex items-center gap-1 cursor-pointer"
+                    className={`px-2 sm:px-2.5 py-2 rounded-lg bg-white/10 hover:bg-white/20 text-xs font-mono text-slate-200 flex items-center gap-1 transition cursor-pointer ${osdBtnFocusClass}`}
                   >
                     <Languages className="w-3.5 h-3.5 text-emerald-400" />
                     <span className="hidden sm:inline max-w-[70px] truncate">
@@ -1966,7 +2199,10 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                   </button>
 
                   {showAudioMenu && (
-                    <div className="nexus-popover-up absolute bottom-11 right-0 w-44 rounded-2xl bg-[#060a17]/96 backdrop-blur-2xl border border-white/15 shadow-2xl py-1.5 z-40 text-xs">
+                    <div className="nexus-popover-up absolute bottom-12 right-0 w-48 max-h-60 overflow-y-auto rounded-2xl bg-[#060a17]/96 backdrop-blur-2xl border border-white/15 shadow-2xl py-1.5 z-40 text-xs">
+                      <div className="px-3 py-1 text-[10px] font-bold uppercase tracking-wider text-slate-500 border-b border-white/[0.06]">
+                        Audio Track
+                      </div>
                       {audioTracks.map((t) => (
                         <button
                           key={t.index}
@@ -1983,13 +2219,16 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                               }
                             }
                           }}
-                          className={`w-full text-left px-3 py-2 hover:bg-slate-800 cursor-pointer ${
+                          className={`w-full text-left px-3 py-2.5 hover:bg-slate-800 cursor-pointer flex items-center justify-between ${
                             selectedAudioTrack === t.index
-                              ? 'text-emerald-400 font-bold'
+                              ? 'text-emerald-400 font-bold bg-emerald-500/10'
                               : 'text-slate-300'
                           }`}
                         >
-                          {t.label}
+                          <span className="truncate">{t.label}</span>
+                          {selectedAudioTrack === t.index && (
+                            <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 shrink-0" />
+                          )}
                         </button>
                       ))}
                     </div>
@@ -1997,17 +2236,22 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                 </div>
               )}
 
-              {/* HLS Quality Selector */}
+              {/* Stream Quality Selector (HLS & Shaka DASH/DRM) */}
               {qualities.length > 1 && (
                 <div className="relative">
                   <button
                     type="button"
-                    onClick={() => setShowQualityMenu((v) => !v)}
-                    title="Stream Quality"
-                    className="px-2.5 py-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-xs font-mono text-slate-200 flex items-center gap-1 cursor-pointer"
+                    data-osd-control="1"
+                    onClick={() => {
+                      setShowAudioMenu(false);
+                      setShowMobileVol(false);
+                      setShowQualityMenu((v) => !v);
+                    }}
+                    title="Stream Resolution / Bitrate"
+                    className={`px-2 sm:px-2.5 py-2 rounded-lg bg-white/10 hover:bg-white/20 text-xs font-mono text-slate-200 flex items-center gap-1 transition cursor-pointer ${osdBtnFocusClass}`}
                   >
                     <Settings className="w-3.5 h-3.5 text-sky-400" />
-                    <span>
+                    <span className="text-[11px] sm:text-xs">
                       {selectedQuality === -1
                         ? 'Auto'
                         : qualities
@@ -2017,30 +2261,44 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                   </button>
 
                   {showQualityMenu && (
-                    <div className="nexus-popover-up absolute bottom-11 right-0 w-44 rounded-2xl bg-[#060a17]/96 backdrop-blur-2xl border border-white/15 shadow-2xl py-1.5 z-40 text-xs">
+                    <div className="nexus-popover-up absolute bottom-12 right-0 w-48 max-h-60 overflow-y-auto rounded-2xl bg-[#060a17]/96 backdrop-blur-2xl border border-white/15 shadow-2xl py-1.5 z-40 text-xs">
+                      <div className="px-3 py-1 text-[10px] font-bold uppercase tracking-wider text-slate-500 border-b border-white/[0.06]">
+                        Video Quality
+                      </div>
                       <button
                         type="button"
                         onClick={() => handleSelectQuality(-1)}
-                        className={`w-full text-left px-3 py-2 hover:bg-slate-800 cursor-pointer ${
+                        className={`w-full text-left px-3 py-2.5 hover:bg-slate-800 cursor-pointer flex items-center justify-between ${
                           selectedQuality === -1
-                            ? 'text-sky-400 font-bold'
+                            ? 'text-sky-400 font-bold bg-sky-500/10'
                             : 'text-slate-300'
                         }`}
                       >
-                        Auto Adaptive
+                        <span>
+                          Auto Adaptive
+                          {telemetry.resolution && telemetry.resolution !== 'Auto'
+                            ? ` (${telemetry.resolution.split('x')[1] || telemetry.resolution}p)`
+                            : ''}
+                        </span>
+                        {selectedQuality === -1 && (
+                          <span className="w-1.5 h-1.5 rounded-full bg-sky-400 shrink-0" />
+                        )}
                       </button>
                       {qualities.map((q) => (
                         <button
                           key={q.index}
                           type="button"
                           onClick={() => handleSelectQuality(q.index)}
-                          className={`w-full text-left px-3 py-2 hover:bg-slate-800 cursor-pointer ${
+                          className={`w-full text-left px-3 py-2.5 hover:bg-slate-800 cursor-pointer flex items-center justify-between ${
                             selectedQuality === q.index
-                              ? 'text-sky-400 font-bold'
+                              ? 'text-sky-400 font-bold bg-sky-500/10'
                               : 'text-slate-300'
                           }`}
                         >
-                          {q.label}
+                          <span>{q.label}</span>
+                          {selectedQuality === q.index && (
+                            <span className="w-1.5 h-1.5 rounded-full bg-sky-400 shrink-0" />
+                          )}
                         </button>
                       ))}
                     </div>
@@ -2048,13 +2306,24 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                 </div>
               )}
 
-              {/* Desktop Sidebar Toggle */}
+              {/* Mobile Touch Lock Toggle (< md) */}
+              <button
+                type="button"
+                onClick={() => setIsScreenLocked(true)}
+                title="Lock Touch Controls"
+                className="md:hidden p-2 rounded-lg bg-white/5 hover:bg-white/15 text-slate-300 transition cursor-pointer"
+              >
+                <Unlock className="w-4 h-4" />
+              </button>
+
+              {/* Desktop Sidebar / Cinema View Toggle */}
               {!isImmersive && (
                 <button
                   type="button"
+                  data-osd-control="1"
                   onClick={onToggleTheater}
                   title="Toggle Wide Cinema View (T)"
-                  className="p-2 rounded-lg bg-white/5 hover:bg-white/15 text-slate-300 transition cursor-pointer hidden lg:inline-flex"
+                  className={`p-2 sm:p-2.5 rounded-lg bg-white/5 hover:bg-white/15 text-slate-300 transition cursor-pointer hidden lg:inline-flex ${osdBtnFocusClass}`}
                 >
                   {theaterMode ? (
                     <PanelLeftOpen className="w-4 h-4 text-sky-400" />
@@ -2064,22 +2333,24 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                 </button>
               )}
 
-              {/* Picture-in-Picture */}
+              {/* Picture-in-Picture (PC / Tablet) */}
               <button
                 type="button"
+                data-osd-control="1"
                 onClick={handleTogglePiP}
                 title="Picture-in-Picture (P)"
-                className="p-2 rounded-lg bg-white/5 hover:bg-white/15 text-slate-300 transition cursor-pointer hidden sm:inline-flex"
+                className={`p-2 sm:p-2.5 rounded-lg bg-white/5 hover:bg-white/15 text-slate-300 transition cursor-pointer hidden sm:inline-flex ${osdBtnFocusClass}`}
               >
                 <PictureInPicture2 className="w-4 h-4" />
               </button>
 
-              {/* Fullscreen */}
+              {/* Fullscreen (Auto-rotates Landscape on Mobile!) */}
               <button
                 type="button"
+                data-osd-control="1"
                 onClick={handleToggleFullscreen}
-                title="Fullscreen (F)"
-                className="p-2 rounded-lg bg-sky-500/20 hover:bg-sky-500/35 text-sky-300 border border-sky-500/30 transition cursor-pointer"
+                title="Fullscreen (F / Double-Click)"
+                className={`p-2 sm:p-2.5 rounded-lg bg-sky-500/20 hover:bg-sky-500/35 text-sky-300 border border-sky-500/30 transition cursor-pointer ${osdBtnFocusClass}`}
               >
                 {isFullscreen ? (
                   <Minimize2 className="w-4 h-4" />

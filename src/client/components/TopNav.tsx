@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Tv,
   Plug,
@@ -12,8 +12,10 @@ import {
   ChevronDown,
   Radio,
   MonitorPlay,
+  Clock,
 } from 'lucide-react';
 import type { ActiveTab, PortalConfig, UserState } from '../types';
+import { formatLocalClock, getLocalTimezoneInfo } from '../timezone';
 
 interface TopNavProps {
   activeTab: ActiveTab;
@@ -47,6 +49,15 @@ export const TopNav: React.FC<TopNavProps> = ({
   onLogout,
 }) => {
   const activeIdx = activeTab === 'tv' ? 0 : activeTab === 'portals' ? 1 : 2;
+  const tzInfo = getLocalTimezoneInfo();
+  const [localClock, setLocalClock] = useState(() => formatLocalClock(new Date()));
+
+  useEffect(() => {
+    const id = window.setInterval(() => {
+      setLocalClock(formatLocalClock(new Date()));
+    }, 15_000);
+    return () => window.clearInterval(id);
+  }, []);
 
   return (
     <header className="h-14 sm:h-[3.65rem] shrink-0 bg-[#050814]/82 backdrop-blur-2xl border-b border-white/[0.075] shadow-[0_10px_36px_-10px_rgba(0,0,0,0.65),inset_0_1px_0_0_rgba(255,255,255,0.06)] px-3 sm:px-5 flex items-center justify-between gap-2 sm:gap-3 z-30">
@@ -161,8 +172,20 @@ export const TopNav: React.FC<TopNavProps> = ({
         </button>
       </nav>
 
-      {/* Right: Adult Filter Shield + TV Mode + Proxy + Remote + Logout */}
+      {/* Right: Local Timezone Clock + Adult Filter Shield + TV Mode + Proxy + Remote + Logout */}
       <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
+        {/* Live User Local Timezone Clock */}
+        <div
+          title={`Local Timezone: ${tzInfo.timeZone} (${tzInfo.offsetLabel})`}
+          className="hidden lg:inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-slate-900/80 border border-white/[0.08] text-xs font-mono text-slate-200 select-none"
+        >
+          <Clock className="w-3.5 h-3.5 text-sky-400 shrink-0" />
+          <span className="font-semibold">{localClock}</span>
+          <span className="hidden 2xl:inline text-[10px] text-sky-300/90 px-1.5 py-0.2 rounded bg-sky-500/12 border border-sky-400/20">
+            {tzInfo.offsetLabel}
+          </span>
+        </div>
+
         {/* Parental Control / Adult Filter Shield */}
         <button
           type="button"

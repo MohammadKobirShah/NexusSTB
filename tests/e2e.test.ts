@@ -135,15 +135,26 @@ async function runFinalTests() {
     assert.equal(legacySyncJson.count, 8);
     pass(7, 'Legacy /sync.php?format=json compatibility verified');
 
-    // 08. Short EPG Retrieval
-    const epgRes = await fetch(`${baseUrl}/api/portals/${stalkerPortalId}/epg/101`, {
-      headers: { Cookie: sessionCookie },
-    });
+    // 08. Short EPG Retrieval & User Local Timezone (?tz=Asia/Dhaka) Localization
+    const epgRes = await fetch(
+      `${baseUrl}/api/portals/${stalkerPortalId}/epg/101?tz=${encodeURIComponent('Asia/Dhaka')}`,
+      {
+        headers: { Cookie: sessionCookie },
+      }
+    );
     assert.equal(epgRes.status, 200);
     const epgJson = await epgRes.json();
+    assert.equal(epgJson.timeZone, 'Asia/Dhaka');
     assert.ok(epgJson.epg.length >= 5);
     assert.ok(epgJson.epg[0].startTimestamp > 0 && epgJson.epg[0].stopTimestamp > epgJson.epg[0].startTimestamp);
-    pass(8, 'Stalker Short EPG schedule & live timestamps verified');
+    const expectedDhakaTime = new Intl.DateTimeFormat('en-US', {
+      timeZone: 'Asia/Dhaka',
+      hour: 'numeric',
+      minute: '2-digit',
+      hour12: true,
+    }).format(new Date(epgJson.epg[0].startTimestamp * 1000));
+    assert.equal(epgJson.epg[0].time, expectedDhakaTime);
+    pass(8, 'Stalker Short EPG schedule & User Local Timezone (Asia/Dhaka) verified');
 
     // 09. Channel Logo Proxy & LRU Cache
     const logoRes1 = await fetch(
