@@ -114,6 +114,54 @@ export function applyUpstreamCookies(
   }
 }
 
+function isPrivateOrTailscaleIp(ip: string): boolean {
+  if (/^10\./.test(ip) || /^192\.168\./.test(ip)) return true;
+  const m172 = ip.match(/^172\.(\d+)\./);
+  if (m172 && Number(m172[1]) >= 16 && Number(m172[1]) <= 31) return true;
+  const m100 = ip.match(/^100\.(\d+)\./);
+  if (m100 && Number(m100[1]) >= 64 && Number(m100[1]) <= 127) return true;
+  const low = ip.toLowerCase();
+  if (low.startsWith('fc') || low.startsWith('fd') || low.startsWith('fe80:')) return true;
+  return false;
+}
+
+function attachSocketTuningAndLanFastFail(
+  socket: import('node:net').Socket,
+  req: http.ClientRequest
+): void {
+  socket.setNoDelay(true);
+  if (!socket.connecting) return;
+
+  let lanTimer: ReturnType<typeof setTimeout> | null = null;
+  const clearLanTimer = () => {
+    if (lanTimer) {
+      clearTimeout(lanTimer);
+      lanTimer = null;
+    }
+  };
+
+  const armFastTimer = () => {
+    if (lanTimer || !socket.connecting) return;
+    lanTimer = setTimeout(() => {
+      if (socket.connecting) {
+        req.destroy(new Error('LAN upstream IP unreachable from server'));
+      }
+    }, 950);
+  };
+
+  if (socket.remoteAddress && isPrivateOrTailscaleIp(socket.remoteAddress)) {
+    armFastTimer();
+  }
+
+  socket.once('lookup', (err, address) => {
+    if (!err && typeof address === 'string' && isPrivateOrTailscaleIp(address)) {
+      armFastTimer();
+    }
+  });
+  socket.once('connect', clearLanTimer);
+  socket.once('close', clearLanTimer);
+}
+
 export function httpFetchBuffer(
   targetUrl: string,
   options: HttpFetchOptions = {}
@@ -230,7 +278,7 @@ export function httpFetchBuffer(
       );
 
       req.on('socket', (socket) => {
-        socket.setNoDelay(true);
+        attachSocketTuningAndLanFastFail(socket, req);
       });
 
       req.on('timeout', () => {
@@ -333,7 +381,7 @@ export function openUpstreamStream(
       );
 
       req.on('socket', (socket) => {
-        socket.setNoDelay(true);
+        attachSocketTuningAndLanFastFail(socket, req);
       });
 
       const connectTimer = setTimeout(() => {

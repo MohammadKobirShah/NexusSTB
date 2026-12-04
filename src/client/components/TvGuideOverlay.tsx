@@ -155,13 +155,6 @@ export const TvGuideOverlay: React.FC<TvGuideOverlayProps> = ({
         block: 'nearest',
         behavior: 'smooth',
       });
-      const focusedCh = filteredChannels[focusedChannelIdx];
-      if (focusedCh) {
-        const timer = window.setTimeout(() => {
-          api.prefetchStream(portalId, focusedCh.id);
-        }, 160);
-        return () => window.clearTimeout(timer);
-      }
     }
   }, [open, focusColumn, focusedBouquetIdx, focusedChannelIdx, renderLimit, filteredChannels, portalId]);
 
