@@ -382,7 +382,8 @@ export function createAuthRouter(): Router {
             targetPortal.extras || {},
             targetPortal.token,
             targetPortal.server_url,
-            targetPortal.portal_base
+            targetPortal.portal_base,
+            targetPortal.random
           );
           if (await client.ensureToken()) {
             const freshProfile = await client.getProfile();
@@ -452,7 +453,8 @@ export function createAuthRouter(): Router {
               p.extras || {},
               p.token,
               p.server_url,
-              p.portal_base
+              p.portal_base,
+              p.random
             );
             const updatedChannels = await client.syncMissingAdultChannels(store.channels);
             saveChannelsForPortal(p.id, updatedChannels, store.fetched_at, true);

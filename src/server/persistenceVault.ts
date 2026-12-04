@@ -204,14 +204,15 @@ export async function ensurePortalChannelsLoaded(
         portal.extras || {},
         portal.token,
         portal.server_url,
-        portal.portal_base
+        portal.portal_base,
+        portal.random
       );
       const channels = await client.getChannels();
       if (channels.length === 0) return existing;
 
       const newToken = client.getToken();
       if (newToken && newToken !== portal.token) {
-        updatePortalToken(portal.id, newToken);
+        updatePortalToken(portal.id, newToken, client.getRandom());
       }
       return saveChannelsForPortal(portal.id, channels, undefined, true);
     } catch {

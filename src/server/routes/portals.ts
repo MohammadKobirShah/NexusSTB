@@ -25,7 +25,13 @@ import {
   ensurePortalChannelsLoaded,
   scheduleCloudVaultSync,
 } from '../persistenceVault.js';
-import { computeStalkerDeviceInfo, type DeviceExtras } from '../crypto.js';
+import {
+  computeStalkerDeviceInfo,
+  sanitizeDeviceField,
+  sanitizeMacAddress,
+  sanitizeStalkerPortalUrl,
+  type DeviceExtras,
+} from '../crypto.js';
 import { StalkerClient, type EpgEntry } from '../stalkerClient.js';
 import { DEMO_PORTAL_MAC, DEMO_PORTAL_URL } from '../demoPortal.js';
 import { parseM3uPlaylist } from '../m3uParser.js';
@@ -45,7 +51,7 @@ export function createPortalsRouter(): Router {
   });
 
   router.post('/compute-device', (req, res) => {
-    const mac = String(req.body?.mac || '').trim();
+    const mac = sanitizeMacAddress(String(req.body?.mac || ''));
     const model = String(req.body?.model || 'MAG250').trim();
     const extras: DeviceExtras = req.body?.extras || {};
     if (!mac) {
@@ -62,19 +68,28 @@ export function createPortalsRouter(): Router {
     '/connect',
     asyncHandler(async (req, res) => {
       const existingId = String(req.body?.id || '').trim();
-      const name = String(req.body?.name || '').trim();
-      const url = String(req.body?.url || '').trim();
-      const mac = String(req.body?.mac || '').trim().toUpperCase();
-      const model = String(req.body?.model || 'MAG250').trim();
+      const rawName = String(req.body?.name || '').trim();
+      const url = sanitizeStalkerPortalUrl(String(req.body?.url || ''));
+      const mac = sanitizeMacAddress(String(req.body?.mac || ''));
+      const model = String(req.body?.model || 'MAG250').trim().toUpperCase();
       const extras: DeviceExtras = {
-        sn_cut: String(req.body?.sn_cut || '').trim(),
-        device_id: String(req.body?.device_id || '').trim(),
-        device_id2: String(req.body?.device_id2 || '').trim(),
-        signature: String(req.body?.signature || '').trim(),
+        sn_cut: sanitizeDeviceField(req.body?.sn_cut || req.body?.sn),
+        device_id: sanitizeDeviceField(req.body?.device_id),
+        device_id2: sanitizeDeviceField(req.body?.device_id2),
+        signature: sanitizeDeviceField(req.body?.signature),
       };
 
-      if (!name || !url || !mac) {
-        res.status(400).json({ error: 'Portal Name, URL, and MAC Address are required.' });
+      let name = rawName;
+      if (!name && url) {
+        try {
+          name = new URL(url).hostname;
+        } catch {
+          name = 'Stalker Portal';
+        }
+      }
+
+      if (!url || !mac) {
+        res.status(400).json({ error: 'Portal URL and MAC Address are required.' });
         return;
       }
 
@@ -119,10 +134,20 @@ export function createPortalsRouter(): Router {
 
       upsertPortal(portal, true);
 
-      // Immediately sync channels
-      const channels = await client.getChannels();
-      if (channels.length > 0) {
-        saveChannelsForPortal(portalId, channels);
+      // Immediately sync channels (without failing login if a huge 30k+ channel portal times out once)
+      let channels: Awaited<ReturnType<typeof client.getChannels>> = [];
+      let syncWarning: string | null = null;
+      try {
+        channels = await client.getChannels();
+        if (channels.length > 0) {
+          saveChannelsForPortal(portalId, channels);
+        } else {
+          syncWarning =
+            'Handshake & profile verified, but automatic channel sync returned 0 channels. Try manual resync.';
+        }
+      } catch {
+        syncWarning =
+          'Portal login succeeded! Initial channel list sync timed out — click Resync to finish loading channels.';
       }
       scheduleCloudVaultSync();
 
@@ -131,10 +156,7 @@ export function createPortalsRouter(): Router {
         success: true,
         portalId,
         syncedCount: channels.length,
-        syncWarning:
-          channels.length === 0
-            ? 'Handshake succeeded, but automatic channel sync returned 0 channels. Try manual resync.'
-            : null,
+        syncWarning,
         state: updatedState,
       });
     })
@@ -317,7 +339,8 @@ export function createPortalsRouter(): Router {
         portal.extras || {},
         portal.token,
         portal.server_url,
-        portal.portal_base
+        portal.portal_base,
+        portal.random
       );
 
       const channels = await client.getChannels();
@@ -331,7 +354,7 @@ export function createPortalsRouter(): Router {
 
       const newToken = client.getToken();
       if (newToken && newToken !== portal.token) {
-        updatePortalToken(portal.id, newToken);
+        updatePortalToken(portal.id, newToken, client.getRandom());
       }
 
       saveChannelsForPortal(portal.id, channels);
@@ -495,12 +518,13 @@ export function createPortalsRouter(): Router {
         portal.extras || {},
         portal.token,
         portal.server_url,
-        portal.portal_base
+        portal.portal_base,
+        portal.random
       );
       const epg = await client.getShortEpg(channelId, 8);
       const newToken = client.getToken();
       if (newToken && newToken !== portal.token) {
-        updatePortalToken(portal.id, newToken);
+        updatePortalToken(portal.id, newToken, client.getRandom());
       }
 
       epgCache.set(cacheKey, { expiresAt: Date.now() + 60_000, data: epg });

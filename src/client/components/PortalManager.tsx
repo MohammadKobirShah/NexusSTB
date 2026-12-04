@@ -47,8 +47,79 @@ interface PortalManagerProps {
 }
 
 function formatMacInput(raw: string): string {
-  const hex = raw.replace(/[^0-9A-Fa-f]/g, '').slice(0, 12).toUpperCase();
+  const sepMatch = raw.match(/([0-9A-Fa-f]{2}(?:[:-][0-9A-Fa-f]{2}){5})/);
+  if (sepMatch) {
+    return sepMatch[1].replace(/-/g, ':').toUpperCase();
+  }
+  const stripped = raw.replace(/^(?:mac\s*address|mac)\s*[:=-]\s*/i, '');
+  const hex = stripped.replace(/[^0-9A-Fa-f]/g, '').slice(0, 12).toUpperCase();
   return (hex.match(/.{1,2}/g) || []).join(':');
+}
+
+function cleanPortalUrlInput(raw: string): string {
+  let clean = raw.trim();
+  const mdMatch = clean.match(/\]\((https?:\/\/[^)\s]+)\)/i);
+  if (mdMatch) {
+    clean = mdMatch[1];
+  } else {
+    const httpMatch = clean.match(/(https?:\/\/[^\s<>"')\]`]+)/i);
+    if (httpMatch && clean.startsWith('[')) {
+      clean = httpMatch[1];
+    }
+  }
+  return clean.replace(/^(?:portal\s*url|url)\s*[:=-]\s*/i, '').trim();
+}
+
+function cleanDeviceInput(raw: string): string {
+  return raw
+    .replace(
+      /^(?:serial\s*number|serial|sn_cut|sn|device\s*id\s*[12]?|device_id2?|dev\s*id\s*[12]?|signature|sig)\s*[:=-]\s*/i,
+      ''
+    )
+    .replace(/^[:=\-\s"'`]+|[\s"'`]+$/g, '');
+}
+
+function parseSmartStalkerBlock(text: string): {
+  url?: string;
+  mac?: string;
+  sn?: string;
+  deviceId?: string;
+  deviceId2?: string;
+  signature?: string;
+} | null {
+  if (!text) return null;
+  const urlMatch =
+    text.match(/\]\((https?:\/\/[^)\s]+)\)/i) ||
+    text.match(/(https?:\/\/[^\s<>"')\]`]+)/i);
+  const macMatch = text.match(/([0-9A-Fa-f]{2}(?:[:-][0-9A-Fa-f]{2}){5})/);
+
+  // Only treat as a multi-field credential block if at least 2 distinct fields are present
+  const snMatch = text.match(/\b(?:serial\s*number|sn_cut|sn)\s*[:=-]\s*([A-Za-z0-9]{8,32})\b/i);
+  const dev1Match = text.match(
+    /\b(?:device\s*id\s*1|device_id\b|dev\s*id\s*1)\s*[:=-]\s*([0-9A-Fa-f]{32,64})\b/i
+  );
+  const dev2Match = text.match(
+    /\b(?:device\s*id\s*2|device_id2|dev\s*id\s*2)\s*[:=-]\s*([0-9A-Fa-f]{32,64})\b/i
+  );
+  const sigMatch = text.match(/\b(?:signature|sig)\s*[:=-]\s*([0-9A-Fa-f]{32,64})\b/i);
+
+  const count =
+    Number(Boolean(urlMatch)) +
+    Number(Boolean(macMatch)) +
+    Number(Boolean(snMatch)) +
+    Number(Boolean(dev1Match)) +
+    Number(Boolean(dev2Match));
+
+  if (count < 2) return null;
+
+  return {
+    url: urlMatch ? urlMatch[1].trim() : undefined,
+    mac: macMatch ? macMatch[1].replace(/-/g, ':').toUpperCase() : undefined,
+    sn: snMatch ? snMatch[1].toUpperCase() : undefined,
+    deviceId: dev1Match ? dev1Match[1].toUpperCase() : undefined,
+    deviceId2: dev2Match ? dev2Match[1].toUpperCase() : undefined,
+    signature: sigMatch ? sigMatch[1].toUpperCase() : undefined,
+  };
 }
 
 function randomMagMac(): string {
@@ -71,12 +142,46 @@ export const PortalManager: React.FC<PortalManagerProps> = ({
   const [model, setModel] = useState('MAG250');
   const [url, setUrl] = useState('');
   const [mac, setMac] = useState('');
-  const [showAdvanced, setShowAdvanced] = useState(false);
+  const [showAdvanced, setShowAdvanced] = useState(true);
   const [snCut, setSnCut] = useState('');
   const [signature, setSignature] = useState('');
   const [deviceId, setDeviceId] = useState('');
   const [deviceId2, setDeviceId2] = useState('');
   const [computedPreview, setComputedPreview] = useState<ComputedDeviceInfo | null>(null);
+
+  const applySmartBlockIfPresent = (rawText: string): boolean => {
+    const parsed = parseSmartStalkerBlock(rawText);
+    if (!parsed) return false;
+    if (parsed.url) {
+      setUrl(parsed.url);
+      if (!name.trim()) {
+        try {
+          setName(new URL(parsed.url).hostname);
+        } catch {
+          // keep blank
+        }
+      }
+    }
+    if (parsed.mac) setMac(parsed.mac);
+    if (parsed.sn) {
+      setSnCut(parsed.sn);
+      setShowAdvanced(true);
+    }
+    if (parsed.deviceId) {
+      setDeviceId(parsed.deviceId);
+      setShowAdvanced(true);
+    }
+    if (parsed.deviceId2) {
+      setDeviceId2(parsed.deviceId2);
+      setShowAdvanced(true);
+    }
+    if (parsed.signature) {
+      setSignature(parsed.signature);
+      setShowAdvanced(true);
+    }
+    showToast('success', 'Auto-filled Portal URL, MAC, SN & Device IDs!');
+    return true;
+  };
 
   const [connecting, setConnecting] = useState(false);
   const [demoLoading, setDemoLoading] = useState(false);
@@ -138,18 +243,31 @@ export const PortalManager: React.FC<PortalManagerProps> = ({
 
   const handleConnectSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    const cleanedUrl = cleanPortalUrlInput(url);
+    let effectiveName = name.trim();
+    if (!effectiveName && cleanedUrl) {
+      try {
+        const withProto = /^https?:\/\//i.test(cleanedUrl)
+          ? cleanedUrl
+          : `http://${cleanedUrl}`;
+        effectiveName = new URL(withProto).hostname;
+      } catch {
+        effectiveName = 'Stalker Portal';
+      }
+    }
+
     setConnecting(true);
     try {
       const res = await api.connectPortal({
         id: editingId || undefined,
-        name,
-        url,
-        mac,
+        name: effectiveName,
+        url: cleanedUrl,
+        mac: formatMacInput(mac),
         model,
-        sn_cut: snCut,
-        signature,
-        device_id: deviceId,
-        device_id2: deviceId2,
+        sn_cut: cleanDeviceInput(snCut),
+        signature: cleanDeviceInput(signature),
+        device_id: cleanDeviceInput(deviceId),
+        device_id2: cleanDeviceInput(deviceId2),
       });
       onStateUpdated(res.state, res.syncedCount > 0);
       resetForm();
@@ -158,7 +276,7 @@ export const PortalManager: React.FC<PortalManagerProps> = ({
       } else {
         showToast(
           'success',
-          `Connected "${name}" — synced ${res.syncedCount.toLocaleString()} channels!`
+          `Connected "${effectiveName}" — synced ${res.syncedCount.toLocaleString()} channels!`
         );
       }
     } catch (err) {
@@ -451,14 +569,13 @@ export const PortalManager: React.FC<PortalManagerProps> = ({
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div>
                   <label className="block text-xs font-semibold text-slate-300 mb-1.5">
-                    Portal Name
+                    Portal Name <span className="text-slate-500 font-normal">(optional)</span>
                   </label>
                   <input
                     type="text"
-                    required
                     value={name}
                     onChange={(e) => setName(e.target.value)}
-                    placeholder="My IPTV Provider"
+                    placeholder="Auto-named from Portal URL if blank"
                     className="w-full bg-slate-950 border border-slate-700/80 focus:border-sky-500 rounded-xl px-3.5 py-2 text-sm text-white placeholder:text-slate-600 outline-none"
                   />
                 </div>
@@ -482,15 +599,49 @@ export const PortalManager: React.FC<PortalManagerProps> = ({
               </div>
 
               <div>
-                <label className="block text-xs font-semibold text-slate-300 mb-1.5">
-                  Portal URL
-                </label>
+                <div className="flex items-center justify-between mb-1.5 gap-2">
+                  <label className="block text-xs font-semibold text-slate-300">
+                    Portal URL
+                  </label>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      try {
+                        const clip = await navigator.clipboard.readText();
+                        if (!applySmartBlockIfPresent(clip) && clip.trim()) {
+                          setUrl(cleanPortalUrlInput(clip));
+                        }
+                      } catch {
+                        showToast(
+                          'error',
+                          'Paste your full credentials directly into the Portal URL field!'
+                        );
+                      }
+                    }}
+                    className="inline-flex items-center gap-1 text-[11px] text-emerald-400 hover:text-emerald-300 cursor-pointer"
+                    title="Paste multi-line URL + MAC + SN + Device IDs from clipboard"
+                  >
+                    <Copy className="w-3 h-3" />
+                    Smart Paste Full Credentials
+                  </button>
+                </div>
                 <input
-                  type="url"
+                  type="text"
                   required
                   value={url}
-                  onChange={(e) => setUrl(e.target.value)}
-                  placeholder="http://example.com:8080/stalker_portal/c/"
+                  onPaste={(e) => {
+                    const pasted = e.clipboardData.getData('text');
+                    if (applySmartBlockIfPresent(pasted)) {
+                      e.preventDefault();
+                    }
+                  }}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    if (!applySmartBlockIfPresent(val)) {
+                      setUrl(cleanPortalUrlInput(val));
+                    }
+                  }}
+                  placeholder="http://tv.stream4k.cc/stalker_portal/c/"
                   className="w-full bg-slate-950 border border-slate-700/80 focus:border-sky-500 rounded-xl px-3.5 py-2 text-sm font-mono text-white placeholder:text-slate-600 outline-none"
                 />
               </div>
@@ -513,6 +664,12 @@ export const PortalManager: React.FC<PortalManagerProps> = ({
                   type="text"
                   required
                   value={mac}
+                  onPaste={(e) => {
+                    const pasted = e.clipboardData.getData('text');
+                    if (applySmartBlockIfPresent(pasted)) {
+                      e.preventDefault();
+                    }
+                  }}
                   onChange={(e) => setMac(formatMacInput(e.target.value))}
                   placeholder="00:1A:79:XX:XX:XX"
                   pattern="[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){5}"
@@ -529,7 +686,7 @@ export const PortalManager: React.FC<PortalManagerProps> = ({
                 >
                   <Sliders className="w-3.5 h-3.5 text-sky-400" />
                   <span>
-                    {showAdvanced ? 'Hide' : 'Show'} Advanced Device Identifiers (SN / Device ID / Signature)
+                    {showAdvanced ? 'Hide' : 'Show'} Device Identifiers (SN / Device ID 1 &amp; 2 / Signature)
                   </span>
                 </button>
 
@@ -537,29 +694,25 @@ export const PortalManager: React.FC<PortalManagerProps> = ({
                   <div className="mt-3 pt-3 border-t border-dashed border-slate-800 grid grid-cols-1 sm:grid-cols-2 gap-3">
                     <div>
                       <label className="block text-[11px] font-semibold text-slate-400 mb-1">
-                        SN Cut (13 chars)
+                        Serial Number / SN (13 chars)
                       </label>
                       <input
                         type="text"
                         value={snCut}
-                        onChange={(e) => setSnCut(e.target.value)}
+                        onChange={(e) => setSnCut(cleanDeviceInput(e.target.value))}
                         placeholder={computedPreview?.snCut || 'Auto (MD5 derived)'}
                         className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-1.5 text-xs font-mono text-slate-200 placeholder:text-slate-600 outline-none"
                       />
                     </div>
                     <div>
                       <label className="block text-[11px] font-semibold text-slate-400 mb-1">
-                        Signature (SHA-256)
+                        Signature (optional — auto-negotiated if blank)
                       </label>
                       <input
                         type="text"
                         value={signature}
-                        onChange={(e) => setSignature(e.target.value)}
-                        placeholder={
-                          computedPreview?.signature
-                            ? `${computedPreview.signature.slice(0, 18)}...`
-                            : 'Auto (SHA256 derived)'
-                        }
+                        onChange={(e) => setSignature(cleanDeviceInput(e.target.value))}
+                        placeholder="Auto-negotiated (TiviMate / SHA256)"
                         className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-1.5 text-xs font-mono text-slate-200 placeholder:text-slate-600 outline-none"
                       />
                     </div>
@@ -570,7 +723,7 @@ export const PortalManager: React.FC<PortalManagerProps> = ({
                       <input
                         type="text"
                         value={deviceId}
-                        onChange={(e) => setDeviceId(e.target.value)}
+                        onChange={(e) => setDeviceId(cleanDeviceInput(e.target.value))}
                         placeholder={
                           computedPreview?.deviceId
                             ? `${computedPreview.deviceId.slice(0, 18)}...`
@@ -586,7 +739,7 @@ export const PortalManager: React.FC<PortalManagerProps> = ({
                       <input
                         type="text"
                         value={deviceId2}
-                        onChange={(e) => setDeviceId2(e.target.value)}
+                        onChange={(e) => setDeviceId2(cleanDeviceInput(e.target.value))}
                         placeholder={
                           computedPreview?.deviceId2
                             ? `${computedPreview.deviceId2.slice(0, 18)}...`

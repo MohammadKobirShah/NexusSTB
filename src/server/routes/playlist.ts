@@ -94,19 +94,15 @@ async function resolveChannelStreamUrl(
     portal.extras || {},
     portal.token,
     portal.server_url,
-    portal.portal_base
+    portal.portal_base,
+    portal.random
   );
 
   let rawStreamUrl = await client.createLink(channel.cmd);
 
-  if (!rawStreamUrl) {
-    // Token may have expired — perform fresh handshake + profile session init once
-    const fresh = await client.handshake();
-    if (fresh.success) {
-      updatePortalToken(portal.id, fresh.token, fresh.random || '');
-      await client.getProfile();
-      rawStreamUrl = await client.createLink(channel.cmd);
-    }
+  const newToken = client.getToken();
+  if (newToken && newToken !== portal.token) {
+    updatePortalToken(portal.id, newToken, client.getRandom());
   }
 
   if (!rawStreamUrl) {

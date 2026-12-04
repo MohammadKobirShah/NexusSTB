@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -20,10 +22,10 @@ async function runFinalTests() {
   const baseUrl = 'http://127.0.0.1:3498';
   let sessionCookie = '';
 
-  const pass = (step: number, label: string) => console.log(`  ✅ [${String(step).padStart(2, '0')}/27] ${label}`);
+  const pass = (step: number, label: string) => console.log(`  ✅ [${String(step).padStart(2, '0')}/28] ${label}`);
 
   try {
-    console.log('\n🔬 Running NexusSTB Final Verification Suite (27 Checks)...\n');
+    console.log('\n🔬 Running NexusSTB Final Verification Suite (28 Checks)...\n');
 
     // 01. /data HTTP Protection
     for (const p of ['/data', '/data/', '/data/users_account.json', '/data/portals.json']) {
@@ -934,7 +936,267 @@ ${baseUrl}/demo-stalker/jtv/live/mpd/458
       'JioTV-Go / Jalsha Movies HD Widevine MPD, Shaka form-urlencoded binary EME POST, root-relative /render.dash & __hdnea__ cookie jar verified'
     );
 
-    console.log('\n🎉 ALL 27/27 FINAL TESTS PASSED SUCCESSFULLY!\n');
+    // 28. Strict Stream4K / Ministra 5.6 / XUI.one Device-Locked Stalker Portal Login & Signed create_link
+    const expectedMac = '00:1A:79:00:09:D9';
+    const expectedSn = '3CD783AD56872';
+    const expectedDevId = '1F74B928399040AB9814B2E3F84CE51D7D8165E88F5DEAF142098C1929B478D1';
+    const expectedSig = crypto
+      .createHash('sha256')
+      .update(expectedSn + expectedMac)
+      .digest('hex')
+      .toUpperCase();
+    const expectedHw2 = crypto
+      .createHash('sha1')
+      .update(expectedMac)
+      .digest('hex')
+      .toLowerCase();
+
+    const issuedChallenges = new Map<string, string>(); // token -> random
+    let handshakeCount = 0;
+    let createLinkCalled = false;
+
+    const strictStalkerServer = http.createServer((req, res) => {
+      const reqUrl = new URL(req.url || '/', 'http://127.0.0.1');
+      const rawCookie = String(req.headers.cookie || '');
+
+      // Simulate `/stalker_portal/server/load.php` returning 404 while `/stalker_portal/portal.php` is live!
+      if (reqUrl.pathname === '/stalker_portal/server/load.php') {
+        res.statusCode = 404;
+        res.end('Not Found');
+        return;
+      }
+
+      if (reqUrl.pathname === '/stream/live901.m3u8') {
+        if (reqUrl.searchParams.get('play_token') !== 'S4K_SIGNED_OK') {
+          res.statusCode = 403;
+          res.end('Missing play_token');
+          return;
+        }
+        res.setHeader('Content-Type', 'application/vnd.apple.mpegurl');
+        res.end('#EXTM3U\n#EXT-X-VERSION:3\n#EXTINF:6.0,\nhttp://127.0.0.1:3498/demo-stalker/hls/local/seg-0.ts\n');
+        return;
+      }
+
+      if (reqUrl.pathname !== '/stalker_portal/portal.php') {
+        res.statusCode = 404;
+        res.end('Unknown path');
+        return;
+      }
+
+      // 1. Strictly reject URL-encoded `%3A` MAC cookies (`mac=00%3A1A...`) — require literal colons!
+      if (rawCookie.includes('%3A') || rawCookie.includes('%3a') || !rawCookie.includes(`mac=${expectedMac}`)) {
+        res.statusCode = 403;
+        res.end('Invalid MAC cookie');
+        return;
+      }
+
+      const type = reqUrl.searchParams.get('type');
+      const action = reqUrl.searchParams.get('action');
+
+      if (type === 'stb' && action === 'handshake') {
+        const prehash = reqUrl.searchParams.get('prehash');
+        // Reject raw MAC in prehash (`prehash=00:1A:79...`) — require `0` or empty
+        if (prehash && prehash !== '0') {
+          res.statusCode = 200;
+          res.setHeader('Content-Type', 'application/json');
+          res.end(JSON.stringify({ js: [] }));
+          return;
+        }
+        handshakeCount++;
+        const tok = `S4K_TOK_${handshakeCount}_${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+        const rnd = `s4k_rnd_${crypto.randomBytes(8).toString('hex')}`;
+        issuedChallenges.set(tok, rnd);
+        res.setHeader('Content-Type', 'application/json');
+        res.end(JSON.stringify({ js: { token: tok, random: rnd, not_valid: 0 } }));
+        return;
+      }
+
+      const authHeader = String(req.headers.authorization || '');
+      const bearer = authHeader.replace(/^Bearer\s+/i, '').trim();
+      const expectedRandom = issuedChallenges.get(bearer);
+      if (!bearer || !expectedRandom) {
+        res.setHeader('Content-Type', 'application/json');
+        res.end(JSON.stringify({ js: [] }));
+        return;
+      }
+
+      if (type === 'stb' && action === 'get_profile') {
+        let metricsObj: any = null;
+        try {
+          metricsObj = JSON.parse(reqUrl.searchParams.get('metrics') || '{}');
+        } catch {
+          metricsObj = null;
+        }
+        const snParam = reqUrl.searchParams.get('sn');
+        const dev1Param = reqUrl.searchParams.get('device_id');
+        const dev2Param = reqUrl.searchParams.get('device_id2');
+        const sigParam = reqUrl.searchParams.get('signature');
+        const hw2Param = reqUrl.searchParams.get('hw_version_2');
+
+        const validMetrics =
+          metricsObj &&
+          metricsObj.mac === expectedMac &&
+          metricsObj.sn === expectedSn &&
+          metricsObj.random === expectedRandom &&
+          metricsObj.uid === expectedDevId;
+
+        // Require exact SHA256(snCut + mac) signature so auto-negotiation must retry after empty sig `""`!
+        if (
+          !validMetrics ||
+          snParam !== expectedSn ||
+          dev1Param !== expectedDevId ||
+          dev2Param !== expectedDevId ||
+          hw2Param !== expectedHw2 ||
+          sigParam !== expectedSig
+        ) {
+          // Ministra invalidates handshake token/random after a failed get_profile!
+          issuedChallenges.delete(bearer);
+          res.setHeader('Content-Type', 'application/json');
+          res.end(JSON.stringify({ js: [] }));
+          return;
+        }
+
+        // Ministra active accounts return `status: 0` when unblocked!
+        res.setHeader('Content-Type', 'application/json');
+        res.end(
+          JSON.stringify({
+            js: {
+              id: 50912,
+              fname: 'Stream4K VIP User',
+              login: 's4k_0009d9',
+              status: 0,
+              block_msg: '',
+              expire_billing_date: '2028-06-30 23:59:59',
+              tariff_plan: { name: 'Stream4K Ultra Pack' },
+              parent_password: '1234',
+              storages: { s1: {} },
+            },
+          })
+        );
+        return;
+      }
+
+      if (type === 'itv' && (action === 'get_genres' || action === 'get_all_genres')) {
+        res.setHeader('Content-Type', 'application/json');
+        res.end(JSON.stringify({ js: [{ id: '10', title: 'Bangla Live', censored: 0 }] }));
+        return;
+      }
+
+      if (type === 'itv' && action === 'get_all_channels') {
+        const sPort = (strictStalkerServer.address() as any).port;
+        // Reject non-standard `include_censored=1` to verify clean TiviMate query
+        if (reqUrl.searchParams.has('include_censored')) {
+          res.setHeader('Content-Type', 'application/json');
+          res.end(JSON.stringify({ js: [] }));
+          return;
+        }
+        res.setHeader('Content-Type', 'application/json');
+        res.end(
+          JSON.stringify({
+            js: {
+              total_items: 1,
+              data: [
+                {
+                  id: '901',
+                  name: 'Somoy TV Bangla HD',
+                  number: '1',
+                  tv_genre_id: '10',
+                  // XUI.one / Stream4K style HTTP cmd WITHOUT `ffrt` prefix and WITHOUT play_token yet!
+                  cmd: `http://127.0.0.1:${sPort}/play/live.php?mac=${expectedMac}&stream=901&extension=m3u8`,
+                  hd: 1,
+                  censored: 0,
+                },
+              ],
+            },
+          })
+        );
+        return;
+      }
+
+      if (type === 'itv' && action === 'create_link') {
+        createLinkCalled = true;
+        const sPort = (strictStalkerServer.address() as any).port;
+        res.setHeader('Content-Type', 'application/json');
+        res.end(
+          JSON.stringify({
+            js: {
+              cmd: `ffmpeg http://127.0.0.1:${sPort}/stream/live901.m3u8?play_token=S4K_SIGNED_OK`,
+            },
+          })
+        );
+        return;
+      }
+
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify({ js: [] }));
+    });
+
+    await new Promise<void>((resolve) => strictStalkerServer.listen(0, '127.0.0.1', () => resolve()));
+    const strictPort = (strictStalkerServer.address() as any).port;
+
+    try {
+      // Connect using the EXACT Markdown URL & prefixed credentials format from the user's bug report!
+      const s4kConnectRes = await fetch(`${baseUrl}/api/portals/connect`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Cookie: sessionCookie,
+        },
+        body: JSON.stringify({
+          name: '',
+          url: `[http://127.0.0.1:${strictPort}/stalker_portal/c/](http://127.0.0.1:${strictPort}/stalker_portal/c/)`,
+          mac: 'MAC- 00:1A:79:00:09:D9',
+          model: 'MAG250',
+          sn_cut: 'SN- 3CD783AD56872',
+          device_id:
+            'DEVICE ID 1- 1F74B928399040AB9814B2E3F84CE51D7D8165E88F5DEAF142098C1929B478D1',
+          device_id2:
+            'DEVICE ID 2- 1F74B928399040AB9814B2E3F84CE51D7D8165E88F5DEAF142098C1929B478D1',
+        }),
+      });
+      const s4kConnectJson = await s4kConnectRes.json();
+      assert.equal(
+        s4kConnectRes.status,
+        200,
+        `Expected 200 on strict Stalker connect, got ${s4kConnectRes.status}: ${JSON.stringify(s4kConnectJson)}`
+      );
+      assert.equal(s4kConnectJson.success, true);
+      assert.equal(s4kConnectJson.syncedCount, 1);
+      assert.ok(handshakeCount >= 2, 'Expected signature auto-negotiation re-handshake');
+
+      const connectedPortal = s4kConnectJson.state.portals.find(
+        (p: any) => p.id === s4kConnectJson.portalId
+      );
+      assert.equal(connectedPortal.mac, expectedMac);
+      assert.equal(connectedPortal.profile.status, 'Active');
+      assert.equal(connectedPortal.profile.name, 'Stream4K VIP User');
+      assert.ok(connectedPortal.server_url.endsWith('/stalker_portal/portal.php'));
+
+      // Verify XUI.one / Stream4K `/play/live.php` cmd calls `create_link` and returns signed `play_token`!
+      const s4kResolveRes = await fetch(
+        `${baseUrl}/api/player/resolve/${s4kConnectJson.portalId}/901`,
+        { headers: { Cookie: sessionCookie } }
+      );
+      assert.equal(s4kResolveRes.status, 200);
+      assert.equal(createLinkCalled, true, 'Expected create_link to be called for /play/live.php');
+      const s4kResolved = await s4kResolveRes.json();
+      assert.ok(
+        String(s4kResolved.directStreamUrl || '').includes('play_token=S4K_SIGNED_OK'),
+        'Expected signed play_token=S4K_SIGNED_OK in resolved directStreamUrl'
+      );
+      assert.ok(
+        String(s4kResolved.proxyStreamUrl || '').includes('/playlist.m3u?id=901'),
+        'Expected valid proxyStreamUrl for resolved Stream4K channel'
+      );
+    } finally {
+      strictStalkerServer.close();
+    }
+    pass(
+      28,
+      'Strict Stream4K / Ministra 5.6 / XUI.one device-locked Stalker login (raw MAC cookie, prehash=0, random/sn/uid metrics, signature negotiation, Markdown/prefixed inputs & signed create_link) verified'
+    );
+
+    console.log('\n🎉 ALL 28/28 FINAL TESTS PASSED SUCCESSFULLY!\n');
   } finally {
     server.close();
     fs.rmSync(tmpDataDir, { recursive: true, force: true });
