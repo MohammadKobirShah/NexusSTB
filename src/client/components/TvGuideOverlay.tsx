@@ -7,9 +7,11 @@ import {
   X,
   ChevronRight,
   Tv,
+  Clock,
 } from 'lucide-react';
 import { api } from '../api';
 import type { ChannelItem, GenreSummary } from '../types';
+import { formatLocalClock, getLocalTimezoneInfo } from '../timezone';
 
 interface TvGuideOverlayProps {
   open: boolean;
@@ -47,6 +49,17 @@ export const TvGuideOverlay: React.FC<TvGuideOverlayProps> = ({
   const [focusedChannelIdx, setFocusedChannelIdx] = useState(0);
   const [search, setSearch] = useState('');
   const [renderLimit, setRenderLimit] = useState(150);
+  const tzInfo = getLocalTimezoneInfo();
+  const [localClock, setLocalClock] = useState(() => formatLocalClock(new Date()));
+
+  useEffect(() => {
+    if (!open) return;
+    setLocalClock(formatLocalClock(new Date()));
+    const id = window.setInterval(() => {
+      setLocalClock(formatLocalClock(new Date()));
+    }, 10_000);
+    return () => window.clearInterval(id);
+  }, [open]);
 
   const bouquetRefs = useRef<Array<HTMLButtonElement | null>>([]);
   const channelRefs = useRef<Array<HTMLDivElement | null>>([]);
@@ -317,14 +330,25 @@ export const TvGuideOverlay: React.FC<TvGuideOverlayProps> = ({
             </div>
           </div>
 
-          <button
-            type="button"
-            onClick={onClose}
-            className="px-3 py-1.5 rounded-xl bg-slate-800/90 hover:bg-slate-700 text-slate-200 border border-slate-700 text-xs font-semibold flex items-center gap-1.5 cursor-pointer shrink-0"
-          >
-            <X className="w-4 h-4" />
-            <span>Close</span>
-          </button>
+          <div className="flex items-center gap-2 shrink-0">
+            <div
+              title={`Local Timezone: ${tzInfo.timeZone}`}
+              className="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl bg-slate-900/90 border border-slate-700/80 text-xs font-mono text-sky-200"
+            >
+              <Clock className="w-3.5 h-3.5 text-sky-400" />
+              <span className="font-bold">{localClock}</span>
+              <span className="text-[10px] text-slate-400">{tzInfo.offsetLabel}</span>
+            </div>
+
+            <button
+              type="button"
+              onClick={onClose}
+              className="px-3 py-1.5 rounded-xl bg-slate-800/90 hover:bg-slate-700 text-slate-200 border border-slate-700 text-xs font-semibold flex items-center gap-1.5 cursor-pointer shrink-0 focus-visible:ring-2 focus-visible:ring-sky-400 outline-none"
+            >
+              <X className="w-4 h-4" />
+              <span>Close</span>
+            </button>
+          </div>
         </div>
 
         {/* Two-Column Leanback Body */}

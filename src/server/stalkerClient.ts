@@ -636,15 +636,30 @@ export class StalkerClient {
 
     return list
       .filter((item: any) => item && typeof item === 'object')
-      .map((item: any, idx: number) => ({
-        id: String(item.id ?? idx),
-        name: String(item.name ?? 'Program').trim(),
-        descr: String(item.descr ?? '').trim(),
-        startTimestamp: Number(item.start_timestamp ?? 0),
-        stopTimestamp: Number(item.stop_timestamp ?? 0),
-        time: String(item.t_time ?? item.time ?? ''),
-        timeTo: String(item.t_time_to ?? item.time_to ?? ''),
-      }));
+      .map((item: any, idx: number) => {
+        const parseUtcEpochFallback = (rawTs: unknown, rawDt: unknown): number => {
+          const num = Number(rawTs ?? 0);
+          if (Number.isFinite(num) && num > 0) return Math.floor(num);
+          const str = String(rawDt ?? '').trim();
+          const m = str.match(/^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}(?::\d{2})?)$/);
+          if (m) {
+            const hhmmss = m[2].length === 5 ? `${m[2]}:00` : m[2];
+            const ms = Date.parse(`${m[1]}T${hhmmss}Z`);
+            if (!Number.isNaN(ms)) return Math.floor(ms / 1000);
+          }
+          return 0;
+        };
+
+        return {
+          id: String(item.id ?? idx),
+          name: String(item.name ?? 'Program').trim(),
+          descr: String(item.descr ?? '').trim(),
+          startTimestamp: parseUtcEpochFallback(item.start_timestamp, item.time),
+          stopTimestamp: parseUtcEpochFallback(item.stop_timestamp, item.time_to),
+          time: String(item.t_time ?? item.time ?? ''),
+          timeTo: String(item.t_time_to ?? item.time_to ?? ''),
+        };
+      });
   }
 
   public async createLink(rawCmd: string): Promise<string> {

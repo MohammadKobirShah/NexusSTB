@@ -21,6 +21,7 @@ import type {
   PortalConfig,
   PortalsState,
 } from '../types';
+import { formatIsoInLocalTz } from '../timezone';
 
 const STB_MODELS = [
   'MAG250',
@@ -341,6 +342,7 @@ export const PortalManager: React.FC<PortalManagerProps> = ({
                       </div>
                       <div className="text-xs font-mono text-slate-400 truncate mt-1">
                         {p.mac} • {p.url}
+                        {p.lastSyncedAt ? ` • Synced ${formatIsoInLocalTz(p.lastSyncedAt)}` : ''}
                       </div>
                     </div>
 
