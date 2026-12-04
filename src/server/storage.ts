@@ -185,6 +185,12 @@ export function loadUserAccount(): UserAccount | null {
         enabled: Boolean(rawProxy.enabled),
         url: normalizeProxyUrl(String(rawProxy.url || '')),
         scope: validProxyScope(rawProxy.scope),
+        fallbacks: Array.isArray(rawProxy.fallbacks)
+          ? (rawProxy.fallbacks as unknown[])
+              .map((u) => normalizeProxyUrl(String(u || '')))
+              .filter(Boolean)
+              .slice(0, 30)
+          : undefined,
       }
     : {
         enabled: Boolean(envProxyUrl),
@@ -278,6 +284,23 @@ export function resolveEffectiveProxyUrl(
     return '';
   }
   return normalizeProxyUrl(globalProxy.url);
+}
+
+export function resolveFallbackProxyUrls(
+  portal: Pick<PortalConfig, 'isDemo' | 'proxyMode' | 'proxyUrl'> | null | undefined,
+  trafficKind: 'portal' | 'stream'
+): string[] {
+  if (portal?.isDemo || portal?.proxyMode === 'direct' || portal?.proxyMode === 'custom') {
+    return [];
+  }
+  const user = loadUserAccount();
+  const globalProxy = user?.outboundProxy;
+  if (!globalProxy || !globalProxy.enabled || !Array.isArray(globalProxy.fallbacks)) {
+    return [];
+  }
+  if (globalProxy.scope === 'portal_auth' && trafficKind === 'stream') return [];
+  if (globalProxy.scope === 'streams_only' && trafficKind === 'portal') return [];
+  return globalProxy.fallbacks;
 }
 
 export function sanitizePortalsStateForClient(state: PortalsState): PortalsState {

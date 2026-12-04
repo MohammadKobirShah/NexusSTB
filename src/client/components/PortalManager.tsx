@@ -19,6 +19,7 @@ import {
 } from 'lucide-react';
 import { api } from '../api';
 import type {
+  BatchProxyScanResponse,
   ComputedDeviceInfo,
   PortalConfig,
   PortalProxyMode,
@@ -185,6 +186,10 @@ export const PortalManager: React.FC<PortalManagerProps> = ({
   const [firewallBlockError, setFirewallBlockError] = useState<string | null>(null);
   const [showWorkerHelper, setShowWorkerHelper] = useState(false);
   const [copiedWorkerCode, setCopiedWorkerCode] = useState(false);
+  const [showPortalBatchScanner, setShowPortalBatchScanner] = useState(false);
+  const [portalBatchText, setPortalBatchText] = useState('');
+  const [scanningPortalBatch, setScanningPortalBatch] = useState(false);
+  const [portalBatchResult, setPortalBatchResult] = useState<BatchProxyScanResponse | null>(null);
   const [computedPreview, setComputedPreview] = useState<ComputedDeviceInfo | null>(null);
 
   const applySmartBlockIfPresent = (rawText: string): boolean => {
@@ -985,16 +990,81 @@ export const PortalManager: React.FC<PortalManagerProps> = ({
                         <span className="font-mono text-slate-300">ip:port:user:pass</span> &amp;{' '}
                         <span className="font-mono text-slate-300">Cloudflare Worker</span>.
                       </span>
-                      <button
-                        type="button"
-                        onClick={() => setShowWorkerHelper((v) => !v)}
-                        className="text-sky-400 hover:text-sky-300 font-semibold cursor-pointer"
-                      >
-                        {showWorkerHelper
-                          ? 'Hide Free Worker Script'
-                          : 'Need a Free Proxy? Copy Cloudflare Worker Script'}
-                      </button>
+                      <div className="flex items-center gap-3">
+                        <button
+                          type="button"
+                          onClick={() => setShowPortalBatchScanner((v) => !v)}
+                          className="text-purple-300 hover:text-purple-200 font-semibold cursor-pointer"
+                        >
+                          {showPortalBatchScanner ? 'Hide YAML Scanner' : 'Bulk Scan Clash YAML'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setShowWorkerHelper((v) => !v)}
+                          className="text-sky-400 hover:text-sky-300 font-semibold cursor-pointer"
+                        >
+                          {showWorkerHelper
+                            ? 'Hide Free Worker Script'
+                            : 'Copy Free CF Worker Script'}
+                        </button>
+                      </div>
                     </div>
+
+                    {showPortalBatchScanner && (
+                      <div className="p-3 rounded-xl bg-slate-900/95 border border-purple-500/35 space-y-2 text-[11px]">
+                        <div className="font-semibold text-purple-200">
+                          Paste Clash YAML (<span className="font-mono">proxies:</span>) or Multi-Line Proxy List
+                        </div>
+                        <textarea
+                          rows={4}
+                          value={portalBatchText}
+                          onChange={(e) => setPortalBatchText(e.target.value)}
+                          placeholder={'proxies:\n  - name: "Server-1"\n    type: socks5\n    server: 103.x.x.x\n    port: 1080\n    username: "@bdiix_bypass"\n    password: "@bdiix_bypass"'}
+                          className="w-full bg-slate-950 border border-slate-800 rounded-lg p-2 font-mono text-[10px] text-slate-200 outline-none"
+                        />
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            disabled={scanningPortalBatch || !portalBatchText.trim()}
+                            onClick={async () => {
+                              setScanningPortalBatch(true);
+                              setPortalBatchResult(null);
+                              try {
+                                const res = await api.testProxiesBatch({
+                                  rawInput: portalBatchText,
+                                  targetUrl: url.trim() || undefined,
+                                });
+                                setPortalBatchResult(res);
+                                if (res.fastest) {
+                                  setProxyUrl(res.fastest.proxyUrl);
+                                  showToast(
+                                    'success',
+                                    `Found ${res.onlineCount}/${res.total} LIVE proxies! Auto-selected fastest: ${res.fastest.name} (${res.fastest.latencyMs}ms)`
+                                  );
+                                } else {
+                                  showToast(
+                                    'error',
+                                    `0/${res.total} proxies reachable from this server network.`
+                                  );
+                                }
+                              } catch (err) {
+                                showToast('error', (err as Error).message || 'Scan failed');
+                              } finally {
+                                setScanningPortalBatch(false);
+                              }
+                            }}
+                            className="px-3 py-1.5 rounded-lg bg-purple-600 hover:bg-purple-500 disabled:opacity-45 text-white font-semibold cursor-pointer"
+                          >
+                            {scanningPortalBatch ? 'Scanning...' : 'Scan All & Pick Fastest'}
+                          </button>
+                          {portalBatchResult && (
+                            <span className="text-slate-300 font-mono">
+                              {portalBatchResult.onlineCount}/{portalBatchResult.total} LIVE
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    )}
 
                     {showWorkerHelper && (
                       <div className="p-3 rounded-xl bg-slate-900/95 border border-sky-500/30 space-y-2 text-[11px]">

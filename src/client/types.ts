@@ -8,6 +8,7 @@ export interface OutboundProxyState {
   url: string;
   masked: string;
   scope: OutboundProxyScope;
+  fallbacks?: string[];
 }
 
 export interface ProxyTestResult {
@@ -21,6 +22,28 @@ export interface ProxyTestResult {
   country?: string;
   isp?: string;
   targetTested?: string;
+}
+
+export interface BatchProxyScanItem {
+  name: string;
+  proxyUrl: string;
+  maskedProxy: string;
+  protocol: string;
+  online: boolean;
+  latencyMs: number;
+  statusCode: number;
+  exitIp?: string;
+  country?: string;
+  isp?: string;
+  error?: string;
+}
+
+export interface BatchProxyScanResponse {
+  success: boolean;
+  total: number;
+  onlineCount: number;
+  fastest: BatchProxyScanItem | null;
+  results: BatchProxyScanItem[];
 }
 
 export interface ComputedDeviceInfo {
