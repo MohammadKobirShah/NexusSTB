@@ -1198,10 +1198,38 @@ ${baseUrl}/demo-stalker/jtv/live/mpd/458
     );
 
     // 29. Outbound Proxy Support (SOCKS5 Auth + Remote DNS ATYP=0x03, HTTP Forward Proxy `ip:port:user:pass`, Per-Portal & Global Proxy + Stream/Segment Relay)
-    const { normalizeProxyUrl, validateProxyUrl } = await import('../src/server/proxyAgent.js');
+    const { normalizeProxyUrl, validateProxyUrl, parseProxyBatchInput } = await import(
+      '../src/server/proxyAgent.js'
+    );
     assert.equal(
       normalizeProxyUrl('185.199.229.156:7492:vipuser:p@ss:word'),
       'http://vipuser:p%40ss%3Aword@185.199.229.156:7492'
+    );
+    assert.equal(
+      normalizeProxyUrl('socks5://@bdiix_bypass:@bdiix_bypass@103.143.139.173:6969'),
+      'socks5://%40bdiix_bypass:%40bdiix_bypass@103.143.139.173:6969'
+    );
+    const parsedClashBatch = parseProxyBatchInput(`proxies:
+  - name: "CIRCLE-Server-33"
+    type: socks5
+    server: [circle.bypassempire.com](http://circle.bypassempire.com)
+    port: 6969
+    username: "@bdiix_bypass"
+    password: "@bdiix_bypass"
+  - name: "Server-57"
+    type: socks5
+    server: 202.74.243.130
+    port: 1052
+    username: JoshBDIX.Giveaway
+    password: '[t.me](http://t.me)@josharmy007'`);
+    assert.equal(parsedClashBatch.length, 2);
+    assert.equal(
+      parsedClashBatch[0].proxyUrl,
+      'socks5://%40bdiix_bypass:%40bdiix_bypass@circle.bypassempire.com:6969'
+    );
+    assert.equal(
+      parsedClashBatch[1].proxyUrl,
+      'socks5://JoshBDIX.Giveaway:t.me%40josharmy007@202.74.243.130:1052'
     );
     assert.equal(
       normalizeProxyUrl('socks5://1.2.3.4:1080:u1:p1'),
@@ -1459,6 +1487,39 @@ ${baseUrl}/demo-stalker/jtv/live/mpd/458
       const okProxyJson = await okProxyRes.json();
       assert.equal(okProxyJson.success, true);
       assert.equal(okProxyJson.protocol, 'SOCKS5');
+
+      // 29b-2. Parallel Clash YAML batch proxy scanner (`POST /api/auth/test-proxies-batch`)
+      const batchScanRes = await fetch(`${baseUrl}/api/auth/test-proxies-batch`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: sessionCookie },
+        body: JSON.stringify({
+          rawInput: `proxies:
+  - name: "Dead-SOCKS"
+    type: socks5
+    server: 127.0.0.1
+    port: ${socksPort}
+    username: "vipuser"
+    password: "wrong"
+  - name: "Live-SOCKS5"
+    type: socks5
+    server: 127.0.0.1
+    port: ${socksPort}
+    username: "vipuser"
+    password: "vipsecret"
+  - name: "Live-HTTP"
+    type: http
+    server: 127.0.0.1
+    port: ${httpProxyPort}
+    username: "httpuser"
+    password: "httppass"`,
+          targetUrl: 'http://tv.blocked-isp.invalid/stalker_portal/c/',
+        }),
+      });
+      assert.equal(batchScanRes.status, 200);
+      const batchScanJson = await batchScanRes.json();
+      assert.equal(batchScanJson.total, 3);
+      assert.equal(batchScanJson.onlineCount, 2);
+      assert.ok(batchScanJson.fastest?.online === true);
 
       // 29c. Connect Stalker portal on `.invalid` DNS domain using Per-Portal Custom SOCKS5 Proxy!
       const socksPortalRes = await fetch(`${baseUrl}/api/portals/connect`, {

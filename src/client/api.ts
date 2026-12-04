@@ -1,5 +1,6 @@
 import type {
   AuthStatusResponse,
+  BatchProxyScanResponse,
   ChannelStore,
   ComputedDeviceInfo,
   EpgEntry,
@@ -227,6 +228,7 @@ export const api = {
       enabled?: boolean;
       url?: string;
       scope?: OutboundProxyScope;
+      fallbacks?: string[];
     };
     playlistTokenEnabled?: boolean;
     primaryLanguage?: SupportedPriorityLang;
@@ -247,6 +249,12 @@ export const api = {
 
   testProxy: (payload: { proxyUrl: string; targetUrl?: string }) =>
     requestJson<ProxyTestResult>('/api/auth/test-proxy', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  testProxiesBatch: (payload: { rawInput: string; targetUrl?: string }) =>
+    requestJson<BatchProxyScanResponse>('/api/auth/test-proxies-batch', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),

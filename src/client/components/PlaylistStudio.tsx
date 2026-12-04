@@ -21,6 +21,7 @@ import {
 import { api } from '../api';
 import { saveBrowserVault, getLastVaultSyncTime } from '../vaultStorage';
 import type {
+  BatchProxyScanResponse,
   ChannelStore,
   OutboundProxyScope,
   PortalConfig,
@@ -65,6 +66,10 @@ export const PlaylistStudio: React.FC<PlaylistStudioProps> = ({
   const [savingProxy, setSavingProxy] = useState(false);
   const [testingProxy, setTestingProxy] = useState(false);
   const [proxyTestResult, setProxyTestResult] = useState<ProxyTestResult | null>(null);
+  const [showBatchScanner, setShowBatchScanner] = useState(false);
+  const [batchRawInput, setBatchRawInput] = useState('');
+  const [scanningBatch, setScanningBatch] = useState(false);
+  const [batchScanResult, setBatchScanResult] = useState<BatchProxyScanResponse | null>(null);
 
   // Password Change State
   const [currentPassword, setCurrentPassword] = useState('');
@@ -865,12 +870,20 @@ export const PlaylistStudio: React.FC<PlaylistStudioProps> = ({
                   <span>{testingProxy ? 'Testing Proxy...' : 'Test Proxy Connection'}</span>
                 </button>
 
+                <button
+                  type="button"
+                  onClick={() => setShowBatchScanner((v) => !v)}
+                  className="px-3.5 py-2 rounded-xl bg-sky-500/15 hover:bg-sky-500/25 border border-sky-500/35 text-sky-300 font-semibold text-xs cursor-pointer transition"
+                >
+                  {showBatchScanner ? 'Hide Bulk YAML Scanner' : 'Bulk Scan Clash YAML / List'}
+                </button>
+
                 {user.outboundProxy?.url && (
                   <button
                     type="button"
                     onClick={async () => {
                       const res = await api.updateSettings({
-                        outboundProxy: { enabled: false, url: '', scope: 'all' },
+                        outboundProxy: { enabled: false, url: '', scope: 'all', fallbacks: [] },
                       });
                       setProxyUrlInput('');
                       setProxyTestResult(null);
@@ -885,7 +898,7 @@ export const PlaylistStudio: React.FC<PlaylistStudioProps> = ({
               </div>
 
               <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-mono text-slate-400">
-                {['HTTP', 'HTTPS', 'SOCKS5 / SOCKS5h', 'SOCKS4', 'ip:port:user:pass', 'CF Worker'].map(
+                {['HTTP', 'HTTPS', 'SOCKS5 / SOCKS5h', 'Clash YAML', 'ip:port:user:pass', 'CF Worker'].map(
                   (tag) => (
                     <span
                       key={tag}
@@ -897,6 +910,157 @@ export const PlaylistStudio: React.FC<PlaylistStudioProps> = ({
                 )}
               </div>
             </div>
+
+            {showBatchScanner && (
+              <div className="p-4 rounded-2xl bg-slate-950/90 border border-sky-500/30 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="font-bold text-white text-xs">
+                      Bulk Live Proxy Scanner (Clash / Mihomo YAML or Multi-Line Proxy List)
+                    </div>
+                    <p className="text-[11px] text-slate-400">
+                      Paste your entire <span className="font-mono text-sky-300">proxies:</span> YAML block or multiple{' '}
+                      <span className="font-mono text-sky-300">socks5://</span> / <span className="font-mono text-sky-300">http://</span> lines to test all servers in parallel and auto-select the fastest live BDIX/residential server!
+                    </p>
+                  </div>
+                </div>
+
+                <textarea
+                  rows={5}
+                  value={batchRawInput}
+                  onChange={(e) => setBatchRawInput(e.target.value)}
+                  placeholder={'proxies:\n  - name: "Server-1"\n    type: socks5\n    server: 103.x.x.x\n    port: 1080\n    username: "@bdiix_bypass"\n    password: "@bdiix_bypass"'}
+                  className="w-full bg-slate-900 border border-slate-800 focus:border-sky-500 rounded-xl p-3 text-[11px] font-mono text-slate-200 placeholder:text-slate-600 outline-none"
+                />
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={scanningBatch || !batchRawInput.trim()}
+                    onClick={async () => {
+                      setScanningBatch(true);
+                      setBatchScanResult(null);
+                      try {
+                        const res = await api.testProxiesBatch({
+                          rawInput: batchRawInput,
+                          targetUrl: activePortal && !activePortal.isDemo ? activePortal.url : undefined,
+                        });
+                        setBatchScanResult(res);
+                        if (res.fastest) {
+                          setProxyUrlInput(res.fastest.proxyUrl);
+                          showToast(
+                            'success',
+                            `Found ${res.onlineCount}/${res.total} LIVE proxies! Fastest: ${res.fastest.name} (${res.fastest.latencyMs}ms)`
+                          );
+                        } else {
+                          showToast(
+                            'error',
+                            `Tested ${res.total} proxies — 0 reachable from this server network.`
+                          );
+                        }
+                      } catch (err) {
+                        showToast('error', (err as Error).message || 'Bulk proxy scan failed');
+                      } finally {
+                        setScanningBatch(false);
+                      }
+                    }}
+                    className="px-4 py-2 rounded-xl bg-sky-500 hover:bg-sky-400 disabled:opacity-45 text-slate-950 font-bold text-xs flex items-center gap-1.5 cursor-pointer transition"
+                  >
+                    <Activity className={`w-3.5 h-3.5 ${scanningBatch ? 'animate-spin' : ''}`} />
+                    <span>{scanningBatch ? 'Scanning All Proxies...' : 'Scan All Proxies Now'}</span>
+                  </button>
+
+                  {batchScanResult && batchScanResult.onlineCount > 0 && batchScanResult.fastest && (
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const liveList = batchScanResult.results.filter((r) => r.online);
+                        const primary = liveList[0];
+                        const backups = liveList.slice(1).map((r) => r.proxyUrl);
+                        const res = await api.updateSettings({
+                          outboundProxy: {
+                            enabled: true,
+                            url: primary.proxyUrl,
+                            scope: proxyScope,
+                            fallbacks: backups,
+                          },
+                        });
+                        onUserUpdated(res.user);
+                        setProxyUrlInput(primary.proxyUrl);
+                        showToast(
+                          'success',
+                          `Applied fastest proxy "${primary.name}" (${primary.latencyMs}ms) + ${backups.length} backup proxy(s)!`
+                        );
+                      }}
+                      className="px-4 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-bold text-xs cursor-pointer transition"
+                    >
+                      Apply Fastest ({batchScanResult.fastest.name} • {batchScanResult.fastest.latencyMs}ms) + {Math.max(0, batchScanResult.onlineCount - 1)} Backups
+                    </button>
+                  )}
+                </div>
+
+                {batchScanResult && (
+                  <div className="max-h-56 overflow-y-auto rounded-xl border border-slate-800 divide-y divide-slate-800/80 bg-slate-950">
+                    {batchScanResult.results.map((item, idx) => (
+                      <div
+                        key={`${item.name}-${idx}`}
+                        className="px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-[11px]"
+                      >
+                        <div className="flex items-center gap-2 min-w-0">
+                          <span
+                            className={`px-1.5 py-0.5 rounded font-mono text-[10px] font-bold ${
+                              item.online
+                                ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/35'
+                                : 'bg-rose-500/15 text-rose-300 border border-rose-500/25'
+                            }`}
+                          >
+                            {item.online ? `LIVE ${item.latencyMs}ms` : 'OFFLINE'}
+                          </span>
+                          <span className="font-semibold text-white truncate">{item.name}</span>
+                          <span className="font-mono text-slate-400 truncate hidden sm:inline">
+                            {item.maskedProxy}
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-2">
+                          {item.online ? (
+                            <>
+                              {item.exitIp && (
+                                <span className="font-mono text-emerald-300">
+                                  {item.exitIp}
+                                  {item.country ? ` (${item.country})` : ''}
+                                </span>
+                              )}
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  const res = await api.updateSettings({
+                                    outboundProxy: {
+                                      enabled: true,
+                                      url: item.proxyUrl,
+                                      scope: proxyScope,
+                                    },
+                                  });
+                                  onUserUpdated(res.user);
+                                  setProxyUrlInput(item.proxyUrl);
+                                  showToast('success', `Activated proxy "${item.name}"!`);
+                                }}
+                                className="px-2.5 py-1 rounded-lg bg-purple-600 hover:bg-purple-500 text-white font-semibold cursor-pointer"
+                              >
+                                Use
+                              </button>
+                            </>
+                          ) : (
+                            <span className="text-slate-500 font-mono truncate max-w-[240px]">
+                              {item.error || 'Unreachable'}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
 
             {proxyTestResult && (
               <div className="p-3 rounded-xl bg-emerald-500/10 border border-emerald-500/30 font-mono text-[11px] text-emerald-300 flex flex-wrap items-center justify-between gap-2">

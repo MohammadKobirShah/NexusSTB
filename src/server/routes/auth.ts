@@ -28,6 +28,7 @@ import { MAG_USER_AGENT } from '../config.js';
 import { httpFetchBuffer } from '../httpHelper.js';
 import {
   maskProxyUrl,
+  parseProxyBatchInput,
   validateProxyUrl,
   type OutboundProxyScope,
 } from '../proxyAgent.js';
@@ -76,6 +77,7 @@ export function formatSafeUser(user: NonNullable<ReturnType<typeof loadUserAccou
       url: user.outboundProxy?.url || '',
       masked: maskProxyUrl(user.outboundProxy?.url || ''),
       scope: user.outboundProxy?.scope || 'all',
+      fallbacks: user.outboundProxy?.fallbacks || [],
     },
     xorKeyPreview: `${user.xor_key.slice(0, 8)}••••••••••••••••${user.xor_key.slice(-6)}`,
     playlistTokenEnabled: user.playlistTokenEnabled,
@@ -543,6 +545,13 @@ export function createAuthRouter(): Router {
       if (isValidScope(outboundProxy.scope)) {
         user.outboundProxy.scope = outboundProxy.scope;
       }
+      if (Array.isArray(outboundProxy.fallbacks)) {
+        user.outboundProxy.fallbacks = outboundProxy.fallbacks
+          .map((raw: unknown) => validateProxyUrl(String(raw || '')))
+          .filter((c: { valid: boolean; normalized: string }) => c.valid && Boolean(c.normalized))
+          .map((c: { normalized: string }) => c.normalized)
+          .slice(0, 30);
+      }
     }
     if (typeof playlistTokenEnabled === 'boolean') {
       user.playlistTokenEnabled = playlistTokenEnabled;
@@ -738,6 +747,146 @@ export function createAuthRouter(): Router {
       res.status(400).json({
         success: false,
         error: lastErr || 'Could not reach test endpoint through this proxy.',
+      });
+    })
+  );
+
+  // Parallel Batch Proxy Scanner (Supports Clash/Mihomo YAML `proxies:` blocks & multi-line proxy lists!)
+  router.post(
+    '/test-proxies-batch',
+    requireAuth,
+    asyncHandler(async (req, res) => {
+      const rawInput = String(req.body?.rawInput || '').trim();
+      const rawTarget = String(req.body?.targetUrl || '').trim();
+
+      if (!rawInput) {
+        res.status(400).json({
+          error: 'Paste a Clash YAML `proxies:` list or multi-line proxy URLs to scan.',
+        });
+        return;
+      }
+
+      const parsedItems = parseProxyBatchInput(rawInput).slice(0, 100);
+      if (parsedItems.length === 0) {
+        res.status(400).json({
+          error: 'No valid HTTP/SOCKS5 proxies found in input.',
+        });
+        return;
+      }
+
+      let customTarget = '';
+      if (rawTarget) {
+        const cleanTarget = sanitizeStalkerPortalUrl(rawTarget);
+        try {
+          const parsedT = new URL(cleanTarget);
+          const lowerH = parsedT.hostname.toLowerCase();
+          if (lowerH !== '169.254.169.254' && lowerH !== 'metadata.google.internal') {
+            customTarget = parsedT.toString();
+          }
+        } catch {
+          customTarget = '';
+        }
+      }
+
+      const probeUrl =
+        customTarget || 'http://ip-api.com/json/?fields=status,query,countryCode,isp';
+
+      const probeSingle = async (entry: { name: string; proxyUrl: string }) => {
+        const check = validateProxyUrl(entry.proxyUrl);
+        if (!check.valid || !check.normalized) {
+          return {
+            name: entry.name,
+            proxyUrl: entry.proxyUrl,
+            maskedProxy: maskProxyUrl(entry.proxyUrl),
+            protocol: 'INVALID',
+            online: false,
+            latencyMs: 0,
+            statusCode: 0,
+            error: check.error || 'Invalid proxy URL',
+          };
+        }
+
+        const t0 = Date.now();
+        const probe = await httpFetchBuffer(probeUrl, {
+          headers: {
+            'User-Agent': resolveStalkerUserAgent('chrome-stb'),
+            'Accept-Language': 'en-US,en;q=0.9',
+          },
+          timeoutMs: 6_500,
+          proxyUrl: check.normalized,
+        });
+        const latencyMs = Date.now() - t0;
+
+        let exitIp: string | undefined;
+        let country: string | undefined;
+        let isp: string | undefined;
+
+        if (!customTarget && probe.statusCode === 200 && probe.body) {
+          try {
+            const j = JSON.parse(probe.body);
+            exitIp = String(j.query || j.ip || '').trim() || undefined;
+            country = String(j.countryCode || '').trim() || undefined;
+            isp = String(j.isp || '').trim() || undefined;
+          } catch {
+            // ignore
+          }
+        }
+
+        const isCfBlock =
+          probe.statusCode === 403 &&
+          /cloudflare|cf-ray|access denied/i.test(probe.body || '');
+
+        const online =
+          probe.statusCode > 0 &&
+          probe.statusCode !== 407 &&
+          probe.statusCode < 500 &&
+          !isCfBlock;
+
+        return {
+          name: entry.name,
+          proxyUrl: check.normalized,
+          maskedProxy: check.masked || maskProxyUrl(check.normalized),
+          protocol: (check.protocol || 'http').toUpperCase(),
+          online,
+          latencyMs,
+          statusCode: probe.statusCode,
+          exitIp,
+          country,
+          isp,
+          error: online
+            ? undefined
+            : isCfBlock
+              ? 'Blocked by portal Cloudflare (HTTP 403)'
+              : probe.error || `HTTP ${probe.statusCode}`,
+        };
+      };
+
+      const results: Array<Awaited<ReturnType<typeof probeSingle>>> = new Array(
+        parsedItems.length
+      );
+      let cursor = 0;
+      const concurrency = Math.min(12, parsedItems.length);
+      await Promise.all(
+        Array.from({ length: concurrency }, async () => {
+          while (cursor < parsedItems.length) {
+            const idx = cursor++;
+            results[idx] = await probeSingle(parsedItems[idx]);
+          }
+        })
+      );
+
+      results.sort((a, b) => {
+        if (a.online !== b.online) return a.online ? -1 : 1;
+        return a.latencyMs - b.latencyMs;
+      });
+
+      const onlineList = results.filter((r) => r.online);
+      res.json({
+        success: true,
+        total: results.length,
+        onlineCount: onlineList.length,
+        fastest: onlineList[0] || null,
+        results,
       });
     })
   );

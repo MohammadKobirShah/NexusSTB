@@ -12,6 +12,7 @@ export interface OutboundProxySettings {
   enabled: boolean;
   url: string;
   scope: OutboundProxyScope;
+  fallbacks?: string[];
 }
 
 export type ParsedProxyProtocol =
@@ -48,16 +49,61 @@ const BLOCKED_METADATA_HOSTS = new Set([
  * - Host:port without scheme: `185.199.229.156:8080` -> `http://185.199.229.156:8080`
  * - Cloudflare Worker / HTTP Relay: `https://my-worker.workers.dev/?url=` or `worker://https://.../?url=`
  */
+export interface BatchProxyEntry {
+  name: string;
+  proxyUrl: string;
+}
+
+function unwrapInlineMarkdown(input: string): string {
+  // If the entire string is `[label](url)` where `url` has a path/query (like a Worker URL), keep `url`;
+  // otherwise replace inline `[domain](http://domain)` auto-links (like `[t.me](http://t.me)@josharmy007`) with `label`!
+  const trimmed = input.trim();
+  const wholeMatch = trimmed.match(/^\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)$/i);
+  if (wholeMatch) {
+    const [, label, target] = wholeMatch;
+    const strippedTarget = target.replace(/^https?:\/\//i, '').replace(/\/+$/, '');
+    if (strippedTarget.toLowerCase() === label.trim().toLowerCase()) {
+      return label.trim();
+    }
+    return target.trim();
+  }
+  return input.replace(/\[([^\]]+)\]\(https?:\/\/[^)\s]+\)/gi, '$1');
+}
+
+function safeReencodeCredential(val: string): string {
+  try {
+    return encodeURIComponent(decodeURIComponent(val));
+  } catch {
+    return encodeURIComponent(val);
+  }
+}
+
+function encodeRawAtInSchemeAuthority(urlWithScheme: string): string {
+  const schemeMatch = urlWithScheme.match(/^([a-zA-Z0-9+.-]+:\/\/)(.*)$/);
+  if (!schemeMatch) return urlWithScheme;
+  const [, prefix, rest] = schemeMatch;
+  const slashIdx = rest.indexOf('/');
+  const authority = slashIdx >= 0 ? rest.slice(0, slashIdx) : rest;
+  const pathRest = slashIdx >= 0 ? rest.slice(slashIdx) : '';
+
+  const lastAt = authority.lastIndexOf('@');
+  if (lastAt <= 0) return urlWithScheme;
+
+  const userinfo = authority.slice(0, lastAt);
+  const hostport = authority.slice(lastAt + 1);
+  const colonIdx = userinfo.indexOf(':');
+  const encodedUserInfo =
+    colonIdx >= 0
+      ? `${safeReencodeCredential(userinfo.slice(0, colonIdx))}:${safeReencodeCredential(userinfo.slice(colonIdx + 1))}`
+      : safeReencodeCredential(userinfo);
+
+  return `${prefix}${encodedUserInfo}@${hostport}${pathRest}`;
+}
+
 export function normalizeProxyUrl(raw: string | undefined | null): string {
   if (!raw) return '';
-  let clean = String(raw).trim();
+  let clean = unwrapInlineMarkdown(String(raw)).trim();
   if (!clean) return '';
-
-  // Unwrap Markdown [label](url) if pasted from chat
-  const mdMatch = clean.match(/\]\(([^)\s]+)\)/);
-  if (mdMatch?.[1]) {
-    clean = mdMatch[1].trim();
-  }
 
   // Strip common pasted prefixes like "PROXY:", "Proxy-", "SOCKS5 -"
   clean = clean
@@ -77,30 +123,45 @@ export function normalizeProxyUrl(raw: string | undefined | null): string {
     return `worker://${clean}`;
   }
 
-  // Handle `socks5://host:port:user:pass` or `http://host:port:user:pass` (4 colon-separated segments after scheme, no `@`)
-  const schemeColonShorthand = clean.match(
-    /^(https?|socks5h?|socks4a?|socks):\/\/([^/@:\s]+):(\d{1,5}):([^/@:\s]+):(.+)$/i
-  );
-  if (schemeColonShorthand) {
-    const [, protoRaw, host, port, user, pass] = schemeColonShorthand;
+  // Handle `socks5://host:port:user:pass` or `http://host:port:user:pass` (even when user/pass contains `@`!)
+  const schemeAfter = clean.match(/^(https?|socks5h?|socks4a?|socks):\/\/(.+)$/i);
+  if (schemeAfter) {
+    const [, protoRaw, rem] = schemeAfter;
     const proto = protoRaw.toLowerCase() === 'socks' ? 'socks5h' : protoRaw.toLowerCase();
-    return `${proto}://${encodeURIComponent(user)}:${encodeURIComponent(pass)}@${host}:${port}`;
+    const lastAt = rem.lastIndexOf('@');
+    const afterAt = lastAt >= 0 ? rem.slice(lastAt + 1) : '';
+    const isStandardAtHost =
+      lastAt >= 0 &&
+      (/^[A-Za-z0-9.-]+:\d{1,5}\/?$/.test(afterAt) ||
+        /^\[[0-9a-fA-F:]+\]:\d{1,5}\/?$/.test(afterAt));
+
+    if (!isStandardAtHost) {
+      const parts = rem.split(':');
+      if (parts.length >= 4 && /^[A-Za-z0-9.-]+$/.test(parts[0]) && /^\d{1,5}$/.test(parts[1])) {
+        const host = parts[0].trim();
+        const port = parts[1].trim();
+        const user = parts[2].trim();
+        const pass = parts.slice(3).join(':').trim();
+        return `${proto}://${safeReencodeCredential(user)}:${safeReencodeCredential(pass)}@${host}:${port}`;
+      }
+    }
+    return encodeRawAtInSchemeAuthority(`${proto}://${rem}`);
   }
 
   // Handle `socks5:host:port:user:pass`
   const prefixShorthand = clean.match(
-    /^(https?|socks5h?|socks4a?|socks):([^/@:\s]+):(\d{1,5})(?::([^:\s]+):(.+))?$/i
+    /^(https?|socks5h?|socks4a?|socks):([A-Za-z0-9.-]+):(\d{1,5})(?::([^:\s]+):(.+))?$/i
   );
   if (prefixShorthand) {
     const [, protoRaw, host, port, user, pass] = prefixShorthand;
     const proto = protoRaw.toLowerCase() === 'socks' ? 'socks5h' : protoRaw.toLowerCase();
     if (user !== undefined && pass !== undefined) {
-      return `${proto}://${encodeURIComponent(user)}:${encodeURIComponent(pass)}@${host}:${port}`;
+      return `${proto}://${safeReencodeCredential(user)}:${safeReencodeCredential(pass)}@${host}:${port}`;
     }
     return `${proto}://${host}:${port}`;
   }
 
-  // Handle residential `host:port:username:password` (even if password contains `@` or `:`)
+  // Handle residential `host:port:username:password` (even if username/password contains `@` or `:`)
   if (!clean.includes('://')) {
     const lastAtIdx = clean.lastIndexOf('@');
     const afterLastAt = lastAtIdx >= 0 ? clean.slice(lastAtIdx + 1) : '';
@@ -116,7 +177,7 @@ export function normalizeProxyUrl(raw: string | undefined | null): string {
         const port = parts[1].trim();
         const user = parts[2].trim();
         const pass = parts.slice(3).join(':').trim();
-        return `http://${encodeURIComponent(user)}:${encodeURIComponent(pass)}@${host}:${port}`;
+        return `http://${safeReencodeCredential(user)}:${safeReencodeCredential(pass)}@${host}:${port}`;
       }
       if (parts.length === 2 && /^\d{1,5}$/.test(parts[1])) {
         return `http://${clean}`;
@@ -126,15 +187,86 @@ export function normalizeProxyUrl(raw: string | undefined | null): string {
 
   // Handle `user:pass@host:port` without scheme
   if (!clean.includes('://') && clean.includes('@')) {
-    return `http://${clean}`;
+    return encodeRawAtInSchemeAuthority(`http://${clean}`);
   }
 
-  // Normalize `socks://` -> `socks5h://`
-  if (/^socks:\/\//i.test(clean)) {
-    return clean.replace(/^socks:\/\//i, 'socks5h://');
+  return encodeRawAtInSchemeAuthority(clean);
+}
+
+/**
+ * Parses Clash / Mihomo YAML (`proxies:` list) OR multi-line proxy lists (`socks5://...`, `ip:port:user:pass`, etc.)
+ * into normalized `{ name, proxyUrl }` entries!
+ */
+export function parseProxyBatchInput(rawText: string): BatchProxyEntry[] {
+  if (!rawText || !rawText.trim()) return [];
+  const text = unwrapInlineMarkdown(rawText);
+  const results: BatchProxyEntry[] = [];
+
+  // Detect Clash YAML items (`- name: ...` or `- { name: ..., server: ..., port: ... }`)
+  if (/(?:^|\n)\s*-\s*(?:name|server|type)\s*:/i.test(text) || /^\s*proxies\s*:/im.test(text)) {
+    const rawItems = text
+      .replace(/^\s*proxies\s*:\s*/im, '')
+      .split(/\n\s*-\s+(?=(?:name|server|type|\{)\b)/i);
+
+    for (let idx = 0; idx < rawItems.length; idx++) {
+      const block = rawItems[idx].replace(/^\s*-\s+/, '').trim();
+      if (!block) continue;
+
+      const getField = (key: string): string => {
+        const re = new RegExp(`(?:^|[\\n,{])\\s*${key}\\s*:\\s*([^\\n,}]+)`, 'i');
+        const m = block.match(re);
+        if (!m?.[1]) return '';
+        let val = m[1].trim();
+        if (
+          (val.startsWith('"') && val.endsWith('"')) ||
+          (val.startsWith("'") && val.endsWith("'"))
+        ) {
+          val = val.slice(1, -1);
+        }
+        return unwrapInlineMarkdown(val).trim();
+      };
+
+      const name = getField('name') || `Proxy-${idx + 1}`;
+      const typeRaw = (getField('type') || 'http').toLowerCase();
+      const server = getField('server').replace(/^https?:\/\//i, '').replace(/\/+$/, '');
+      const port = getField('port');
+      const username = getField('username');
+      const password = getField('password');
+      const tlsFlag = /^true$/i.test(getField('tls'));
+
+      if (!server || !port) continue;
+      let proto = 'http';
+      if (typeRaw === 'socks5' || typeRaw === 'socks') proto = 'socks5';
+      else if (typeRaw === 'socks5h') proto = 'socks5h';
+      else if (typeRaw === 'socks4' || typeRaw === 'socks4a') proto = typeRaw;
+      else if (typeRaw === 'https' || (typeRaw === 'http' && tlsFlag)) proto = 'https';
+      else if (typeRaw === 'http') proto = 'http';
+      else continue; // skip ss/vmess/trojan non-standard protocols
+
+      const authPart =
+        username || password
+          ? `${safeReencodeCredential(username)}:${safeReencodeCredential(password)}@`
+          : '';
+      const built = normalizeProxyUrl(`${proto}://${authPart}${server}:${port}`);
+      if (built) {
+        results.push({ name, proxyUrl: built });
+      }
+    }
+
+    if (results.length > 0) return results;
   }
 
-  return clean;
+  // Fallback: multi-line list of proxy URLs / `ip:port:user:pass`
+  const lines = text.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i].trim();
+    if (!line || line.startsWith('#')) continue;
+    const norm = normalizeProxyUrl(line);
+    if (norm && parseProxyConfig(norm)) {
+      results.push({ name: `Proxy-${results.length + 1}`, proxyUrl: norm });
+    }
+  }
+  return results;
 }
 
 export function parseProxyConfig(raw: string | undefined | null): ParsedProxyConfig | null {
