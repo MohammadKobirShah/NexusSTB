@@ -9,12 +9,17 @@ import {
   loadChannelsForPortal,
   loadPortalsState,
   loadUserAccount,
+  resolveEffectiveProxyUrl,
   sanitizePortalsStateForClient,
   saveChannelsForPortal,
   savePortalsState,
   updatePortalToken,
   upsertPortal,
 } from '../storage.js';
+import {
+  validateProxyUrl,
+  type PortalProxyMode,
+} from '../proxyAgent.js';
 import {
   buildSortedGenreSummaries,
   detectChannelLanguage,
@@ -99,7 +104,43 @@ export function createPortalsRouter(): Router {
         return;
       }
 
-      const client = new StalkerClient(url, mac, model, extras);
+      const rawProxyUrl = String(req.body?.proxyUrl || '').trim();
+      const rawProxyMode = String(req.body?.proxyMode || '').trim();
+      let proxyMode: PortalProxyMode =
+        rawProxyMode === 'custom' || rawProxyMode === 'direct' ? rawProxyMode : 'inherit';
+      let normalizedProxyUrl = '';
+
+      if (rawProxyUrl) {
+        const proxyCheck = validateProxyUrl(rawProxyUrl);
+        if (!proxyCheck.valid) {
+          res.status(400).json({ error: proxyCheck.error || 'Invalid portal proxy URL.' });
+          return;
+        }
+        normalizedProxyUrl = proxyCheck.normalized;
+        if (proxyMode === 'inherit' && normalizedProxyUrl) {
+          proxyMode = 'custom';
+        }
+      } else if (proxyMode === 'custom') {
+        proxyMode = 'inherit';
+      }
+
+      const isDemo = url.includes('/demo-stalker/');
+      const effectivePortalProxy = resolveEffectiveProxyUrl(
+        { isDemo, proxyMode, proxyUrl: normalizedProxyUrl },
+        'portal'
+      );
+
+      const client = new StalkerClient(
+        url,
+        mac,
+        model,
+        extras,
+        '',
+        '',
+        '',
+        '',
+        effectivePortalProxy
+      );
       const conn = await client.connect();
 
       if (!conn.success || !conn.device || !conn.profile) {
@@ -115,7 +156,7 @@ export function createPortalsRouter(): Router {
       const portal: PortalConfig = {
         id: portalId,
         type: 'stalker',
-        isDemo: url.includes('/demo-stalker/'),
+        isDemo,
         name,
         url,
         mac,
@@ -126,6 +167,8 @@ export function createPortalsRouter(): Router {
         portal_base: conn.portal_base || client.getPortalBase(),
         device: conn.device,
         extras,
+        proxyMode,
+        proxyUrl: normalizedProxyUrl || undefined,
         profile: conn.profile,
         channelCount: 0,
         lastSyncedAt: null,
@@ -220,6 +263,25 @@ export function createPortalsRouter(): Router {
       const name = String(req.body?.name || '').trim();
       const m3uUrl = String(req.body?.url || '').trim();
       const rawContent = String(req.body?.content || '').trim();
+      const rawProxyUrl = String(req.body?.proxyUrl || '').trim();
+      const rawProxyMode = String(req.body?.proxyMode || '').trim();
+      let proxyMode: PortalProxyMode =
+        rawProxyMode === 'custom' || rawProxyMode === 'direct' ? rawProxyMode : 'inherit';
+      let normalizedProxyUrl = '';
+
+      if (rawProxyUrl) {
+        const proxyCheck = validateProxyUrl(rawProxyUrl);
+        if (!proxyCheck.valid) {
+          res.status(400).json({ error: proxyCheck.error || 'Invalid M3U proxy URL.' });
+          return;
+        }
+        normalizedProxyUrl = proxyCheck.normalized;
+        if (proxyMode === 'inherit' && normalizedProxyUrl) {
+          proxyMode = 'custom';
+        }
+      } else if (proxyMode === 'custom') {
+        proxyMode = 'inherit';
+      }
 
       if (!name || (!m3uUrl && !rawContent)) {
         res
@@ -228,10 +290,18 @@ export function createPortalsRouter(): Router {
         return;
       }
 
+      const effectiveM3uProxy = resolveEffectiveProxyUrl(
+        { proxyMode, proxyUrl: normalizedProxyUrl },
+        'portal'
+      );
+
       let playlistText = rawContent;
       let effectiveBaseUrl = m3uUrl || undefined;
       if (!playlistText && m3uUrl) {
-        const fetched = await httpFetchBuffer(m3uUrl, { timeoutMs: 25_000 });
+        const fetched = await httpFetchBuffer(m3uUrl, {
+          timeoutMs: 25_000,
+          proxyUrl: effectiveM3uProxy || undefined,
+        });
         if (fetched.statusCode !== 200 || !fetched.body) {
           res.status(400).json({
             error: fetched.error || `Failed to download M3U playlist (HTTP ${fetched.statusCode}).`,
@@ -261,6 +331,8 @@ export function createPortalsRouter(): Router {
         server_url: m3uUrl,
         portal_base: m3uUrl,
         device: computeStalkerDeviceInfo('00:1A:79:00:00:00', 'M3U8'),
+        proxyMode,
+        proxyUrl: normalizedProxyUrl || undefined,
         profile: {
           id: portalId,
           login: 'm3u_direct',
@@ -312,12 +384,17 @@ export function createPortalsRouter(): Router {
         return;
       }
 
+      const effectivePortalProxy = resolveEffectiveProxyUrl(portal, 'portal');
+
       if (portal.type === 'm3u') {
         if (!portal.url.startsWith('http')) {
           res.status(400).json({ error: 'Uploaded M3U file cannot be remotely resynced.' });
           return;
         }
-        const fetched = await httpFetchBuffer(portal.url, { timeoutMs: 25_000 });
+        const fetched = await httpFetchBuffer(portal.url, {
+          timeoutMs: 25_000,
+          proxyUrl: effectivePortalProxy || undefined,
+        });
         if (fetched.statusCode !== 200 || !fetched.body) {
           res.status(400).json({ error: 'Failed to re-fetch M3U URL.' });
           return;
@@ -340,7 +417,8 @@ export function createPortalsRouter(): Router {
         portal.token,
         portal.server_url,
         portal.portal_base,
-        portal.random
+        portal.random,
+        effectivePortalProxy
       );
 
       const channels = await client.getChannels();
@@ -408,6 +486,8 @@ export function createPortalsRouter(): Router {
         }
       > = [];
 
+      const effectiveStreamProxy = resolveEffectiveProxyUrl(portal, 'stream');
+
       for (const ch of store.channels) {
         const adult = isAdultChannel(ch);
         if (adult) {
@@ -420,7 +500,9 @@ export function createPortalsRouter(): Router {
             encodeProxyTarget(
               clientDrm.licenseUrl,
               user.xor_key,
-              clientDrm.licenseHeaders
+              clientDrm.licenseHeaders,
+              undefined,
+              effectiveStreamProxy || undefined
             )
           );
           clientDrm = {
@@ -519,7 +601,8 @@ export function createPortalsRouter(): Router {
         portal.token,
         portal.server_url,
         portal.portal_base,
-        portal.random
+        portal.random,
+        resolveEffectiveProxyUrl(portal, 'portal')
       );
       const epg = await client.getShortEpg(channelId, 8);
       const newToken = client.getToken();

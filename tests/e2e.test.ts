@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -22,10 +23,10 @@ async function runFinalTests() {
   const baseUrl = 'http://127.0.0.1:3498';
   let sessionCookie = '';
 
-  const pass = (step: number, label: string) => console.log(`  ✅ [${String(step).padStart(2, '0')}/28] ${label}`);
+  const pass = (step: number, label: string) => console.log(`  ✅ [${String(step).padStart(2, '0')}/29] ${label}`);
 
   try {
-    console.log('\n🔬 Running NexusSTB Final Verification Suite (28 Checks)...\n');
+    console.log('\n🔬 Running NexusSTB Final Verification Suite (29 Checks)...\n');
 
     // 01. /data HTTP Protection
     for (const p of ['/data', '/data/', '/data/users_account.json', '/data/portals.json']) {
@@ -1196,7 +1197,358 @@ ${baseUrl}/demo-stalker/jtv/live/mpd/458
       'Strict Stream4K / Ministra 5.6 / XUI.one device-locked Stalker login (raw MAC cookie, prehash=0, random/sn/uid metrics, signature negotiation, Markdown/prefixed inputs & signed create_link) verified'
     );
 
-    console.log('\n🎉 ALL 28/28 FINAL TESTS PASSED SUCCESSFULLY!\n');
+    // 29. Outbound Proxy Support (SOCKS5 Auth + Remote DNS ATYP=0x03, HTTP Forward Proxy `ip:port:user:pass`, Per-Portal & Global Proxy + Stream/Segment Relay)
+    const { normalizeProxyUrl, validateProxyUrl } = await import('../src/server/proxyAgent.js');
+    assert.equal(
+      normalizeProxyUrl('185.199.229.156:7492:vipuser:p@ss:word'),
+      'http://vipuser:p%40ss%3Aword@185.199.229.156:7492'
+    );
+    assert.equal(
+      normalizeProxyUrl('socks5://1.2.3.4:1080:u1:p1'),
+      'socks5://u1:p1@1.2.3.4:1080'
+    );
+    assert.equal(
+      normalizeProxyUrl('https://relay.example.workers.dev/?url='),
+      'worker://https://relay.example.workers.dev/?url='
+    );
+    assert.equal(validateProxyUrl('http://169.254.169.254:80').valid, false);
+    assert.equal(validateProxyUrl('http://127.0.0.1:3498').valid, false);
+
+    // Upstream origin server reachable ONLY through our SOCKS5 / HTTP proxies (fake `.invalid` domain!)
+    const tsSegBytes = Buffer.alloc(188, 0xff);
+    tsSegBytes[0] = 0x47;
+    tsSegBytes[1] = 0x40;
+
+    const geoLockedUpstream = http.createServer((req, res) => {
+      const u = new URL(req.url || '/', `http://${req.headers.host || 'tv.blocked-isp.invalid'}`);
+      if (u.pathname === '/stalker_portal/server/load.php') {
+        const action = u.searchParams.get('action');
+        if (action === 'handshake') {
+          res.setHeader('Content-Type', 'application/json');
+          res.end(JSON.stringify({ js: { token: 'PROXIED_TOK_777', random: 'rnd777' } }));
+          return;
+        }
+        if (action === 'get_profile') {
+          res.setHeader('Content-Type', 'application/json');
+          res.end(
+            JSON.stringify({
+              js: {
+                id: 77701,
+                fname: 'SOCKS5 Proxied Subscriber',
+                login: 'socks_vip',
+                status: 0,
+                tariff_plan: { name: 'Residential Proxy Pack' },
+              },
+            })
+          );
+          return;
+        }
+        if (action === 'get_genres' || action === 'get_all_genres') {
+          res.setHeader('Content-Type', 'application/json');
+          res.end(JSON.stringify({ js: [{ id: '1', title: 'Bangla Geo', censored: 0 }] }));
+          return;
+        }
+        if (action === 'get_all_channels') {
+          res.setHeader('Content-Type', 'application/json');
+          res.end(
+            JSON.stringify({
+              js: {
+                total_items: 1,
+                data: [
+                  {
+                    id: '777',
+                    name: 'Jamuna TV Proxied HD',
+                    number: '1',
+                    tv_genre_id: '1',
+                    cmd: 'ffrt http://localhost/ch/777',
+                    hd: 1,
+                  },
+                ],
+              },
+            })
+          );
+          return;
+        }
+        if (action === 'create_link') {
+          res.setHeader('Content-Type', 'application/json');
+          res.end(
+            JSON.stringify({
+              js: { cmd: 'ffmpeg http://cdn.blocked-isp.invalid/live/777.m3u8' },
+            })
+          );
+          return;
+        }
+      }
+
+      if (u.pathname === '/live/777.m3u8') {
+        res.setHeader('Content-Type', 'application/vnd.apple.mpegurl');
+        res.end(
+          '#EXTM3U\n#EXT-X-VERSION:3\n#EXTINF:6.0,\nhttp://cdn.blocked-isp.invalid/live/seg-777.ts\n'
+        );
+        return;
+      }
+
+      if (u.pathname === '/live/seg-777.ts') {
+        res.setHeader('Content-Type', 'video/mp2t');
+        res.end(tsSegBytes);
+        return;
+      }
+
+      if (u.pathname === '/remote/geo.m3u') {
+        res.setHeader('Content-Type', 'audio/x-mpegurl');
+        res.end(
+          '#EXTM3U\n#EXTINF:-1 group-title="Bangla",ATN Bangla via HTTP Proxy\nhttp://cdn.blocked-isp.invalid/live/777.m3u8\n'
+        );
+        return;
+      }
+
+      res.statusCode = 200;
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify({ status: 'success', query: '103.112.54.99', countryCode: 'BD' }));
+    });
+
+    await new Promise<void>((resolve) =>
+      geoLockedUpstream.listen(0, '127.0.0.1', () => resolve())
+    );
+    const upstreamPort = (geoLockedUpstream.address() as any).port;
+
+    // Minimal RFC 1928 + RFC 1929 Authenticated SOCKS5 Server (verifying ATYP=0x03 remote DNS!)
+    let socksTunnelsOpened = 0;
+    const seenSocksDomains: string[] = [];
+
+    const socks5Server = net.createServer((clientSock) => {
+      let stage: 'greeting' | 'auth' | 'request' | 'piping' = 'greeting';
+      let buf = Buffer.alloc(0);
+
+      clientSock.on('data', (chunk) => {
+        if (stage === 'piping') return;
+        buf = Buffer.concat([buf, chunk]);
+
+        while (buf.length > 0 && stage !== 'piping') {
+          if (stage === 'greeting') {
+            if (buf.length < 2) return;
+            const nMethods = buf[1];
+            if (buf.length < 2 + nMethods) return;
+            const methods = buf.subarray(2, 2 + nMethods);
+            buf = buf.subarray(2 + nMethods);
+            if (!methods.includes(0x02)) {
+              clientSock.end(Buffer.from([0x05, 0xff]));
+              return;
+            }
+            clientSock.write(Buffer.from([0x05, 0x02]));
+            stage = 'auth';
+          } else if (stage === 'auth') {
+            if (buf.length < 2) return;
+            const uLen = buf[1];
+            if (buf.length < 2 + uLen + 1) return;
+            const pLen = buf[2 + uLen];
+            if (buf.length < 3 + uLen + pLen) return;
+            const uStr = buf.subarray(2, 2 + uLen).toString('utf8');
+            const pStr = buf.subarray(3 + uLen, 3 + uLen + pLen).toString('utf8');
+            buf = buf.subarray(3 + uLen + pLen);
+            if (uStr !== 'vipuser' || pStr !== 'vipsecret') {
+              clientSock.end(Buffer.from([0x01, 0x01]));
+              return;
+            }
+            clientSock.write(Buffer.from([0x01, 0x00]));
+            stage = 'request';
+          } else if (stage === 'request') {
+            if (buf.length < 5) return;
+            const atyp = buf[3];
+            let reqLen = 0;
+            let destHost = '';
+            if (atyp === 0x03) {
+              const dLen = buf[4];
+              reqLen = 4 + 1 + dLen + 2;
+              if (buf.length < reqLen) return;
+              destHost = buf.subarray(5, 5 + dLen).toString('utf8');
+            } else if (atyp === 0x01) {
+              reqLen = 4 + 4 + 2;
+              if (buf.length < reqLen) return;
+              destHost = `${buf[4]}.${buf[5]}.${buf[6]}.${buf[7]}`;
+            } else {
+              clientSock.destroy();
+              return;
+            }
+            const leftover = buf.subarray(reqLen);
+            buf = Buffer.alloc(0);
+            seenSocksDomains.push(destHost);
+            socksTunnelsOpened++;
+            stage = 'piping';
+
+            const upstreamSock = net.connect(upstreamPort, '127.0.0.1', () => {
+              // Reply success: VER=5, REP=0, RSV=0, ATYP=1, 127.0.0.1:upstreamPort
+              const rep = Buffer.from([0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0x00, 0x50]);
+              clientSock.write(rep);
+              if (leftover.length > 0) upstreamSock.write(leftover);
+              clientSock.pipe(upstreamSock);
+              upstreamSock.pipe(clientSock);
+            });
+            upstreamSock.on('error', () => clientSock.destroy());
+            clientSock.on('error', () => upstreamSock.destroy());
+          }
+        }
+      });
+    });
+
+    await new Promise<void>((resolve) => socks5Server.listen(0, '127.0.0.1', () => resolve()));
+    const socksPort = (socks5Server.address() as any).port;
+
+    // Minimal Authenticated HTTP Forward Proxy (`Proxy-Authorization: Basic ...`)
+    let httpProxyRequests = 0;
+    const expectedBasicAuth = `Basic ${Buffer.from('httpuser:httppass').toString('base64')}`;
+
+    const httpForwardProxy = http.createServer((req, res) => {
+      if (req.headers['proxy-authorization'] !== expectedBasicAuth) {
+        res.statusCode = 407;
+        res.setHeader('Proxy-Authenticate', 'Basic realm="Proxy"');
+        res.end('Proxy Auth Required');
+        return;
+      }
+      httpProxyRequests++;
+      const targetParsed = new URL(req.url || 'http://tv.blocked-isp.invalid/');
+      const fwd = http.request(
+        {
+          hostname: '127.0.0.1',
+          port: upstreamPort,
+          method: req.method,
+          path: `${targetParsed.pathname}${targetParsed.search}`,
+          headers: { ...req.headers, host: targetParsed.host },
+        },
+        (upRes) => {
+          res.writeHead(upRes.statusCode || 200, upRes.headers);
+          upRes.pipe(res);
+        }
+      );
+      fwd.on('error', () => {
+        res.statusCode = 502;
+        res.end();
+      });
+      req.pipe(fwd);
+    });
+
+    await new Promise<void>((resolve) =>
+      httpForwardProxy.listen(0, '127.0.0.1', () => resolve())
+    );
+    const httpProxyPort = (httpForwardProxy.address() as any).port;
+
+    try {
+      // 29a. Wrong SOCKS5 credentials fail cleanly
+      const badProxyRes = await fetch(`${baseUrl}/api/auth/test-proxy`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: sessionCookie },
+        body: JSON.stringify({
+          proxyUrl: `socks5://vipuser:wrongpass@127.0.0.1:${socksPort}`,
+          targetUrl: 'http://tv.blocked-isp.invalid/stalker_portal/c/',
+        }),
+      });
+      assert.equal(badProxyRes.status, 400);
+      const badProxyJson = await badProxyRes.json();
+      assert.ok(String(badProxyJson.error || '').toLowerCase().includes('authentication'));
+
+      // 29b. Valid SOCKS5 test-proxy succeeds over remote DNS (`tv.blocked-isp.invalid`)
+      const okProxyRes = await fetch(`${baseUrl}/api/auth/test-proxy`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: sessionCookie },
+        body: JSON.stringify({
+          proxyUrl: `socks5://127.0.0.1:${socksPort}:vipuser:vipsecret`,
+          targetUrl: 'http://tv.blocked-isp.invalid/stalker_portal/c/',
+        }),
+      });
+      assert.equal(okProxyRes.status, 200);
+      const okProxyJson = await okProxyRes.json();
+      assert.equal(okProxyJson.success, true);
+      assert.equal(okProxyJson.protocol, 'SOCKS5');
+
+      // 29c. Connect Stalker portal on `.invalid` DNS domain using Per-Portal Custom SOCKS5 Proxy!
+      const socksPortalRes = await fetch(`${baseUrl}/api/portals/connect`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: sessionCookie },
+        body: JSON.stringify({
+          name: 'SOCKS5 Geo Portal',
+          url: 'http://tv.blocked-isp.invalid/stalker_portal/c/',
+          mac: '00:1A:79:55:66:77',
+          model: 'MAG254',
+          proxyMode: 'custom',
+          proxyUrl: `socks5://vipuser:vipsecret@127.0.0.1:${socksPort}`,
+        }),
+      });
+      const socksPortalJson = await socksPortalRes.json();
+      assert.equal(socksPortalRes.status, 200);
+      assert.equal(socksPortalJson.syncedCount, 1);
+      assert.ok(seenSocksDomains.includes('tv.blocked-isp.invalid'));
+
+      // 29d. Stream HLS manifest & MPEG-TS segment through the Per-Portal SOCKS5 Proxy!
+      const proxiedHlsRes = await fetch(
+        `${baseUrl}/playlist.m3u?id=777&portal=${socksPortalJson.portalId}&force_proxy=1`,
+        { headers: { Cookie: sessionCookie } }
+      );
+      assert.equal(proxiedHlsRes.status, 200);
+      const proxiedHlsText = await proxiedHlsRes.text();
+      assert.ok(proxiedHlsText.includes('?segment='));
+      assert.ok(seenSocksDomains.includes('cdn.blocked-isp.invalid'));
+
+      const segLine = proxiedHlsText
+        .split('\n')
+        .map((l) => l.trim())
+        .find((l) => l.includes('?segment='));
+      assert.ok(segLine, 'Expected rewritten ?segment= URL');
+      const proxiedSegRes = await fetch(segLine!);
+      assert.equal(proxiedSegRes.status, 200);
+      const proxiedSegBuf = Buffer.from(await proxiedSegRes.arrayBuffer());
+      assert.equal(proxiedSegBuf[0], 0x47);
+      assert.equal(proxiedSegBuf.length, 188);
+      assert.ok(socksTunnelsOpened >= 4);
+
+      // 29e. Configure Global Outbound HTTP Proxy (`ip:port:user:pass` shorthand) & import remote M3U
+      const saveGlobalRes = await fetch(`${baseUrl}/api/auth/settings`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: sessionCookie },
+        body: JSON.stringify({
+          outboundProxy: {
+            enabled: true,
+            url: `127.0.0.1:${httpProxyPort}:httpuser:httppass`,
+            scope: 'all',
+          },
+        }),
+      });
+      assert.equal(saveGlobalRes.status, 200);
+      const saveGlobalJson = await saveGlobalRes.json();
+      assert.equal(saveGlobalJson.user.outboundProxy.enabled, true);
+      assert.ok(saveGlobalJson.user.outboundProxy.masked.includes('httpuser:••••@'));
+
+      const importViaGlobalRes = await fetch(`${baseUrl}/api/portals/import-m3u`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: sessionCookie },
+        body: JSON.stringify({
+          name: 'HTTP Proxied M3U',
+          url: 'http://m3u.blocked-isp.invalid/remote/geo.m3u',
+        }),
+      });
+      const importViaGlobalJson = await importViaGlobalRes.json();
+      assert.equal(importViaGlobalRes.status, 200);
+      assert.equal(importViaGlobalJson.syncedCount, 1);
+      assert.ok(httpProxyRequests >= 1);
+
+      // Reset Global Outbound Proxy cleanly
+      await fetch(`${baseUrl}/api/auth/settings`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: sessionCookie },
+        body: JSON.stringify({
+          outboundProxy: { enabled: false, url: '', scope: 'all' },
+        }),
+      });
+    } finally {
+      socks5Server.close();
+      httpForwardProxy.close();
+      geoLockedUpstream.close();
+    }
+    pass(
+      29,
+      'Outbound Proxy Support (SOCKS5 RFC 1928/1929 Auth + Remote DNS ATYP=0x03, HTTP Forward Proxy ip:port:user:pass, Per-Portal & Global Proxy + XOR Segment Relay) verified'
+    );
+
+    console.log('\n🎉 ALL 29/29 FINAL TESTS PASSED SUCCESSFULLY!\n');
   } finally {
     server.close();
     fs.rmSync(tmpDataDir, { recursive: true, force: true });

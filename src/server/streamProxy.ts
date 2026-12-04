@@ -9,22 +9,26 @@ export interface ProxyTargetDescriptor {
   url: string;
   headers?: Record<string, string>;
   defaultQuery?: string;
+  proxyUrl?: string;
 }
 
 export function encodeProxyTarget(
   url: string,
   xorKey: string,
   headers?: Record<string, string>,
-  defaultQuery?: string
+  defaultQuery?: string,
+  proxyUrl?: string
 ): string {
   const hasHeaders = Boolean(headers && Object.keys(headers).length > 0);
   const cleanQuery = defaultQuery ? defaultQuery.replace(/^\?/, '') : '';
-  if (hasHeaders || cleanQuery) {
+  const cleanProxy = proxyUrl ? proxyUrl.trim() : '';
+  if (hasHeaders || cleanQuery || cleanProxy) {
     return xorEncode(
       JSON.stringify({
         u: url,
         ...(hasHeaders ? { h: headers } : {}),
         ...(cleanQuery ? { q: cleanQuery } : {}),
+        ...(cleanProxy ? { p: cleanProxy } : {}),
       }),
       xorKey
     );
@@ -44,12 +48,14 @@ export function decodeProxyTarget(
         u?: string;
         h?: Record<string, string>;
         q?: string;
+        p?: string;
       };
       if (typeof parsed.u === 'string' && parsed.u) {
         return {
           url: parsed.u,
           headers: parsed.h,
           defaultQuery: parsed.q,
+          proxyUrl: parsed.p,
         };
       }
     } catch {
@@ -63,9 +69,10 @@ export function encodeUrlSafeXor(
   url: string,
   xorKey: string,
   headers?: Record<string, string>,
-  defaultQuery?: string
+  defaultQuery?: string,
+  proxyUrl?: string
 ): string {
-  return encodeProxyTarget(url, xorKey, headers, defaultQuery)
+  return encodeProxyTarget(url, xorKey, headers, defaultQuery, proxyUrl)
     .replace(/\+/g, '-')
     .replace(/\//g, '_')
     .replace(/=+$/, '');
@@ -142,7 +149,8 @@ export function rewriteHlsManifest(
   sourceUrl: string,
   proxyEndpoint: string,
   xorKey: string,
-  customHeaders?: Record<string, string>
+  customHeaders?: Record<string, string>,
+  proxyUrl?: string
 ): string {
   const lines = manifestText.split(/\r?\n/);
   const outLines: string[] = [];
@@ -197,7 +205,7 @@ export function rewriteHlsManifest(
           }
           const fullUri = resolveAgainstSource(innerUri);
           const enc = encodeURIComponent(
-            encodeProxyTarget(fullUri, xorKey, customHeaders)
+            encodeProxyTarget(fullUri, xorKey, customHeaders, undefined, proxyUrl)
           );
           if (isKeyTag) {
             return `URI="${proxyEndpoint}?key=${enc}"`;
@@ -218,7 +226,9 @@ export function rewriteHlsManifest(
 
     // Non-comment URI line (either media segment or variant sub-manifest)
     const fullUrl = resolveAgainstSource(line);
-    const enc = encodeURIComponent(encodeProxyTarget(fullUrl, xorKey, customHeaders));
+    const enc = encodeURIComponent(
+      encodeProxyTarget(fullUrl, xorKey, customHeaders, undefined, proxyUrl)
+    );
 
     const treatAsSegment =
       expectSegmentNext || (!expectVariantNext && isLikelySegmentUri(line));
@@ -292,7 +302,8 @@ export function rewriteDashManifest(
   publicBaseUrl: string,
   proxyEndpoint: string,
   xorKey: string,
-  customHeaders?: Record<string, string>
+  customHeaders?: Record<string, string>,
+  proxyUrl?: string
 ): string {
   const manifestDir = getBaseDirectoryUrl(sourceUrl);
   const originRoot = getOriginRootUrl(sourceUrl);
@@ -301,7 +312,8 @@ export function rewriteDashManifest(
     manifestDir,
     xorKey,
     customHeaders,
-    manifestQuery || undefined
+    manifestQuery || undefined,
+    proxyUrl
   );
   const proxiedRootBase = `${publicBaseUrl}/api/dash/${rootToken}/`;
 
@@ -316,7 +328,9 @@ export function rewriteDashManifest(
     } catch {
       // keep raw
     }
-    const enc = encodeURIComponent(encodeProxyTarget(fullLoc, xorKey, customHeaders));
+    const enc = encodeURIComponent(
+      encodeProxyTarget(fullLoc, xorKey, customHeaders, undefined, proxyUrl)
+    );
     return `<Location>${escapeXmlUrl(`${proxyEndpoint}?mpd=${enc}`)}</Location>`;
   });
 
@@ -343,7 +357,8 @@ export function rewriteDashManifest(
       baseDir,
       xorKey,
       customHeaders,
-      baseQuery || undefined
+      baseQuery || undefined,
+      proxyUrl
     );
     return `<BaseURL>${escapeXmlUrl(`${publicBaseUrl}/api/dash/${tok}/${tail}`)}</BaseURL>`;
   });
@@ -365,7 +380,8 @@ export function rewriteDashManifest(
           originRoot,
           xorKey,
           customHeaders,
-          manifestQuery || undefined
+          manifestQuery || undefined,
+          proxyUrl
         );
         return `${attrName}="${escapeXmlUrl(`${publicBaseUrl}/api/dash/${tok}/${relTrimmed}`)}"`;
       }
@@ -382,7 +398,8 @@ export function rewriteDashManifest(
           dirUrl,
           xorKey,
           customHeaders,
-          manifestQuery || undefined
+          manifestQuery || undefined,
+          proxyUrl
         );
         return `${attrName}="${escapeXmlUrl(`${publicBaseUrl}/api/dash/${tok}/${fileTemplate}`)}"`;
       }
@@ -426,7 +443,8 @@ export async function proxyBinarySegment(
   req: Request,
   res: Response,
   defaultContentType = 'video/mp2t',
-  customHeaders?: Record<string, string>
+  customHeaders?: Record<string, string>,
+  proxyUrl?: string
 ): Promise<void> {
   if (!isSafeStreamTarget(targetUrl)) {
     res.status(400).send('Blocked or invalid stream URL');
@@ -442,7 +460,9 @@ export async function proxyBinarySegment(
     const upstream = await openUpstreamStream(
       targetUrl,
       getStreamHeaders(forwardHeaders),
-      12_000
+      12_000,
+      5,
+      proxyUrl
     );
 
     // Tear down upstream socket ONLY if client disconnects before response finishes
@@ -506,7 +526,8 @@ export async function proxyBinarySegment(
 export async function proxyKeyResource(
   targetUrl: string,
   res: Response,
-  customHeaders?: Record<string, string>
+  customHeaders?: Record<string, string>,
+  proxyUrl?: string
 ): Promise<void> {
   if (!isSafeStreamTarget(targetUrl)) {
     res.status(400).send('Blocked or invalid key URL');
@@ -516,6 +537,7 @@ export async function proxyKeyResource(
   const fetched = await httpFetchBuffer(targetUrl, {
     headers: getStreamHeaders(customHeaders),
     timeoutMs: 12_000,
+    proxyUrl,
   });
 
   if (fetched.statusCode !== 200 || fetched.buffer.length === 0) {
@@ -535,7 +557,8 @@ export async function proxyDashManifest(
   xorKey: string,
   req: Request,
   res: Response,
-  customHeaders?: Record<string, string>
+  customHeaders?: Record<string, string>,
+  proxyUrl?: string
 ): Promise<void> {
   if (!isSafeStreamTarget(targetUrl)) {
     res.status(400).send('Blocked or invalid MPD URL');
@@ -545,6 +568,7 @@ export async function proxyDashManifest(
   const fetched = await httpFetchBuffer(targetUrl, {
     headers: getStreamHeaders(customHeaders),
     timeoutMs: 8_000,
+    proxyUrl,
   });
 
   if (fetched.statusCode !== 200 || fetched.buffer.length === 0) {
@@ -563,7 +587,8 @@ export async function proxyDashManifest(
     publicBaseUrl,
     proxyEndpoint,
     xorKey,
-    customHeaders
+    customHeaders,
+    proxyUrl
   );
 
   res.setHeader('Content-Type', 'application/dash+xml; charset=utf-8');
@@ -578,7 +603,8 @@ export async function proxySubManifest(
   xorKey: string,
   req: Request,
   res: Response,
-  customHeaders?: Record<string, string>
+  customHeaders?: Record<string, string>,
+  proxyUrl?: string
 ): Promise<void> {
   if (!isSafeStreamTarget(targetUrl)) {
     res.status(400).send('Blocked or invalid manifest URL');
@@ -588,6 +614,7 @@ export async function proxySubManifest(
   const fetched = await httpFetchBuffer(targetUrl, {
     headers: getStreamHeaders(customHeaders),
     timeoutMs: 10_000,
+    proxyUrl,
   });
 
   if (fetched.statusCode !== 200 || fetched.buffer.length === 0) {
@@ -607,7 +634,8 @@ export async function proxySubManifest(
       publicBaseUrl,
       proxyEndpoint,
       xorKey,
-      customHeaders
+      customHeaders,
+      proxyUrl
     );
     res.setHeader('Content-Type', 'application/dash+xml; charset=utf-8');
     res.setHeader('Cache-Control', 'no-cache, no-store');
@@ -618,7 +646,7 @@ export async function proxySubManifest(
 
   if (!fetched.body.includes('#EXTM3U') && !fetched.body.includes('#EXT-X')) {
     // Upstream returned binary segment instead of manifest — proxy safely without leaking URL
-    await proxyBinarySegment(fetched.finalUrl, req, res, 'video/mp2t', customHeaders);
+    await proxyBinarySegment(fetched.finalUrl, req, res, 'video/mp2t', customHeaders, proxyUrl);
     return;
   }
 
@@ -627,7 +655,8 @@ export async function proxySubManifest(
     fetched.finalUrl,
     proxyEndpoint,
     xorKey,
-    customHeaders
+    customHeaders,
+    proxyUrl
   );
   res.setHeader('Content-Type', 'application/vnd.apple.mpegurl');
   res.setHeader('Cache-Control', 'no-cache, no-store');
@@ -641,7 +670,8 @@ export async function smartProxyLiveStream(
   xorKey: string,
   req: Request,
   res: Response,
-  customHeaders?: Record<string, string>
+  customHeaders?: Record<string, string>,
+  proxyUrl?: string
 ): Promise<void> {
   if (!isSafeStreamTarget(targetUrl)) {
     res.status(400).send('Blocked or invalid stream URL');
@@ -652,7 +682,9 @@ export async function smartProxyLiveStream(
     const upstream = await openUpstreamStream(
       targetUrl,
       getStreamHeaders(customHeaders),
-      12_000
+      12_000,
+      5,
+      proxyUrl
     );
 
     // Tear down upstream socket ONLY when client disconnects before response completes
@@ -741,7 +773,8 @@ export async function smartProxyLiveStream(
           upstream.finalUrl,
           proxyEndpoint,
           xorKey,
-          customHeaders
+          customHeaders,
+          proxyUrl
         );
         res.status(200);
         res.setHeader('Content-Type', 'application/vnd.apple.mpegurl');
@@ -757,7 +790,8 @@ export async function smartProxyLiveStream(
           publicBaseUrl,
           proxyEndpoint,
           xorKey,
-          customHeaders
+          customHeaders,
+          proxyUrl
         );
         res.status(200);
         res.setHeader('Content-Type', 'application/dash+xml; charset=utf-8');

@@ -10,6 +10,7 @@ import {
   loadChannelsForPortal,
   loadPortalsState,
   loadUserAccount,
+  resolveEffectiveProxyUrl,
   sanitizePortalsStateForClient,
   saveChannelsForPortal,
   savePortalsState,
@@ -20,8 +21,16 @@ import {
   generateRandomToken,
   generateXorKey,
   hashPassword,
+   sanitizeStalkerPortalUrl,
   verifyPassword,
 } from '../crypto.js';
+import { MAG_USER_AGENT } from '../config.js';
+import { httpFetchBuffer } from '../httpHelper.js';
+import {
+  maskProxyUrl,
+  validateProxyUrl,
+  type OutboundProxyScope,
+} from '../proxyAgent.js';
 import { StalkerClient } from '../stalkerClient.js';
 import { asyncHandler } from '../asyncHandler.js';
 import type { SupportedPriorityLang } from '../contentClassifier.js';
@@ -62,6 +71,12 @@ export function formatSafeUser(user: NonNullable<ReturnType<typeof loadUserAccou
   return {
     username: user.username,
     streamProxy: user.stream_proxy === 'active',
+    outboundProxy: {
+      enabled: Boolean(user.outboundProxy?.enabled),
+      url: user.outboundProxy?.url || '',
+      masked: maskProxyUrl(user.outboundProxy?.url || ''),
+      scope: user.outboundProxy?.scope || 'all',
+    },
     xorKeyPreview: `${user.xor_key.slice(0, 8)}••••••••••••••••${user.xor_key.slice(-6)}`,
     playlistTokenEnabled: user.playlistTokenEnabled,
     playlistToken: user.playlistToken,
@@ -383,7 +398,8 @@ export function createAuthRouter(): Router {
             targetPortal.token,
             targetPortal.server_url,
             targetPortal.portal_base,
-            targetPortal.random
+            targetPortal.random,
+            resolveEffectiveProxyUrl(targetPortal, 'portal')
           );
           if (await client.ensureToken()) {
             const freshProfile = await client.getProfile();
@@ -454,7 +470,8 @@ export function createAuthRouter(): Router {
               p.token,
               p.server_url,
               p.portal_base,
-              p.random
+              p.random,
+              resolveEffectiveProxyUrl(p, 'portal')
             );
             const updatedChannels = await client.syncMissingAdultChannels(store.channels);
             saveChannelsForPortal(p.id, updatedChannels, store.fetched_at, true);
@@ -480,6 +497,7 @@ export function createAuthRouter(): Router {
 
     const {
       streamProxy,
+      outboundProxy,
       playlistTokenEnabled,
       primaryLanguage,
       secondaryLanguage,
@@ -493,8 +511,36 @@ export function createAuthRouter(): Router {
     const isValidLang = (v: unknown): v is SupportedPriorityLang =>
       v === 'bangla' || v === 'hindi' || v === 'english' || v === 'none';
 
+    const isValidScope = (v: unknown): v is OutboundProxyScope =>
+      v === 'all' || v === 'portal_auth' || v === 'streams_only';
+
     if (typeof streamProxy === 'boolean') {
       user.stream_proxy = streamProxy ? 'active' : 'inactive';
+    }
+    if (outboundProxy && typeof outboundProxy === 'object') {
+      if (typeof outboundProxy.url === 'string') {
+        const check = validateProxyUrl(outboundProxy.url);
+        if (!check.valid) {
+          res.status(400).json({ error: check.error || 'Invalid outbound proxy URL.' });
+          return;
+        }
+        user.outboundProxy.url = check.normalized;
+        if (!check.normalized) {
+          user.outboundProxy.enabled = false;
+        }
+      }
+      if (typeof outboundProxy.enabled === 'boolean') {
+        if (outboundProxy.enabled && !user.outboundProxy.url) {
+          res.status(400).json({
+            error: 'Enter a valid Proxy Server URL before enabling Outbound Proxy.',
+          });
+          return;
+        }
+        user.outboundProxy.enabled = outboundProxy.enabled;
+      }
+      if (isValidScope(outboundProxy.scope)) {
+        user.outboundProxy.scope = outboundProxy.scope;
+      }
     }
     if (typeof playlistTokenEnabled === 'boolean') {
       user.playlistTokenEnabled = playlistTokenEnabled;
@@ -552,6 +598,120 @@ export function createAuthRouter(): Router {
       user: formatSafeUser(user),
     });
   });
+
+  // Live Outbound Proxy Connectivity & Exit-IP Diagnostic
+  router.post(
+    '/test-proxy',
+    requireAuth,
+    asyncHandler(async (req, res) => {
+      const rawProxy = String(req.body?.proxyUrl || '').trim();
+      const rawTarget = String(req.body?.targetUrl || '').trim();
+
+      if (!rawProxy) {
+        res.status(400).json({ error: 'Enter a Proxy Server URL to test.' });
+        return;
+      }
+
+      const check = validateProxyUrl(rawProxy);
+      if (!check.valid || !check.normalized) {
+        res.status(400).json({ error: check.error || 'Invalid proxy URL.' });
+        return;
+      }
+
+      let customTarget = '';
+      if (rawTarget) {
+        const cleanTarget = sanitizeStalkerPortalUrl(rawTarget);
+        try {
+          const parsedT = new URL(cleanTarget);
+          const lowerH = parsedT.hostname.toLowerCase();
+          if (lowerH !== '169.254.169.254' && lowerH !== 'metadata.google.internal') {
+            customTarget = cleanTarget;
+          }
+        } catch {
+          customTarget = '';
+        }
+      }
+
+      const startedAt = Date.now();
+
+      if (customTarget) {
+        const probe = await httpFetchBuffer(customTarget, {
+          headers: { 'User-Agent': MAG_USER_AGENT },
+          timeoutMs: 12_000,
+          proxyUrl: check.normalized,
+        });
+        const latencyMs = Date.now() - startedAt;
+        if (probe.statusCode === 0 || probe.statusCode === 407) {
+          res.status(400).json({
+            success: false,
+            error: probe.error || `Proxy connection failed (HTTP ${probe.statusCode}).`,
+          });
+          return;
+        }
+        res.json({
+          success: true,
+          latencyMs,
+          protocol: (check.protocol || 'http').toUpperCase(),
+          maskedProxy: check.masked || maskProxyUrl(check.normalized),
+          normalizedUrl: check.normalized,
+          statusCode: probe.statusCode,
+          targetTested: customTarget,
+        });
+        return;
+      }
+
+      // Probe exit IP via lightweight JSON IP echo endpoints
+      const ipEndpoints = [
+        'http://ip-api.com/json/?fields=status,query,country,countryCode,isp',
+        'https://api.ipify.org?format=json',
+      ];
+
+      let lastErr = '';
+      for (const ep of ipEndpoints) {
+        const t0 = Date.now();
+        const probe = await httpFetchBuffer(ep, {
+          headers: { 'User-Agent': 'NexusSTB-ProxyCheck/2.0' },
+          timeoutMs: 10_000,
+          proxyUrl: check.normalized,
+        });
+        const latencyMs = Date.now() - t0;
+
+        if (probe.statusCode === 200 && probe.body) {
+          let exitIp = '';
+          let country = '';
+          let isp = '';
+          try {
+            const parsed = JSON.parse(probe.body);
+            exitIp = String(parsed.query || parsed.ip || '').trim();
+            country = String(parsed.countryCode || parsed.country || '').trim();
+            isp = String(parsed.isp || '').trim();
+          } catch {
+            exitIp = probe.body.trim().slice(0, 45);
+          }
+
+          res.json({
+            success: true,
+            latencyMs,
+            protocol: (check.protocol || 'http').toUpperCase(),
+            maskedProxy: check.masked || maskProxyUrl(check.normalized),
+            normalizedUrl: check.normalized,
+            statusCode: 200,
+            exitIp: exitIp || undefined,
+            country: country || undefined,
+            isp: isp || undefined,
+          });
+          return;
+        }
+        lastErr = probe.error || `HTTP ${probe.statusCode}`;
+        if (probe.statusCode === 407) break;
+      }
+
+      res.status(400).json({
+        success: false,
+        error: lastErr || 'Could not reach test endpoint through this proxy.',
+      });
+    })
+  );
 
   router.post('/favorites', requireAuth, (req, res) => {
     const user = loadUserAccount();

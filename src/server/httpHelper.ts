@@ -2,6 +2,14 @@ import http from 'node:http';
 import https from 'node:https';
 import zlib from 'node:zlib';
 import { URL } from 'node:url';
+import {
+  buildProxyAuthHeader,
+  buildRelayTargetUrl,
+  createProxyTunnelAgent,
+  isLoopbackDemoTarget,
+  parseProxyConfig,
+  type ParsedProxyConfig,
+} from './proxyAgent.js';
 
 export interface HttpFetchOptions {
   method?: 'GET' | 'POST' | 'HEAD';
@@ -9,6 +17,7 @@ export interface HttpFetchOptions {
   headers?: Record<string, string>;
   timeoutMs?: number;
   maxRedirects?: number;
+  proxyUrl?: string;
 }
 
 export interface HttpFetchResult {
@@ -162,6 +171,108 @@ function attachSocketTuningAndLanFastFail(
   socket.once('close', clearLanTimer);
 }
 
+function createOutboundRequest(
+  targetParsed: URL,
+  method: 'GET' | 'POST' | 'HEAD',
+  reqHeaders: Record<string, string>,
+  timeoutMs: number,
+  proxyConfig: ParsedProxyConfig | null,
+  onResponse: (res: http.IncomingMessage) => void
+): { req: http.ClientRequest; usingProxy: boolean } {
+  const isTargetHttps = targetParsed.protocol === 'https:';
+
+  if (proxyConfig && !isLoopbackDemoTarget(targetParsed.toString())) {
+    // 1. Relay / Cloudflare Worker prefix proxy (`worker://https://my.workers.dev/?url=`)
+    if (proxyConfig.protocol === 'relay' && proxyConfig.relayTemplate) {
+      const relayUrl = new URL(
+        buildRelayTargetUrl(proxyConfig.relayTemplate, targetParsed.toString())
+      );
+      const isRelayHttps = relayUrl.protocol === 'https:';
+      const relayLib = isRelayHttps ? https : http;
+      const relayHeaders: Record<string, string> = { ...reqHeaders };
+      if (relayHeaders.Referer) {
+        relayHeaders['X-Forwarded-Referer'] = relayHeaders.Referer;
+      }
+      const req = relayLib.request(
+        relayUrl,
+        {
+          method,
+          headers: relayHeaders,
+          agent: isRelayHttps ? insecureHttpsAgent : keepAliveHttpAgent,
+          insecureHTTPParser: true,
+          timeout: timeoutMs,
+        },
+        onResponse
+      );
+      return { req, usingProxy: true };
+    }
+
+    // 2. HTTP / HTTPS Forward Proxy for plain `http://` targets (with Keep-Alive pooling!)
+    if (
+      !isTargetHttps &&
+      (proxyConfig.protocol === 'http' || proxyConfig.protocol === 'https')
+    ) {
+      const isProxyHttps = proxyConfig.protocol === 'https';
+      const proxyLib = isProxyHttps ? https : http;
+      const forwardHeaders: Record<string, string> = {
+        ...reqHeaders,
+        Host: targetParsed.host,
+        'Proxy-Connection': 'keep-alive',
+      };
+      const proxyAuth = buildProxyAuthHeader(proxyConfig);
+      if (proxyAuth) {
+        forwardHeaders['Proxy-Authorization'] = proxyAuth;
+      }
+      const req = proxyLib.request(
+        {
+          protocol: `${proxyConfig.protocol}:`,
+          hostname: proxyConfig.host,
+          port: proxyConfig.port,
+          method,
+          path: targetParsed.toString(),
+          headers: forwardHeaders,
+          agent: isProxyHttps ? insecureHttpsAgent : keepAliveHttpAgent,
+          insecureHTTPParser: true,
+          timeout: timeoutMs,
+        },
+        onResponse
+      );
+      return { req, usingProxy: true };
+    }
+
+    // 3. SOCKS5 / SOCKS5h / SOCKS4 / SOCKS4a (HTTP & HTTPS) + HTTP/HTTPS CONNECT (HTTPS targets)
+    const lib = isTargetHttps ? https : http;
+    const tunnelAgent = createProxyTunnelAgent(proxyConfig, targetParsed, timeoutMs);
+    const req = lib.request(
+      targetParsed,
+      {
+        method,
+        headers: reqHeaders,
+        agent: tunnelAgent,
+        insecureHTTPParser: true,
+        timeout: timeoutMs,
+      },
+      onResponse
+    );
+    return { req, usingProxy: true };
+  }
+
+  // Direct connection (no proxy)
+  const lib = isTargetHttps ? https : http;
+  const req = lib.request(
+    targetParsed,
+    {
+      method,
+      headers: reqHeaders,
+      agent: isTargetHttps ? insecureHttpsAgent : keepAliveHttpAgent,
+      insecureHTTPParser: true,
+      timeout: timeoutMs,
+    },
+    onResponse
+  );
+  return { req, usingProxy: false };
+}
+
 export function httpFetchBuffer(
   targetUrl: string,
   options: HttpFetchOptions = {}
@@ -169,6 +280,7 @@ export function httpFetchBuffer(
   const maxRedirects = options.maxRedirects ?? 5;
   const timeoutMs = options.timeoutMs ?? 20_000;
   const initialMethod = options.method ?? 'GET';
+  const proxyConfig = options.proxyUrl ? parseProxyConfig(options.proxyUrl) : null;
 
   return new Promise((resolve) => {
     const attempt = (
@@ -192,8 +304,6 @@ export function httpFetchBuffer(
         return;
       }
 
-      const isHttps = parsed.protocol === 'https:';
-      const lib = isHttps ? https : http;
       const baseHeaders = { ...options.headers };
       if (baseHeaders.Referer) {
         try {
@@ -215,18 +325,28 @@ export function httpFetchBuffer(
         reqHeaders['Content-Length'] = String(payload.length);
       }
 
-      const req = lib.request(
+      const { req, usingProxy } = createOutboundRequest(
         parsed,
-        {
-          method,
-          headers: reqHeaders,
-          agent: isHttps ? insecureHttpsAgent : keepAliveHttpAgent,
-          insecureHTTPParser: true,
-          timeout: timeoutMs,
-        },
+        method,
+        reqHeaders,
+        timeoutMs,
+        proxyConfig,
         (res) => {
           captureUpstreamCookies(currentUrl, res.headers['set-cookie']);
           const code = res.statusCode ?? 0;
+
+          if (code === 407 && usingProxy) {
+            res.resume();
+            resolve({
+              statusCode: 407,
+              headers: res.headers,
+              body: '',
+              buffer: Buffer.alloc(0),
+              finalUrl: currentUrl,
+              error: 'Proxy authentication failed (HTTP 407) — check proxy username and password',
+            });
+            return;
+          }
 
           // Follow 301/302/303/307/308 redirects while tracking finalUrl & cookies
           if (
@@ -288,9 +408,11 @@ export function httpFetchBuffer(
         }
       );
 
-      req.on('socket', (socket) => {
-        attachSocketTuningAndLanFastFail(socket, req);
-      });
+      if (!usingProxy) {
+        req.on('socket', (socket) => {
+          attachSocketTuningAndLanFastFail(socket, req);
+        });
+      }
 
       req.on('timeout', () => {
         req.destroy(new Error(`Request timed out after ${timeoutMs}ms`));
@@ -329,8 +451,11 @@ export function openUpstreamStream(
   targetUrl: string,
   headers: Record<string, string> = {},
   connectTimeoutMs = 12_000,
-  maxRedirects = 5
+  maxRedirects = 5,
+  proxyUrl?: string
 ): Promise<UpstreamStreamHandle> {
+  const proxyConfig = proxyUrl ? parseProxyConfig(proxyUrl) : null;
+
   return new Promise((resolve, reject) => {
     const attempt = (currentUrl: string, redirectsLeft: number) => {
       let parsed: URL;
@@ -341,22 +466,18 @@ export function openUpstreamStream(
         return;
       }
 
-      const isHttps = parsed.protocol === 'https:';
-      const lib = isHttps ? https : http;
       const reqHeaders = applyUpstreamCookies(currentUrl, {
         Accept: '*/*',
         Connection: 'keep-alive',
         ...headers,
       });
 
-      const req = lib.request(
+      const { req, usingProxy } = createOutboundRequest(
         parsed,
-        {
-          method: 'GET',
-          headers: reqHeaders,
-          agent: isHttps ? insecureHttpsAgent : keepAliveHttpAgent,
-          insecureHTTPParser: true,
-        },
+        'GET',
+        reqHeaders,
+        connectTimeoutMs,
+        proxyConfig,
         (res) => {
           clearTimeout(connectTimer);
           captureUpstreamCookies(currentUrl, res.headers['set-cookie']);
@@ -391,9 +512,11 @@ export function openUpstreamStream(
         }
       );
 
-      req.on('socket', (socket) => {
-        attachSocketTuningAndLanFastFail(socket, req);
-      });
+      if (!usingProxy) {
+        req.on('socket', (socket) => {
+          attachSocketTuningAndLanFastFail(socket, req);
+        });
+      }
 
       const connectTimer = setTimeout(() => {
         req.destroy(new Error('Upstream stream connection timed out'));

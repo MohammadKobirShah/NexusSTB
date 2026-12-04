@@ -6,6 +6,7 @@ import {
   getPortalById,
   loadChannelsForPortal,
   loadUserAccount,
+  resolveEffectiveProxyUrl,
   updatePortalToken,
   validateSession,
   type ChannelItem,
@@ -95,7 +96,8 @@ async function resolveChannelStreamUrl(
     portal.token,
     portal.server_url,
     portal.portal_base,
-    portal.random
+    portal.random,
+    resolveEffectiveProxyUrl(portal, 'portal')
   );
 
   let rawStreamUrl = await client.createLink(channel.cmd);
@@ -181,7 +183,7 @@ export async function handlePlaylistAndProxy(req: Request, res: Response): Promi
       res.status(400).send('Invalid encrypted segment token');
       return;
     }
-    await proxyBinarySegment(desc.url, req, res, 'video/mp2t', desc.headers);
+    await proxyBinarySegment(desc.url, req, res, 'video/mp2t', desc.headers, desc.proxyUrl);
     return;
   }
 
@@ -192,7 +194,7 @@ export async function handlePlaylistAndProxy(req: Request, res: Response): Promi
       res.status(400).send('Invalid encrypted key token');
       return;
     }
-    await proxyKeyResource(desc.url, res, desc.headers);
+    await proxyKeyResource(desc.url, res, desc.headers, desc.proxyUrl);
     return;
   }
 
@@ -203,7 +205,15 @@ export async function handlePlaylistAndProxy(req: Request, res: Response): Promi
       res.status(400).send('Invalid encrypted chunk token');
       return;
     }
-    await proxySubManifest(desc.url, selfEndpoint, user.xor_key, req, res, desc.headers);
+    await proxySubManifest(
+      desc.url,
+      selfEndpoint,
+      user.xor_key,
+      req,
+      res,
+      desc.headers,
+      desc.proxyUrl
+    );
     return;
   }
 
@@ -214,7 +224,15 @@ export async function handlePlaylistAndProxy(req: Request, res: Response): Promi
       res.status(400).send('Invalid encrypted MPD token');
       return;
     }
-    await proxyDashManifest(desc.url, selfEndpoint, user.xor_key, req, res, desc.headers);
+    await proxyDashManifest(
+      desc.url,
+      selfEndpoint,
+      user.xor_key,
+      req,
+      res,
+      desc.headers,
+      desc.proxyUrl
+    );
     return;
   }
 
@@ -263,7 +281,9 @@ export async function handlePlaylistAndProxy(req: Request, res: Response): Promi
     }
 
     const forceProxy = req.query.force_proxy === '1';
-    const proxyEnabled = forceProxy || user.stream_proxy === 'active';
+    const effectiveStreamProxy = resolveEffectiveProxyUrl(portal, 'stream');
+    const proxyEnabled =
+      forceProxy || user.stream_proxy === 'active' || Boolean(effectiveStreamProxy);
 
     if (proxyEnabled) {
       const kind = inferStreamKind(
@@ -278,7 +298,8 @@ export async function handlePlaylistAndProxy(req: Request, res: Response): Promi
           user.xor_key,
           req,
           res,
-          resolved.streamHeaders
+          resolved.streamHeaders,
+          effectiveStreamProxy || undefined
         );
         return;
       }
@@ -289,7 +310,8 @@ export async function handlePlaylistAndProxy(req: Request, res: Response): Promi
           user.xor_key,
           req,
           res,
-          resolved.streamHeaders
+          resolved.streamHeaders,
+          effectiveStreamProxy || undefined
         );
         return;
       }
@@ -299,7 +321,8 @@ export async function handlePlaylistAndProxy(req: Request, res: Response): Promi
         user.xor_key,
         req,
         res,
-        resolved.streamHeaders
+        resolved.streamHeaders,
+        effectiveStreamProxy || undefined
       );
       return;
     }
@@ -397,9 +420,16 @@ export async function handlePlaylistAndProxy(req: Request, res: Response): Promi
       : '';
 
     let proxiedLicenseEndpoint: string | undefined;
-    if (proxyOn && ch.drm?.licenseUrl) {
+    const portalStreamProxy = resolveEffectiveProxyUrl(portal, 'stream');
+    if ((proxyOn || Boolean(portalStreamProxy)) && ch.drm?.licenseUrl) {
       const encLic = encodeURIComponent(
-        encodeProxyTarget(ch.drm.licenseUrl, user.xor_key, ch.drm.licenseHeaders)
+        encodeProxyTarget(
+          ch.drm.licenseUrl,
+          user.xor_key,
+          ch.drm.licenseHeaders,
+          undefined,
+          portalStreamProxy || undefined
+        )
       );
       proxiedLicenseEndpoint = `${baseUrl}/api/drm/license?lic=${encLic}`;
     }
@@ -470,7 +500,8 @@ export function createPlayerApiRouter(): Router {
         req,
         res,
         'video/iso.segment',
-        desc.headers
+        desc.headers,
+        desc.proxyUrl
       );
     })
   );
@@ -539,6 +570,7 @@ export function createPlayerApiRouter(): Router {
         body: bodyBuf,
         headers: forwardHeaders,
         timeoutMs: 15_000,
+        proxyUrl: desc.proxyUrl,
       });
 
       if (upstream.statusCode === 0 || upstream.statusCode >= 500) {
@@ -585,9 +617,12 @@ export function createPlayerApiRouter(): Router {
         return;
       }
 
+      const portalObj = getPortalById(portalId);
+      const logoProxyUrl = resolveEffectiveProxyUrl(portalObj, 'portal');
       const fetched = await httpFetchBuffer(ch.logo, {
         headers: { 'User-Agent': MAG_USER_AGENT },
         timeoutMs: 8_000,
+        proxyUrl: logoProxyUrl || undefined,
       });
 
       const contentType = String(fetched.headers['content-type'] || 'image/png');
@@ -651,16 +686,19 @@ export function createPlayerApiRouter(): Router {
       }
 
       const drm = resolved.channel?.drm;
-      const proxyEnabled = user?.stream_proxy === 'active';
+      const effectiveStreamProxy = resolveEffectiveProxyUrl(portal, 'stream');
+      const proxyEnabled =
+        user?.stream_proxy === 'active' || Boolean(effectiveStreamProxy);
       const isDirectHttps = /^https:\/\//i.test(resolved.url);
       const streamKind = inferStreamKind(
         resolved.url,
         drm,
         resolved.channel?.manifestType
       );
-      const requiresHeaderProxy = Boolean(
-        resolved.streamHeaders && Object.keys(resolved.streamHeaders).length > 0
-      );
+      const requiresHeaderProxy =
+        Boolean(
+          resolved.streamHeaders && Object.keys(resolved.streamHeaders).length > 0
+        ) || Boolean(effectiveStreamProxy);
 
       let clientDrm:
         | (ChannelDrmConfig & { proxiedLicenseUrl?: string })
@@ -669,7 +707,13 @@ export function createPlayerApiRouter(): Router {
         let proxiedLicenseUrl: string | undefined;
         if (drm.licenseUrl && user?.xor_key) {
           const encLic = encodeURIComponent(
-            encodeProxyTarget(drm.licenseUrl, user.xor_key, drm.licenseHeaders)
+            encodeProxyTarget(
+              drm.licenseUrl,
+              user.xor_key,
+              drm.licenseHeaders,
+              undefined,
+              effectiveStreamProxy || undefined
+            )
           );
           proxiedLicenseUrl = `/api/drm/license?lic=${encLic}`;
         }

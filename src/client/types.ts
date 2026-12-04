@@ -1,5 +1,27 @@
 export type DetectedLanguage = 'bangla' | 'hindi' | 'other';
 export type SupportedPriorityLang = 'bangla' | 'hindi' | 'english' | 'none';
+export type OutboundProxyScope = 'all' | 'portal_auth' | 'streams_only';
+export type PortalProxyMode = 'inherit' | 'custom' | 'direct';
+
+export interface OutboundProxyState {
+  enabled: boolean;
+  url: string;
+  masked: string;
+  scope: OutboundProxyScope;
+}
+
+export interface ProxyTestResult {
+  success: boolean;
+  latencyMs: number;
+  protocol: string;
+  maskedProxy: string;
+  normalizedUrl: string;
+  statusCode: number;
+  exitIp?: string;
+  country?: string;
+  isp?: string;
+  targetTested?: string;
+}
 
 export interface ComputedDeviceInfo {
   mac: string;
@@ -41,6 +63,8 @@ export interface PortalConfig {
     device_id2?: string;
     signature?: string;
   };
+  proxyMode?: PortalProxyMode;
+  proxyUrl?: string;
   profile: PortalProfile;
   channelCount: number;
   lastSyncedAt: string | null;
@@ -116,6 +140,7 @@ export interface EpgEntry {
 export interface UserState {
   username: string;
   streamProxy: boolean;
+  outboundProxy?: OutboundProxyState;
   xorKeyPreview: string;
   playlistTokenEnabled: boolean;
   playlistToken: string;

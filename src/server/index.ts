@@ -11,6 +11,7 @@ import { asyncHandler } from './asyncHandler.js';
 import {
   getActivePortal,
   loadUserAccount,
+  resolveEffectiveProxyUrl,
   saveChannelsForPortal,
   updatePortalToken,
 } from './storage.js';
@@ -122,7 +123,8 @@ export async function createApp() {
         portal.token,
         portal.server_url,
         portal.portal_base,
-        portal.random
+        portal.random,
+        resolveEffectiveProxyUrl(portal, 'portal')
       );
       const channels = await client.getChannels();
       if (channels.length === 0) {

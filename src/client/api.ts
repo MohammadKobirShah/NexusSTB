@@ -3,7 +3,10 @@ import type {
   ChannelStore,
   ComputedDeviceInfo,
   EpgEntry,
+  OutboundProxyScope,
+  PortalProxyMode,
   PortalsState,
+  ProxyTestResult,
   ResolvedStreamInfo,
   SupportedPriorityLang,
   UserState,
@@ -220,6 +223,11 @@ export const api = {
 
   updateSettings: (payload: {
     streamProxy?: boolean;
+    outboundProxy?: {
+      enabled?: boolean;
+      url?: string;
+      scope?: OutboundProxyScope;
+    };
     playlistTokenEnabled?: boolean;
     primaryLanguage?: SupportedPriorityLang;
     secondaryLanguage?: SupportedPriorityLang;
@@ -235,6 +243,12 @@ export const api = {
     }).then((res) => {
       resolvedStreamCache.clear();
       return res;
+    }),
+
+  testProxy: (payload: { proxyUrl: string; targetUrl?: string }) =>
+    requestJson<ProxyTestResult>('/api/auth/test-proxy', {
+      method: 'POST',
+      body: JSON.stringify(payload),
     }),
 
   toggleFavorite: (portalId: string, channelId: string) =>
@@ -278,6 +292,8 @@ export const api = {
     device_id?: string;
     device_id2?: string;
     signature?: string;
+    proxyMode?: PortalProxyMode;
+    proxyUrl?: string;
   }) =>
     requestJson<{
       success: boolean;
@@ -288,6 +304,9 @@ export const api = {
     }>('/api/portals/connect', {
       method: 'POST',
       body: JSON.stringify(payload),
+    }).then((res) => {
+      resolvedStreamCache.clear();
+      return res;
     }),
 
   connectDemoPortal: () =>
@@ -300,7 +319,13 @@ export const api = {
       method: 'POST',
     }),
 
-  importM3u: (payload: { name: string; url?: string; content?: string }) =>
+  importM3u: (payload: {
+    name: string;
+    url?: string;
+    content?: string;
+    proxyMode?: PortalProxyMode;
+    proxyUrl?: string;
+  }) =>
     requestJson<{
       success: boolean;
       portalId: string;
@@ -309,6 +334,9 @@ export const api = {
     }>('/api/portals/import-m3u', {
       method: 'POST',
       body: JSON.stringify(payload),
+    }).then((res) => {
+      resolvedStreamCache.clear();
+      return res;
     }),
 
   activatePortal: (portalId: string) =>

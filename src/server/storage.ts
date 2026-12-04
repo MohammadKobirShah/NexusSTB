@@ -20,11 +20,18 @@ import {
 
 import type { DetectedLanguage, SupportedPriorityLang } from './contentClassifier.js';
 import type { ChannelDrmConfig } from './drmHelper.js';
+import {
+  normalizeProxyUrl,
+  type OutboundProxyScope,
+  type OutboundProxySettings,
+  type PortalProxyMode,
+} from './proxyAgent.js';
 
 export interface UserAccount {
   username: string;
   passwordHash: string;
   stream_proxy: 'active' | 'inactive';
+  outboundProxy: OutboundProxySettings;
   xor_key: string;
   playlistTokenEnabled: boolean;
   playlistToken: string;
@@ -67,6 +74,8 @@ export interface PortalConfig {
   portal_base: string;
   device: ComputedDeviceInfo;
   extras?: DeviceExtras;
+  proxyMode?: PortalProxyMode;
+  proxyUrl?: string;
   profile: PortalProfile;
   channelCount: number;
   lastSyncedAt: string | null;
@@ -158,10 +167,33 @@ export function loadUserAccount(): UserAccount | null {
   const validLang = (v: unknown, fallback: SupportedPriorityLang): SupportedPriorityLang =>
     v === 'bangla' || v === 'hindi' || v === 'english' || v === 'none' ? v : fallback;
 
+  const validProxyScope = (v: unknown): OutboundProxyScope =>
+    v === 'portal_auth' || v === 'streams_only' || v === 'all' ? v : 'all';
+
+  const rawProxy =
+    raw.outboundProxy && typeof raw.outboundProxy === 'object'
+      ? (raw.outboundProxy as Record<string, unknown>)
+      : null;
+  const envProxyUrl = normalizeProxyUrl(
+    process.env.OUTBOUND_PROXY_URL || process.env.ALL_PROXY || ''
+  );
+  const outboundProxy: OutboundProxySettings = rawProxy
+    ? {
+        enabled: Boolean(rawProxy.enabled),
+        url: normalizeProxyUrl(String(rawProxy.url || '')),
+        scope: validProxyScope(rawProxy.scope),
+      }
+    : {
+        enabled: Boolean(envProxyUrl),
+        url: envProxyUrl,
+        scope: 'all',
+      };
+
   const account: UserAccount = {
     username: raw.username.trim(),
     passwordHash: (raw.passwordHash as string) || (raw.password as string) || '',
     stream_proxy: raw.stream_proxy === 'active' ? 'active' : 'inactive',
+    outboundProxy,
     xor_key: xorKey,
     playlistTokenEnabled: Boolean(raw.playlistTokenEnabled),
     playlistToken,
@@ -193,10 +225,18 @@ export function loadUserAccount(): UserAccount | null {
 }
 
 export function createInitialUserAccount(username: string, password: string): UserAccount {
+  const envProxyUrl = normalizeProxyUrl(
+    process.env.OUTBOUND_PROXY_URL || process.env.ALL_PROXY || ''
+  );
   const account: UserAccount = {
     username: username.trim(),
     passwordHash: hashPassword(password),
     stream_proxy: 'active', // Default ON so Web STB & obfuscated M3U work seamlessly out of the box
+    outboundProxy: {
+      enabled: Boolean(envProxyUrl),
+      url: envProxyUrl,
+      scope: 'all',
+    },
     xor_key: generateXorKey(64),
     playlistTokenEnabled: false,
     playlistToken: generateRandomToken(18),
@@ -211,6 +251,30 @@ export function createInitialUserAccount(username: string, password: string): Us
   };
   saveUserAccount(account);
   return account;
+}
+
+export function resolveEffectiveProxyUrl(
+  portal: Pick<PortalConfig, 'isDemo' | 'proxyMode' | 'proxyUrl'> | null | undefined,
+  trafficKind: 'portal' | 'stream'
+): string {
+  if (portal?.isDemo) return '';
+  if (portal?.proxyMode === 'direct') return '';
+  if (portal?.proxyMode === 'custom') {
+    return normalizeProxyUrl(portal.proxyUrl || '');
+  }
+
+  const user = loadUserAccount();
+  const globalProxy = user?.outboundProxy;
+  if (!globalProxy || !globalProxy.enabled || !globalProxy.url) {
+    return '';
+  }
+  if (globalProxy.scope === 'portal_auth' && trafficKind === 'stream') {
+    return '';
+  }
+  if (globalProxy.scope === 'streams_only' && trafficKind === 'portal') {
+    return '';
+  }
+  return normalizeProxyUrl(globalProxy.url);
 }
 
 export function sanitizePortalsStateForClient(state: PortalsState): PortalsState {
