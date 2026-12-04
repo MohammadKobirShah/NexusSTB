@@ -808,7 +808,7 @@ async function runFinalTests() {
     const jtvM3uSample = `
 #EXTM3U
 
-#EXTINF:-1 tvg-id="457" tvg-name="Jalsha Movies HD" tvg-logo="${baseUrl}/demo-stalker/jtvimage/JalsaMoviesHD1.png" tvg-language="Bengali" tvg-type="Movies" group-title="Movies", Jalsha Movies HD
+#EXTINF:-1 tvg-id="457" tvg-name="Jalsha Movies HD" tvg-logo="[${baseUrl}/demo-stalker/jtvimage/JalsaMoviesHD1.png](${baseUrl}/demo-stalker/jtvimage/JalsaMoviesHD1.png)" tvg-language="Bengali" tvg-type="Movies" group-title="Movies", Jalsha Movies HD
 
 #KODIPROP:inputstream=inputstream.adaptive
 
@@ -816,14 +816,12 @@ async function runFinalTests() {
 
 #KODIPROP:inputstream.adaptive.license_type=com.widevine.alpha
 
-#KODIPROP:inputstream.adaptive.license_key=${baseUrl}/demo-stalker/jtv/live/key/457
+#KODIPROP:inputstream.adaptive.license_key=[${baseUrl}/demo-stalker/jtv/live/key/457](${baseUrl}/demo-stalker/jtv/live/key/457)
 
-${baseUrl}/demo-stalker/jtv/live/457
+[${baseUrl}/demo-stalker/jtv/live/mpd/457](${baseUrl}/demo-stalker/jtv/live/mpd/457)
 
 #EXTINF:-1 tvg-id="458" tvg-name="FTA Cinema MPD" tvg-language="Hindi" group-title="Movies", FTA Cinema MPD
-#KODIPROP:inputstream=inputstream.adaptive
-#KODIPROP:inputstream.adaptive.manifest_type=mpd
-${baseUrl}/demo-stalker/jtv/live/458
+${baseUrl}/demo-stalker/jtv/live/mpd/458
 `;
 
     const jtvImportRes = await fetch(`${baseUrl}/api/portals/import-m3u`, {
@@ -851,10 +849,12 @@ ${baseUrl}/demo-stalker/jtv/live/458
     assert.equal(ftaMpdCh.lang, 'hindi');
     assert.equal(jtvChList.channels[0].name, 'Jalsha Movies HD');
     assert.equal(jalshaCh.drm.scheme, 'widevine');
+    assert.equal(jalshaCh.drm.licenseUrl, `${baseUrl}/demo-stalker/jtv/live/key/457`);
+    assert.equal(jalshaCh.logo, `${baseUrl}/demo-stalker/jtvimage/JalsaMoviesHD1.png`);
+    assert.equal(jalshaCh.cmd, `${baseUrl}/demo-stalker/jtv/live/mpd/457`);
     assert.equal(jalshaCh.manifestType, 'mpd');
-    // Verify non-DRM channel with #KODIPROP:inputstream.adaptive.manifest_type=mpd ALSO keeps manifestType='mpd'!
-    assert.equal(ftaMpdCh.manifestType, 'mpd');
 
+    // Verify /live/mpd/458 path without #KODIPROP ALSO auto-detects streamKind='dash'!
     const ftaResolve = await (
       await fetch(`${baseUrl}/api/player/resolve/${jtvPortalId}/${ftaMpdCh.id}`, {
         headers: { Cookie: sessionCookie },

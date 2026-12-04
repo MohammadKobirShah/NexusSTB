@@ -210,8 +210,21 @@ export function normalizeManifestType(
   return undefined;
 }
 
+/**
+ * Unwraps Markdown link formatting (`[https://...](https://...)` or `<https://...>`)
+ * that chat apps / browsers often inject when users copy-paste M3U snippets.
+ */
+export function unwrapMarkdownUrl(input: string): string {
+  if (!input) return '';
+  return input
+    .trim()
+    .replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/gi, '$2')
+    .replace(/<(https?:\/\/[^>\s]+)>/gi, '$1')
+    .trim();
+}
+
 function resolveMaybeRelativeUrl(rawUrl: string, baseUrl?: string): string {
-  const trimmed = rawUrl.trim();
+  const trimmed = unwrapMarkdownUrl(rawUrl);
   if (!trimmed) return '';
   if (/^https?:\/\//i.test(trimmed)) return trimmed;
   if (baseUrl && /^https?:\/\//i.test(baseUrl)) {
@@ -238,7 +251,7 @@ export function buildDrmConfigFromProps(
   baseUrl?: string
 ): ChannelDrmConfig | undefined {
   const rawType = (props.licenseType || '').trim();
-  const rawKey = (props.licenseKey || '').trim();
+  const rawKey = unwrapMarkdownUrl(props.licenseKey || '');
   const manifestType = normalizeManifestType(props.manifestType);
 
   let normalized = normalizeLicenseScheme(rawType);
@@ -329,9 +342,12 @@ export function formatKodiPropsForM3u(opts: {
 
   const effectiveManifest = drm?.manifestType || manifestType;
   const lowerUrl = streamUrl.toLowerCase();
+  const lowerPath = lowerUrl.split('?')[0];
   const isDash =
     effectiveManifest === 'mpd' ||
-    lowerUrl.includes('.mpd') ||
+    lowerPath.endsWith('.mpd') ||
+    /\/mpd(?:\/|$)/.test(lowerPath) ||
+    lowerUrl.includes('.mpd?') ||
     lowerUrl.includes('manifest=mpd');
 
   if (drm || isDash || effectiveManifest === 'ism') {

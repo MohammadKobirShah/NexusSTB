@@ -144,6 +144,7 @@ export function inferStreamKind(
   const lowerPath = lowerFull.split('?')[0];
   if (
     lowerPath.endsWith('.mpd') ||
+    /\/mpd(?:\/|$)/.test(lowerPath) ||
     lowerFull.includes('.mpd?') ||
     lowerFull.includes('manifest=mpd') ||
     lowerFull.includes('format=mpd')

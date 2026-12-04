@@ -544,7 +544,7 @@ export async function proxyDashManifest(
 
   const fetched = await httpFetchBuffer(targetUrl, {
     headers: getStreamHeaders(customHeaders),
-    timeoutMs: 20_000,
+    timeoutMs: 8_000,
   });
 
   if (fetched.statusCode !== 200 || fetched.buffer.length === 0) {
@@ -587,7 +587,7 @@ export async function proxySubManifest(
 
   const fetched = await httpFetchBuffer(targetUrl, {
     headers: getStreamHeaders(customHeaders),
-    timeoutMs: 20_000,
+    timeoutMs: 10_000,
   });
 
   if (fetched.statusCode !== 200 || fetched.buffer.length === 0) {

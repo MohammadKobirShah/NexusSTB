@@ -534,7 +534,7 @@ export function createDemoPortalRouter(): Router {
   );
 
   // JioTV-Go / Kodi Widevine MPD + Set-Cookie (__hdnea__) + Root-Relative /render.dash Test Suite
-  router.get('/jtv/live/:id', (_req, res) => {
+  router.get('/jtv/live/mpd/:id', (_req, res) => {
     res.setHeader(
       'Set-Cookie',
       '__hdnea__=st=1700000000~acl=/*~hmac=jtvsecret999; Path=/'
