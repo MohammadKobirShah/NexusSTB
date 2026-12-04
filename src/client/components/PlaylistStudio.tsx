@@ -15,13 +15,17 @@ import {
   Cloud,
   Upload,
   HeartPulse,
+  Globe,
+  Activity,
 } from 'lucide-react';
 import { api } from '../api';
 import { saveBrowserVault, getLastVaultSyncTime } from '../vaultStorage';
 import type {
   ChannelStore,
+  OutboundProxyScope,
   PortalConfig,
   PortalsState,
+  ProxyTestResult,
   SupportedPriorityLang,
   UserState,
 } from '../types';
@@ -52,6 +56,15 @@ export const PlaylistStudio: React.FC<PlaylistStudioProps> = ({
   const [onlyFavs, setOnlyFavs] = useState(false);
   const [copiedUrl, setCopiedUrl] = useState(false);
   const [syncing, setSyncing] = useState(false);
+
+  // Global Outbound Proxy State
+  const [proxyUrlInput, setProxyUrlInput] = useState(user.outboundProxy?.url || '');
+  const [proxyScope, setProxyScope] = useState<OutboundProxyScope>(
+    user.outboundProxy?.scope || 'all'
+  );
+  const [savingProxy, setSavingProxy] = useState(false);
+  const [testingProxy, setTestingProxy] = useState(false);
+  const [proxyTestResult, setProxyTestResult] = useState<ProxyTestResult | null>(null);
 
   // Password Change State
   const [currentPassword, setCurrentPassword] = useState('');
@@ -681,6 +694,222 @@ export const PlaylistStudio: React.FC<PlaylistStudioProps> = ({
                 </div>
               </div>
             </div>
+          </div>
+        </div>
+
+        {/* Global Outbound Proxy (HTTP / HTTPS / SOCKS5 / Residential / Worker Relay) Card */}
+        <div className="rounded-3xl nexus-card-premium border-purple-500/30 overflow-hidden">
+          <div className="px-6 py-4 bg-slate-950/60 border-b border-slate-800 flex items-center justify-between gap-4">
+            <div className="flex items-center gap-3">
+              <div className="w-9 h-9 rounded-lg bg-purple-500/15 border border-purple-500/35 text-purple-400 flex items-center justify-center">
+                <Globe className="w-4 h-4" />
+              </div>
+              <div>
+                <div className="flex items-center gap-2 flex-wrap">
+                  <h3 className="text-sm font-bold text-white">
+                    Global Outbound Proxy (HTTP / HTTPS / SOCKS5 / Residential / Worker)
+                  </h3>
+                  {user.outboundProxy?.enabled && (
+                    <span className="text-[10px] font-mono font-bold px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/35">
+                      ACTIVE • {user.outboundProxy.masked || 'PROXY ON'}
+                    </span>
+                  )}
+                </div>
+                <p className="text-xs text-slate-400">
+                  Bypasses ISP, geo-restrictions &amp; cloud datacenter IP blocks on Stalker portals, DRM &amp; streams
+                </p>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              onClick={async () => {
+                const nextEnabled = !user.outboundProxy?.enabled;
+                if (nextEnabled && !proxyUrlInput.trim()) {
+                  showToast('error', 'Enter a Proxy Server URL below before turning Global Proxy ON.');
+                  return;
+                }
+                try {
+                  const res = await api.updateSettings({
+                    outboundProxy: {
+                      enabled: nextEnabled,
+                      url: proxyUrlInput.trim(),
+                      scope: proxyScope,
+                    },
+                  });
+                  onUserUpdated(res.user);
+                  if (res.user.outboundProxy?.url) {
+                    setProxyUrlInput(res.user.outboundProxy.url);
+                  }
+                  showToast(
+                    'success',
+                    nextEnabled
+                      ? `Global Outbound Proxy enabled (${res.user.outboundProxy?.masked})!`
+                      : 'Global Outbound Proxy disabled.'
+                  );
+                } catch (err) {
+                  showToast('error', (err as Error).message || 'Could not update proxy setting');
+                }
+              }}
+              className={`w-13 h-7 rounded-full p-1 transition cursor-pointer shrink-0 ${
+                user.outboundProxy?.enabled ? 'bg-purple-600' : 'bg-slate-700'
+              }`}
+            >
+              <div
+                className={`w-5 h-5 rounded-full bg-white shadow transition-transform ${
+                  user.outboundProxy?.enabled ? 'translate-x-6' : 'translate-x-0'
+                }`}
+              />
+            </button>
+          </div>
+
+          <div className="p-6 space-y-4 text-xs">
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+              <div className="md:col-span-2">
+                <label className="block text-xs font-semibold text-slate-300 mb-1.5">
+                  Proxy Server URL
+                </label>
+                <input
+                  type="text"
+                  value={proxyUrlInput}
+                  onChange={(e) => {
+                    setProxyUrlInput(e.target.value);
+                    setProxyTestResult(null);
+                  }}
+                  placeholder="socks5://user:pass@ip:port, http://user:pass@ip:port, ip:port:user:pass, or https://worker.dev/?url="
+                  className="w-full bg-slate-950 border border-slate-800 focus:border-purple-500 rounded-xl px-3.5 py-2 text-xs font-mono text-purple-200 placeholder:text-slate-600 outline-none"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-300 mb-1.5">
+                  Routing Scope
+                </label>
+                <select
+                  value={proxyScope}
+                  onChange={(e) => setProxyScope(e.target.value as OutboundProxyScope)}
+                  className="w-full bg-slate-950 border border-slate-800 focus:border-purple-500 rounded-xl px-3 py-2 text-xs text-slate-200 outline-none"
+                >
+                  <option value="all">All Traffic (Portals + DRM + Streams)</option>
+                  <option value="portal_auth">Portal Login, Sync &amp; Token Only (Save Bandwidth)</option>
+                  <option value="streams_only">Live Streams &amp; DRM Only</option>
+                </select>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={savingProxy}
+                  onClick={async () => {
+                    setSavingProxy(true);
+                    try {
+                      const trimmed = proxyUrlInput.trim();
+                      const res = await api.updateSettings({
+                        outboundProxy: {
+                          url: trimmed,
+                          enabled: Boolean(trimmed),
+                          scope: proxyScope,
+                        },
+                      });
+                      onUserUpdated(res.user);
+                      setProxyUrlInput(res.user.outboundProxy?.url || '');
+                      showToast(
+                        'success',
+                        trimmed
+                          ? `Saved & enabled Global Outbound Proxy (${res.user.outboundProxy?.masked})!`
+                          : 'Cleared Global Outbound Proxy.'
+                      );
+                    } catch (err) {
+                      showToast('error', (err as Error).message || 'Invalid proxy URL');
+                    } finally {
+                      setSavingProxy(false);
+                    }
+                  }}
+                  className="px-4 py-2 rounded-xl bg-purple-600 hover:bg-purple-500 disabled:opacity-50 text-white font-bold text-xs cursor-pointer transition shadow-lg shadow-purple-500/20"
+                >
+                  {savingProxy ? 'Saving...' : 'Save & Apply Proxy'}
+                </button>
+
+                <button
+                  type="button"
+                  disabled={testingProxy || !proxyUrlInput.trim()}
+                  onClick={async () => {
+                    setTestingProxy(true);
+                    setProxyTestResult(null);
+                    try {
+                      const res = await api.testProxy({
+                        proxyUrl: proxyUrlInput.trim(),
+                        targetUrl: activePortal && !activePortal.isDemo ? activePortal.url : undefined,
+                      });
+                      setProxyTestResult(res);
+                      if (res.normalizedUrl) {
+                        setProxyUrlInput(res.normalizedUrl);
+                      }
+                      showToast(
+                        'success',
+                        res.exitIp
+                          ? `Proxy verified (${res.protocol} • ${res.latencyMs}ms • Exit IP ${res.exitIp})!`
+                          : `Proxy verified (${res.protocol} • ${res.latencyMs}ms • HTTP ${res.statusCode})!`
+                      );
+                    } catch (err) {
+                      showToast('error', (err as Error).message || 'Proxy test failed');
+                    } finally {
+                      setTestingProxy(false);
+                    }
+                  }}
+                  className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 disabled:opacity-45 border border-slate-700 text-slate-200 font-semibold text-xs flex items-center gap-1.5 cursor-pointer transition"
+                >
+                  <Activity className={`w-3.5 h-3.5 text-purple-400 ${testingProxy ? 'animate-pulse' : ''}`} />
+                  <span>{testingProxy ? 'Testing Proxy...' : 'Test Proxy Connection'}</span>
+                </button>
+
+                {user.outboundProxy?.url && (
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const res = await api.updateSettings({
+                        outboundProxy: { enabled: false, url: '', scope: 'all' },
+                      });
+                      setProxyUrlInput('');
+                      setProxyTestResult(null);
+                      onUserUpdated(res.user);
+                      showToast('success', 'Cleared Global Outbound Proxy.');
+                    }}
+                    className="px-3 py-2 rounded-xl bg-slate-900 hover:bg-rose-500/15 border border-slate-800 text-slate-400 hover:text-rose-300 font-semibold text-xs cursor-pointer transition"
+                  >
+                    Clear
+                  </button>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-mono text-slate-400">
+                {['HTTP', 'HTTPS', 'SOCKS5 / SOCKS5h', 'SOCKS4', 'ip:port:user:pass', 'CF Worker'].map(
+                  (tag) => (
+                    <span
+                      key={tag}
+                      className="px-2 py-0.5 rounded bg-slate-950 border border-slate-800 text-slate-300"
+                    >
+                      {tag}
+                    </span>
+                  )
+                )}
+              </div>
+            </div>
+
+            {proxyTestResult && (
+              <div className="p-3 rounded-xl bg-emerald-500/10 border border-emerald-500/30 font-mono text-[11px] text-emerald-300 flex flex-wrap items-center justify-between gap-2">
+                <span>
+                  ✓ {proxyTestResult.protocol} Tunnel Verified ({proxyTestResult.maskedProxy}) •{' '}
+                  {proxyTestResult.latencyMs}ms
+                  {proxyTestResult.exitIp ? ` • Exit IP: ${proxyTestResult.exitIp}` : ''}
+                  {proxyTestResult.country ? ` (${proxyTestResult.country})` : ''}
+                  {proxyTestResult.isp ? ` • ${proxyTestResult.isp}` : ''}
+                  {proxyTestResult.targetTested ? ` • Portal HTTP ${proxyTestResult.statusCode}` : ''}
+                </span>
+              </div>
+            )}
           </div>
         </div>
 

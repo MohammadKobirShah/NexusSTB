@@ -8,6 +8,7 @@ import {
   loadChannelsForPortal,
   loadPortalsState,
   loadUserAccount,
+  resolveEffectiveProxyUrl,
   saveChannelsForPortal,
   savePortalsState,
   saveUserAccount,
@@ -188,9 +189,14 @@ export async function ensurePortalChannelsLoaded(
 
   const syncPromise = (async (): Promise<ChannelStore | null> => {
     try {
+      const effectivePortalProxy = resolveEffectiveProxyUrl(portal, 'portal');
+
       if (portal.type === 'm3u') {
         if (!portal.url.startsWith('http')) return existing;
-        const fetched = await httpFetchBuffer(portal.url, { timeoutMs: 25_000 });
+        const fetched = await httpFetchBuffer(portal.url, {
+          timeoutMs: 25_000,
+          proxyUrl: effectivePortalProxy || undefined,
+        });
         if (fetched.statusCode !== 200 || !fetched.body) return existing;
         const parsedChannels = parseM3uPlaylist(fetched.body);
         if (parsedChannels.length === 0) return existing;
@@ -205,7 +211,8 @@ export async function ensurePortalChannelsLoaded(
         portal.token,
         portal.server_url,
         portal.portal_base,
-        portal.random
+        portal.random,
+        effectivePortalProxy
       );
       const channels = await client.getChannels();
       if (channels.length === 0) return existing;

@@ -9,7 +9,11 @@ import {
   type ComputedDeviceInfo,
   type DeviceExtras,
 } from './crypto.js';
-import { httpFetchBuffer } from './httpHelper.js';
+import {
+  httpFetchBuffer,
+  type HttpFetchOptions,
+  type HttpFetchResult,
+} from './httpHelper.js';
 import type { ChannelItem, PortalProfile } from './storage.js';
 import {
   detectChannelLanguage,
@@ -39,6 +43,7 @@ export class StalkerClient {
   private hasExplicitDeviceOverrides: boolean;
   private token: string;
   private random: string;
+  private proxyUrl: string;
   private tokenVerified = false;
   private lastProfileError = '';
 
@@ -50,13 +55,15 @@ export class StalkerClient {
     existingToken = '',
     knownServerUrl = '',
     knownPortalBase = '',
-    existingRandom = ''
+    existingRandom = '',
+    proxyUrl = ''
   ) {
     this.rawPortalUrl = sanitizeStalkerPortalUrl(rawUrl);
     this.mac = sanitizeMacAddress(rawMac);
     this.model = (model || 'MAG250').trim().toUpperCase();
     this.token = existingToken || '';
     this.random = existingRandom || '';
+    this.proxyUrl = (proxyUrl || '').trim();
     this.hasExplicitSignature = Boolean(sanitizeDeviceField(extras.signature));
     this.hasExplicitDeviceOverrides = Boolean(
       sanitizeDeviceField(extras.sn_cut) ||
@@ -74,6 +81,13 @@ export class StalkerClient {
       this.serverUrl = this.candidateEndpoints[0].serverUrl;
       this.portalBase = this.candidateEndpoints[0].portalBase;
     }
+  }
+
+  private fetchPortal(url: string, options: HttpFetchOptions = {}): Promise<HttpFetchResult> {
+    return httpFetchBuffer(url, {
+      ...options,
+      ...(this.proxyUrl ? { proxyUrl: this.proxyUrl } : {}),
+    });
   }
 
   private buildCandidates(
@@ -218,7 +232,7 @@ export class StalkerClient {
 
     for (let i = 0; i < handshakeQueries.length; i++) {
       const url = `${this.serverUrl}?${handshakeQueries[i].toString()}`;
-      const res = await httpFetchBuffer(url, {
+      const res = await this.fetchPortal(url, {
         headers: this.buildHeaders(false),
         timeoutMs: 14_000,
       });
@@ -279,7 +293,7 @@ export class StalkerClient {
     Array<{ serverUrl: string; portalBase: string }>
   > {
     if (!this.rawPortalUrl) return [];
-    const res = await httpFetchBuffer(this.rawPortalUrl, {
+    const res = await this.fetchPortal(this.rawPortalUrl, {
       headers: this.buildHeaders(false),
       timeoutMs: 10_000,
     });
@@ -553,7 +567,7 @@ export class StalkerClient {
           JsHttpRequest: '1-xml',
         });
 
-    const res = await httpFetchBuffer(`${this.serverUrl}?${qs.toString()}`, {
+    const res = await this.fetchPortal(`${this.serverUrl}?${qs.toString()}`, {
       headers: this.buildHeaders(true),
       timeoutMs: 18_000,
     });
@@ -650,7 +664,7 @@ export class StalkerClient {
         action: 'get_main_info',
         JsHttpRequest: '1-xml',
       });
-      const accRes = await httpFetchBuffer(`${this.serverUrl}?${accQs.toString()}`, {
+      const accRes = await this.fetchPortal(`${this.serverUrl}?${accQs.toString()}`, {
         headers: this.buildHeaders(true),
         timeoutMs: 7_000,
       });
@@ -776,7 +790,7 @@ export class StalkerClient {
     const merged: Record<string, { title: string; censored: boolean }> = {};
 
     for (const ep of endpoints) {
-      const res = await httpFetchBuffer(`${this.serverUrl}${ep}`, {
+      const res = await this.fetchPortal(`${this.serverUrl}${ep}`, {
         headers: this.buildHeaders(true),
         timeoutMs: 25_000,
       });
@@ -898,7 +912,7 @@ export class StalkerClient {
 
     let raw: any[] = [];
     for (const q of allChQueries) {
-      const res = await httpFetchBuffer(`${this.serverUrl}${q}`, {
+      const res = await this.fetchPortal(`${this.serverUrl}${q}`, {
         headers: this.buildHeaders(true),
         timeoutMs: 45_000,
       });
@@ -1001,7 +1015,7 @@ export class StalkerClient {
         JsHttpRequest: '1-xml',
       });
 
-      const res = await httpFetchBuffer(`${this.serverUrl}?${qs.toString()}`, {
+      const res = await this.fetchPortal(`${this.serverUrl}?${qs.toString()}`, {
         headers: this.buildHeaders(true),
         timeoutMs: 30_000,
       });
@@ -1038,7 +1052,7 @@ export class StalkerClient {
       JsHttpRequest: '1-xml',
     });
 
-    const res = await httpFetchBuffer(`${this.serverUrl}?${qs.toString()}`, {
+    const res = await this.fetchPortal(`${this.serverUrl}?${qs.toString()}`, {
       headers: this.buildHeaders(true),
       timeoutMs: 10_000,
     });
@@ -1125,7 +1139,7 @@ export class StalkerClient {
         JsHttpRequest: '1-xml',
       });
 
-      const res = await httpFetchBuffer(`${this.serverUrl}?${qs.toString()}`, {
+      const res = await this.fetchPortal(`${this.serverUrl}?${qs.toString()}`, {
         headers: this.buildHeaders(true),
         timeoutMs: 15_000,
       });

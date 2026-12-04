@@ -14,12 +14,17 @@ import {
   AlertTriangle,
   Wand2,
   Edit3,
+  Globe,
+  Activity,
 } from 'lucide-react';
 import { api } from '../api';
 import type {
   ComputedDeviceInfo,
   PortalConfig,
+  PortalProxyMode,
   PortalsState,
+  ProxyTestResult,
+  UserState,
 } from '../types';
 import { formatIsoInLocalTz } from '../timezone';
 
@@ -42,6 +47,7 @@ const STB_MODELS = [
 interface PortalManagerProps {
   portalsState: PortalsState;
   activePortal: PortalConfig | null;
+  user?: UserState | null;
   onStateUpdated: (nextState: PortalsState, openTv?: boolean) => void;
   showToast: (type: 'success' | 'error', msg: string) => void;
 }
@@ -134,6 +140,7 @@ function randomMagMac(): string {
 export const PortalManager: React.FC<PortalManagerProps> = ({
   portalsState,
   activePortal,
+  user,
   onStateUpdated,
   showToast,
 }) => {
@@ -147,6 +154,10 @@ export const PortalManager: React.FC<PortalManagerProps> = ({
   const [signature, setSignature] = useState('');
   const [deviceId, setDeviceId] = useState('');
   const [deviceId2, setDeviceId2] = useState('');
+  const [proxyMode, setProxyMode] = useState<PortalProxyMode>('inherit');
+  const [proxyUrl, setProxyUrl] = useState('');
+  const [testingProxy, setTestingProxy] = useState(false);
+  const [proxyTestInfo, setProxyTestInfo] = useState<ProxyTestResult | null>(null);
   const [computedPreview, setComputedPreview] = useState<ComputedDeviceInfo | null>(null);
 
   const applySmartBlockIfPresent = (rawText: string): boolean => {
@@ -190,6 +201,7 @@ export const PortalManager: React.FC<PortalManagerProps> = ({
   // M3U Import Form
   const [m3uName, setM3uName] = useState('');
   const [m3uUrl, setM3uUrl] = useState('');
+  const [m3uProxyUrl, setM3uProxyUrl] = useState('');
   const [m3uContent, setM3uContent] = useState('');
   const [importingM3u, setImportingM3u] = useState(false);
 
@@ -226,6 +238,9 @@ export const PortalManager: React.FC<PortalManagerProps> = ({
     setSignature(p.extras?.signature || '');
     setDeviceId(p.extras?.device_id || '');
     setDeviceId2(p.extras?.device_id2 || '');
+    setProxyMode(p.proxyMode || (p.proxyUrl ? 'custom' : 'inherit'));
+    setProxyUrl(p.proxyUrl || '');
+    setProxyTestInfo(null);
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
@@ -239,6 +254,44 @@ export const PortalManager: React.FC<PortalManagerProps> = ({
     setSignature('');
     setDeviceId('');
     setDeviceId2('');
+    setProxyMode('inherit');
+    setProxyUrl('');
+    setProxyTestInfo(null);
+  };
+
+  const handleTestPortalProxy = async () => {
+    const targetProxy =
+      proxyMode === 'custom'
+        ? proxyUrl.trim()
+        : user?.outboundProxy?.enabled
+          ? user.outboundProxy.url
+          : '';
+    if (!targetProxy) {
+      showToast('error', 'Enter a Custom Proxy URL first (or enable Global Proxy in Settings).');
+      return;
+    }
+    setTestingProxy(true);
+    setProxyTestInfo(null);
+    try {
+      const res = await api.testProxy({
+        proxyUrl: targetProxy,
+        targetUrl: url.trim() || undefined,
+      });
+      setProxyTestInfo(res);
+      if (proxyMode === 'custom' && res.normalizedUrl) {
+        setProxyUrl(res.normalizedUrl);
+      }
+      showToast(
+        'success',
+        res.exitIp
+          ? `Proxy OK (${res.protocol} • ${res.latencyMs}ms • Exit IP ${res.exitIp}${res.country ? ` ${res.country}` : ''})!`
+          : `Proxy reached portal (${res.protocol} • ${res.latencyMs}ms • HTTP ${res.statusCode})!`
+      );
+    } catch (err) {
+      showToast('error', (err as Error).message || 'Proxy test failed');
+    } finally {
+      setTestingProxy(false);
+    }
   };
 
   const handleConnectSubmit = async (e: React.FormEvent) => {
@@ -268,6 +321,8 @@ export const PortalManager: React.FC<PortalManagerProps> = ({
         signature: cleanDeviceInput(signature),
         device_id: cleanDeviceInput(deviceId),
         device_id2: cleanDeviceInput(deviceId2),
+        proxyMode,
+        proxyUrl: proxyMode === 'custom' ? proxyUrl.trim() : '',
       });
       onStateUpdated(res.state, res.syncedCount > 0);
       resetForm();
@@ -313,11 +368,13 @@ export const PortalManager: React.FC<PortalManagerProps> = ({
           name: effectiveName,
           url: m3uUrl,
           content: m3uContent,
+          proxyMode: m3uProxyUrl.trim() ? 'custom' : 'inherit',
+          proxyUrl: m3uProxyUrl.trim() || undefined,
         });
       } catch (serverErr) {
         // Fallback: if Remote M3U URL is on the user's home LAN / local DNS (e.g. tv.home.*)
         // or unreachable from cloud egress, download directly in the browser and upload content!
-        if (m3uUrl.trim() && !m3uContent.trim()) {
+        if (m3uUrl.trim() && !m3uContent.trim() && !m3uProxyUrl.trim()) {
           const browserFetch = await fetch(m3uUrl.trim());
           if (!browserFetch.ok) {
             throw serverErr;
@@ -335,6 +392,7 @@ export const PortalManager: React.FC<PortalManagerProps> = ({
       onStateUpdated(res.state, true);
       setM3uName('');
       setM3uUrl('');
+      setM3uProxyUrl('');
       setM3uContent('');
       showToast(
         'success',
@@ -454,6 +512,23 @@ export const PortalManager: React.FC<PortalManagerProps> = ({
                         <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-slate-800 text-slate-300">
                           {p.type === 'm3u' ? 'M3U8' : p.model}
                         </span>
+                        {!p.isDemo && p.proxyMode === 'custom' && p.proxyUrl && (
+                          <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-purple-500/20 text-purple-300 border border-purple-500/30">
+                            CUSTOM PROXY
+                          </span>
+                        )}
+                        {!p.isDemo &&
+                          (p.proxyMode || 'inherit') === 'inherit' &&
+                          user?.outboundProxy?.enabled && (
+                            <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-indigo-500/20 text-indigo-300 border border-indigo-500/30">
+                              GLOBAL PROXY
+                            </span>
+                          )}
+                        {!p.isDemo && p.proxyMode === 'direct' && (
+                          <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-slate-800/90 text-slate-400 border border-slate-700">
+                            DIRECT
+                          </span>
+                        )}
                         <span className="text-xs text-sky-400 font-semibold">
                           {p.channelCount.toLocaleString()} channels
                         </span>
@@ -752,6 +827,119 @@ export const PortalManager: React.FC<PortalManagerProps> = ({
                 )}
               </div>
 
+              {/* Outbound Proxy Support (HTTP / HTTPS / SOCKS5 / Residential / Worker) */}
+              <div className="p-3.5 rounded-2xl bg-slate-950/70 border border-slate-800 space-y-3">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Globe className="w-3.5 h-3.5 text-purple-400" />
+                    <span className="text-xs font-semibold text-slate-200">
+                      Outbound Proxy (HTTP / SOCKS5 / Residential / Worker)
+                    </span>
+                  </div>
+
+                  <div className="flex items-center bg-slate-900 rounded-lg p-0.5 border border-slate-800 text-[11px]">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setProxyMode('inherit');
+                        setProxyTestInfo(null);
+                      }}
+                      className={`px-2.5 py-1 rounded-md font-semibold transition cursor-pointer ${
+                        proxyMode === 'inherit'
+                          ? 'bg-sky-500/20 text-sky-300 border border-sky-500/35'
+                          : 'text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      Global ({user?.outboundProxy?.enabled ? 'ON' : 'OFF'})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setProxyMode('custom');
+                        setProxyTestInfo(null);
+                      }}
+                      className={`px-2.5 py-1 rounded-md font-semibold transition cursor-pointer ${
+                        proxyMode === 'custom'
+                          ? 'bg-purple-500/25 text-purple-200 border border-purple-400/40'
+                          : 'text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      Custom Proxy
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setProxyMode('direct');
+                        setProxyTestInfo(null);
+                      }}
+                      className={`px-2.5 py-1 rounded-md font-semibold transition cursor-pointer ${
+                        proxyMode === 'direct'
+                          ? 'bg-slate-700/80 text-white border border-slate-600'
+                          : 'text-slate-400 hover:text-slate-200'
+                      }`}
+                    >
+                      Direct
+                    </button>
+                  </div>
+                </div>
+
+                {proxyMode === 'custom' && (
+                  <div className="space-y-2">
+                    <div className="flex flex-col sm:flex-row gap-2">
+                      <input
+                        type="text"
+                        value={proxyUrl}
+                        onChange={(e) => {
+                          setProxyUrl(e.target.value);
+                          setProxyTestInfo(null);
+                        }}
+                        placeholder="socks5://user:pass@ip:port, http://user:pass@ip:port, or ip:port:user:pass"
+                        className="flex-1 bg-slate-950 border border-slate-700/80 focus:border-purple-500 rounded-xl px-3 py-2 text-xs font-mono text-purple-200 placeholder:text-slate-600 outline-none"
+                      />
+                      <button
+                        type="button"
+                        disabled={testingProxy || !proxyUrl.trim()}
+                        onClick={handleTestPortalProxy}
+                        className="px-3.5 py-2 rounded-xl bg-purple-500/20 hover:bg-purple-500/30 disabled:opacity-45 border border-purple-400/35 text-purple-200 text-xs font-semibold flex items-center justify-center gap-1.5 shrink-0 cursor-pointer transition"
+                      >
+                        <Activity className={`w-3.5 h-3.5 ${testingProxy ? 'animate-pulse' : ''}`} />
+                        <span>{testingProxy ? 'Testing...' : 'Test Proxy'}</span>
+                      </button>
+                    </div>
+                    <p className="text-[11px] text-slate-400">
+                      Bypasses cloud datacenter / ISP blocks on Stalker handshake, profile auth, channel sync &amp; stream tokens.
+                    </p>
+                  </div>
+                )}
+
+                {proxyMode === 'inherit' && user?.outboundProxy?.enabled && (
+                  <div className="flex items-center justify-between gap-2 text-[11px] text-indigo-300 bg-indigo-500/10 border border-indigo-500/25 rounded-xl px-3 py-1.5">
+                    <span className="font-mono truncate">
+                      Using Global Proxy: {user.outboundProxy.masked || user.outboundProxy.url}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={testingProxy}
+                      onClick={handleTestPortalProxy}
+                      className="text-sky-300 hover:text-sky-200 font-semibold shrink-0 cursor-pointer"
+                    >
+                      {testingProxy ? 'Testing...' : 'Test'}
+                    </button>
+                  </div>
+                )}
+
+                {proxyTestInfo && (
+                  <div className="text-[11px] font-mono text-emerald-300 bg-emerald-500/10 border border-emerald-500/30 rounded-xl px-3 py-1.5 flex items-center justify-between gap-2">
+                    <span>
+                      ✓ {proxyTestInfo.protocol} OK • {proxyTestInfo.latencyMs}ms
+                      {proxyTestInfo.exitIp ? ` • Exit IP: ${proxyTestInfo.exitIp}` : ''}
+                      {proxyTestInfo.country ? ` (${proxyTestInfo.country})` : ''}
+                      {proxyTestInfo.targetTested ? ` • Portal HTTP ${proxyTestInfo.statusCode}` : ''}
+                    </span>
+                  </div>
+                )}
+              </div>
+
               <button
                 type="submit"
                 disabled={connecting}
@@ -807,11 +995,28 @@ export const PortalManager: React.FC<PortalManagerProps> = ({
                   Remote M3U URL (optional)
                 </label>
                 <input
-                  type="url"
+                  type="text"
                   value={m3uUrl}
                   onChange={(e) => setM3uUrl(e.target.value)}
                   placeholder="https://example.com/list.m3u8"
                   className="w-full bg-slate-950 border border-slate-700/80 focus:border-indigo-500 rounded-xl px-3 py-2 text-xs font-mono text-white placeholder:text-slate-600 outline-none"
+                />
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-semibold text-slate-400 mb-1">
+                  Custom Proxy for M3U &amp; Streams <span className="text-slate-500 font-normal">(optional)</span>
+                </label>
+                <input
+                  type="text"
+                  value={m3uProxyUrl}
+                  onChange={(e) => setM3uProxyUrl(e.target.value)}
+                  placeholder={
+                    user?.outboundProxy?.enabled
+                      ? `Default: Global Proxy (${user.outboundProxy.masked})`
+                      : 'socks5://user:pass@ip:port or http://ip:port'
+                  }
+                  className="w-full bg-slate-950 border border-slate-800 focus:border-purple-500 rounded-xl px-3 py-1.5 text-[11px] font-mono text-purple-200 placeholder:text-slate-600 outline-none"
                 />
               </div>
 

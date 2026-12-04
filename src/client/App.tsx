@@ -464,6 +464,7 @@ export const App: React.FC = () => {
         <PortalManager
           portalsState={portalsState}
           activePortal={activePortal}
+          user={user}
           onStateUpdated={(nextState, openTv) => {
             setPortalsState(nextState);
             if (openTv) setActiveTab('tv');
