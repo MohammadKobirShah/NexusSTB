@@ -20,10 +20,10 @@ async function runFinalTests() {
   const baseUrl = 'http://127.0.0.1:3498';
   let sessionCookie = '';
 
-  const pass = (step: number, label: string) => console.log(`  ✅ [${String(step).padStart(2, '0')}/24] ${label}`);
+  const pass = (step: number, label: string) => console.log(`  ✅ [${String(step).padStart(2, '0')}/26] ${label}`);
 
   try {
-    console.log('\n🔬 Running NexusSTB Final Verification Suite (24 Checks)...\n');
+    console.log('\n🔬 Running NexusSTB Final Verification Suite (26 Checks)...\n');
 
     // 01. /data HTTP Protection
     for (const p of ['/data', '/data/', '/data/users_account.json', '/data/portals.json']) {
@@ -686,7 +686,125 @@ async function runFinalTests() {
     assert.equal(healthRes.initialized, true);
     pass(24, 'Headless cold-boot NEXUS_BACKUP_SEED recovery, Permissions-Policy autoplay=* & /api/health verified');
 
-    console.log('\n🎉 ALL 24/24 FINAL TESTS PASSED SUCCESSFULLY!\n');
+    // Re-login after seed restore to grab active session cookie for Checks 25 & 26
+    const postBootLogin = await fetch(`${baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'nexusadmin', password: 'UpdatedPass#2026' }),
+    });
+    assert.equal(postBootLogin.status, 200);
+    sessionCookie = (postBootLogin.headers.get('set-cookie') || '').split(';')[0];
+
+    // 25. Kodi #KODIPROP (ClearKey Hex, ClearKey JWK, Widevine + Custom Headers) Import & ?format=kodi Export
+    const kodiM3uInput = [
+      '#EXTM3U',
+      '#EXTINF:-1 tvg-id="ck1" group-title="Sports UHD",BD | Sports ClearKey 4K',
+      '#KODIPROP:inputstream=inputstream.adaptive',
+      '#KODIPROP:inputstream.adaptive.manifest_type=mpd',
+      '#KODIPROP:inputstream.adaptive.license_type=org.w3.clearkey',
+      '#KODIPROP:inputstream.adaptive.license_key=00112233445566778899aabbccddeeff:ffeeddccbbaa99887766554433221100',
+      `${baseUrl}/demo-stalker/dash-test/live.mpd|User-Agent=KodiNexusCustomUA&Referer=https%3A%2F%2Fsports.example`,
+      '#EXTINF:-1 tvg-id="wv1" group-title="Cinema DRM",Cinema Widevine HD',
+      '#KODIPROP:inputstream=inputstream.adaptive',
+      '#KODIPROP:inputstream.adaptive.manifest_type=mpd',
+      '#KODIPROP:inputstream.adaptive.license_type=com.widevine.alpha',
+      `#KODIPROP:inputstream.adaptive.license_key=${baseUrl}/demo-stalker/dash-test/wv-license|X-Drm-Auth=SecretBearer777|R{SSM}|`,
+      `${baseUrl}/demo-stalker/dash-test/live.mpd`,
+    ].join('\n');
+
+    const kodiImportRes = await fetch(`${baseUrl}/api/portals/import-m3u`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Cookie: sessionCookie },
+      body: JSON.stringify({ name: 'Kodi DRM Suite', content: kodiM3uInput }),
+    });
+    assert.equal(kodiImportRes.status, 200);
+    const kodiImportJson = await kodiImportRes.json();
+    const kodiPortalId = kodiImportJson.portalId as string;
+    assert.equal(kodiImportJson.syncedCount, 2);
+
+    // Export in Kodi PVR mode (?format=kodi) and verify #KODIPROP directives!
+    const kodiExportText = await (
+      await fetch(`${baseUrl}/playlist.m3u?portal=${kodiPortalId}&format=kodi`)
+    ).text();
+    assert.ok(kodiExportText.startsWith('#EXTM3U catchup="default"'));
+    assert.ok(kodiExportText.includes('#KODIPROP:inputstream=inputstream.adaptive'));
+    assert.ok(kodiExportText.includes('#KODIPROP:inputstream.adaptive.manifest_type=mpd'));
+    assert.ok(kodiExportText.includes('#KODIPROP:inputstream.adaptive.license_type=org.w3.clearkey'));
+    assert.ok(
+      kodiExportText.includes(
+        '#KODIPROP:inputstream.adaptive.license_key=00112233445566778899aabbccddeeff:ffeeddccbbaa99887766554433221100'
+      )
+    );
+    assert.ok(kodiExportText.includes('#KODIPROP:inputstream.adaptive.license_type=com.widevine.alpha'));
+    assert.ok(kodiExportText.includes('#EXTVLCOPT:http-user-agent=KodiNexusCustomUA'));
+    pass(25, 'Kodi #KODIPROP ClearKey/Widevine/Pipe-Headers M3U import & ?format=kodi PVR export verified');
+
+    // 26. MPEG-DASH (.mpd) Manifest Rewriting, /api/dash/:token/* Byte-Range Segments & /api/drm/license Binary Proxy
+    const kodiChRes = await (
+      await fetch(`${baseUrl}/api/portals/${kodiPortalId}/channels`, {
+        headers: { Cookie: sessionCookie },
+      })
+    ).json();
+    const ckCh = kodiChRes.channels.find((c: { name: string }) => c.name.includes('ClearKey'));
+    const wvCh = kodiChRes.channels.find((c: { name: string }) => c.name.includes('Widevine'));
+    assert.ok(ckCh && wvCh);
+    assert.equal(ckCh.drm.scheme, 'clearkey');
+    assert.equal(
+      ckCh.drm.clearKeys['00112233445566778899aabbccddeeff'],
+      'ffeeddccbbaa99887766554433221100'
+    );
+
+    // Resolve ClearKey DASH channel & fetch rewritten MPD through XOR proxy
+    const ckResolve = await (
+      await fetch(`${baseUrl}/api/player/resolve/${kodiPortalId}/${ckCh.id}`, {
+        headers: { Cookie: sessionCookie },
+      })
+    ).json();
+    assert.equal(ckResolve.streamKind, 'dash');
+    assert.equal(ckResolve.requiresHeaderProxy, true);
+
+    const mpdProxyRes = await fetch(`${baseUrl}${ckResolve.proxyStreamUrl}`);
+    assert.equal(mpdProxyRes.status, 200);
+    assert.ok((mpdProxyRes.headers.get('content-type') || '').includes('application/dash+xml'));
+    const rewrittenMpd = await mpdProxyRes.text();
+    // Verify <BaseURL>.../api/dash/<token>/</BaseURL> was injected AND $RepresentationID$/$Number$ macros preserved!
+    const baseMatch = rewrittenMpd.match(/<BaseURL>([^<]+\/api\/dash\/[^<]+\/)<\/BaseURL>/);
+    assert.ok(baseMatch, 'Expected injected XOR-proxied /api/dash/:token/ BaseURL');
+    assert.ok(rewrittenMpd.includes('media="seg-$RepresentationID$-$Number$.m4s"'));
+
+    // Fetch a resolved DASH fMP4 segment with HTTP Byte-Range & verify custom User-Agent forwarded upstream!
+    const dashSegUrl = `${baseMatch![1]}seg-1080p-1.m4s`;
+    const segRangeRes = await fetch(dashSegUrl, {
+      headers: { Range: 'bytes=0-11' },
+    });
+    assert.equal(segRangeRes.status, 206);
+    assert.equal(await segRangeRes.text(), 'FMP4_SEGMENT');
+
+    const fullSegText = await (await fetch(dashSegUrl)).text();
+    assert.ok(fullSegText.includes('KodiNexusCustomUA'));
+
+    // Resolve Widevine channel & verify binary EME license POST proxy (/api/drm/license) forwards X-Drm-Auth + raw challenge!
+    const wvResolve = await (
+      await fetch(`${baseUrl}/api/player/resolve/${kodiPortalId}/${wvCh.id}`, {
+        headers: { Cookie: sessionCookie },
+      })
+    ).json();
+    assert.equal(wvResolve.drm.scheme, 'widevine');
+    assert.ok(wvResolve.drm.proxiedLicenseUrl.startsWith('/api/drm/license?lic='));
+
+    const challengePayload = Buffer.from([0x08, 0x01, 0x12, 0x04, 0xde, 0xad, 0xbe, 0xef]);
+    const licRes = await fetch(`${baseUrl}${wvResolve.drm.proxiedLicenseUrl}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/octet-stream' },
+      body: challengePayload,
+    });
+    assert.equal(licRes.status, 200);
+    const licBytes = Buffer.from(await licRes.arrayBuffer());
+    assert.ok(licBytes.toString('utf8').startsWith('LICENSE_OK:SecretBearer777:'));
+    assert.deepEqual(licBytes.subarray('LICENSE_OK:SecretBearer777:'.length), challengePayload);
+    pass(26, 'MPEG-DASH .mpd rewriter, /api/dash byte-range segments & /api/drm/license Widevine EME proxy verified');
+
+    console.log('\n🎉 ALL 26/26 FINAL TESTS PASSED SUCCESSFULLY!\n');
   } finally {
     server.close();
     fs.rmSync(tmpDataDir, { recursive: true, force: true });

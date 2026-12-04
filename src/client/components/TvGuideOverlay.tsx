@@ -8,6 +8,7 @@ import {
   ChevronRight,
   Tv,
 } from 'lucide-react';
+import { api } from '../api';
 import type { ChannelItem, GenreSummary } from '../types';
 
 interface TvGuideOverlayProps {
@@ -154,8 +155,15 @@ export const TvGuideOverlay: React.FC<TvGuideOverlayProps> = ({
         block: 'nearest',
         behavior: 'smooth',
       });
+      const focusedCh = filteredChannels[focusedChannelIdx];
+      if (focusedCh) {
+        const timer = window.setTimeout(() => {
+          api.prefetchStream(portalId, focusedCh.id);
+        }, 160);
+        return () => window.clearTimeout(timer);
+      }
     }
-  }, [open, focusColumn, focusedBouquetIdx, focusedChannelIdx, renderLimit, filteredChannels.length]);
+  }, [open, focusColumn, focusedBouquetIdx, focusedChannelIdx, renderLimit, filteredChannels, portalId]);
 
   // Full D-Pad / Remote Key Navigation inside TV Guide Overlay
   useEffect(() => {
@@ -499,6 +507,11 @@ export const TvGuideOverlay: React.FC<TvGuideOverlayProps> = ({
                           {ch.censored && (
                             <span className="text-[9px] font-mono font-bold px-1.5 rounded bg-rose-500/25 text-rose-300 border border-rose-500/40 shrink-0">
                               18+
+                            </span>
+                          )}
+                          {ch.drm && (
+                            <span className="text-[9px] font-mono font-bold px-1.5 rounded bg-purple-500/25 text-purple-300 border border-purple-400/40 shrink-0">
+                              DRM
                             </span>
                           )}
                           {ch.hd && (

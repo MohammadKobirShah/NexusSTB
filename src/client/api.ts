@@ -20,6 +20,46 @@ class ApiError extends Error {
 
 let inFlightAutoRehydrate: Promise<boolean> | null = null;
 
+// Instant 20s client-side stream resolve cache + deduplication so hover/focus zapping takes 0ms
+const resolvedStreamCache = new Map<
+  string,
+  { info: ResolvedStreamInfo; expiresAt: number }
+>();
+const inFlightResolves = new Map<string, Promise<ResolvedStreamInfo>>();
+
+function fetchResolvedStreamCached(
+  portalId: string,
+  channelId: string,
+  bypassCache = false
+): Promise<ResolvedStreamInfo> {
+  const key = `${portalId}:${channelId}`;
+  if (!bypassCache) {
+    const hit = resolvedStreamCache.get(key);
+    if (hit && hit.expiresAt > Date.now()) {
+      return Promise.resolve(hit.info);
+    }
+    const inflight = inFlightResolves.get(key);
+    if (inflight) return inflight;
+  }
+
+  const reqPromise = requestJson<ResolvedStreamInfo>(
+    `/api/player/resolve/${encodeURIComponent(portalId)}/${encodeURIComponent(channelId)}`
+  )
+    .then((info) => {
+      resolvedStreamCache.set(key, {
+        info,
+        expiresAt: Date.now() + 20_000,
+      });
+      return info;
+    })
+    .finally(() => {
+      inFlightResolves.delete(key);
+    });
+
+  inFlightResolves.set(key, reqPromise);
+  return reqPromise;
+}
+
 async function attemptTransparentSleepRecovery(): Promise<boolean> {
   if (wasExplicitlyLoggedOut()) return false;
   if (inFlightAutoRehydrate) return inFlightAutoRehydrate;
@@ -298,10 +338,12 @@ export const api = {
       `/api/portals/${encodeURIComponent(portalId)}/epg/${encodeURIComponent(channelId)}`
     ),
 
-  resolveStream: (portalId: string, channelId: string) =>
-    requestJson<ResolvedStreamInfo>(
-      `/api/player/resolve/${encodeURIComponent(portalId)}/${encodeURIComponent(channelId)}`
-    ),
+  resolveStream: (portalId: string, channelId: string, bypassCache = false) =>
+    fetchResolvedStreamCached(portalId, channelId, bypassCache),
+
+  prefetchStream: (portalId: string, channelId: string) => {
+    fetchResolvedStreamCached(portalId, channelId, false).catch(() => {});
+  },
 };
 
 export { ApiError };

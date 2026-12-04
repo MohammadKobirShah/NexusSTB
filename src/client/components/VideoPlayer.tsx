@@ -26,7 +26,9 @@ import {
   Languages,
   X,
   ArrowUpRight,
+  KeyRound,
 } from 'lucide-react';
+import type shaka from 'shaka-player';
 import { api } from '../api';
 import {
   hasBrowserUserActivation,
@@ -44,11 +46,12 @@ import type {
 } from '../types';
 
 export interface PlayerTelemetry {
-  engine: 'HLS.js' | 'MPEGTS.js' | 'Native' | 'StudioSignal' | 'Idle';
+  engine: 'Shaka DRM/DASH' | 'HLS.js' | 'MPEGTS.js' | 'Native' | 'StudioSignal' | 'Idle';
   deliveryMode: 'XOR Proxy' | 'Direct HTTPS' | 'Direct HTTP' | 'Loopback';
   resolution: string;
   streamUrl: string;
   status: 'loading' | 'playing' | 'paused' | 'error';
+  drmLabel?: string | null;
 }
 
 interface VideoPlayerProps {
@@ -127,6 +130,9 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   const studioCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const hlsRef = useRef<Hls | null>(null);
   const mpegtsRef = useRef<mpegts.Player | null>(null);
+  const shakaRef = useRef<shaka.Player | null>(null);
+  const shakaVariantsRef = useRef<shaka.extern.Track[]>([]);
+  const shakaAudioTracksRef = useRef<shaka.extern.AudioTrack[]>([]);
 
   const [loading, setLoading] = useState(false);
   const [isPlaying, setIsPlaying] = useState(false);
@@ -223,6 +229,13 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
   }, []);
 
   const destroyEngines = useCallback(() => {
+    if (shakaRef.current) {
+      const sp = shakaRef.current;
+      shakaRef.current = null;
+      shakaVariantsRef.current = [];
+      shakaAudioTracksRef.current = [];
+      sp.destroy().catch(() => {});
+    }
     if (hlsRef.current) {
       hlsRef.current.destroy();
       hlsRef.current = null;
@@ -344,6 +357,35 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         }
       }
 
+      const matchesPrefLang = (hay: string, pref: SupportedPriorityLang) => {
+        if (pref === 'bangla') return /\b(bn|ben|bangla|bengali)\b/.test(hay);
+        if (pref === 'hindi') return /\b(hi|hin|hindi)\b/.test(hay);
+        if (pref === 'english') return /\b(en|eng|english)\b/.test(hay);
+        return false;
+      };
+
+      const activeDrm = info.drm || channel.drm;
+      const drmBadgeText = activeDrm
+        ? `DRM • ${activeDrm.scheme.toUpperCase()}`
+        : info.streamKind === 'dash'
+          ? 'MPEG-DASH'
+          : null;
+
+      const b64UrlToHexClient = (b64u: string): string => {
+        try {
+          const b64 = b64u.replace(/-/g, '+').replace(/_/g, '/');
+          const padded = b64 + '='.repeat((4 - (b64.length % 4)) % 4);
+          const bin = window.atob(padded);
+          let hex = '';
+          for (let i = 0; i < bin.length; i++) {
+            hex += bin.charCodeAt(i).toString(16).padStart(2, '0');
+          }
+          return hex.toLowerCase();
+        } catch {
+          return '';
+        }
+      };
+
       const tryPlayUrl = (
         urlToPlay: string,
         deliveryMode: PlayerTelemetry['deliveryMode'],
@@ -352,14 +394,269 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         if (cancelled || !videoRef.current) return;
         const vid = videoRef.current;
 
-        // 1. HLS Playback
+        // 0. Universal Shaka Player Engine for MPEG-DASH (.mpd) & ALL DRM Streams
+        // (ClearKey, Widevine, PlayReady, FairPlay, DASH+DRM, HLS+DRM)
+        if (info.streamKind === 'dash' || Boolean(activeDrm)) {
+          (async () => {
+            try {
+              const shakaMod = await import('shaka-player');
+              if (cancelled || !videoRef.current) return;
+              const shakaLib = (shakaMod.default || shakaMod) as typeof shaka;
+              shakaLib.polyfill.installAll();
+
+              if (!shakaLib.Player.isBrowserSupported()) {
+                throw new Error('Browser EME/MSE is not supported for DASH/DRM');
+              }
+
+              const sp = new shakaLib.Player();
+              shakaRef.current = sp;
+              await sp.attach(vid);
+
+              const drmServers: Record<string, string> = {};
+              let clearKeysMap: Record<string, string> | undefined = activeDrm?.clearKeys
+                ? { ...activeDrm.clearKeys }
+                : undefined;
+
+              const licTarget = activeDrm?.proxiedLicenseUrl || activeDrm?.licenseUrl;
+
+              if (activeDrm?.scheme === 'clearkey') {
+                if (!clearKeysMap && licTarget) {
+                  // Probe if remote ClearKey URL serves static JWK Set JSON over GET
+                  try {
+                    const ckRes = await fetch(licTarget);
+                    if (ckRes.ok) {
+                      const ckJson = (await ckRes.json()) as {
+                        keys?: Array<{ kid?: string; k?: string }>;
+                      };
+                      if (Array.isArray(ckJson.keys) && ckJson.keys.length > 0) {
+                        const parsedMap: Record<string, string> = {};
+                        for (const entry of ckJson.keys) {
+                          if (entry.kid && entry.k) {
+                            const kIdHex = b64UrlToHexClient(entry.kid);
+                            const kValHex = b64UrlToHexClient(entry.k);
+                            if (kIdHex && kValHex) parsedMap[kIdHex] = kValHex;
+                          }
+                        }
+                        if (Object.keys(parsedMap).length > 0) {
+                          clearKeysMap = parsedMap;
+                        }
+                      }
+                    }
+                  } catch {
+                    // Falls back to standard EME POST license server below
+                  }
+                }
+                if (!clearKeysMap && licTarget) {
+                  drmServers['org.w3.clearkey'] = licTarget;
+                }
+              } else if (activeDrm?.scheme === 'widevine' && licTarget) {
+                drmServers['com.widevine.alpha'] = licTarget;
+              } else if (activeDrm?.scheme === 'playready' && licTarget) {
+                drmServers['com.microsoft.playready'] = licTarget;
+              } else if (activeDrm?.scheme === 'fairplay' && licTarget) {
+                drmServers['com.apple.fps.1_0'] = licTarget;
+              }
+
+              // Attach custom license headers when using direct license server URL
+              if (
+                activeDrm?.licenseHeaders &&
+                !activeDrm.proxiedLicenseUrl &&
+                Object.keys(activeDrm.licenseHeaders).length > 0
+              ) {
+                const hdrs = activeDrm.licenseHeaders;
+                sp.getNetworkingEngine()?.registerRequestFilter((reqType, request) => {
+                  if (reqType === shakaLib.net.NetworkingEngine.RequestType.LICENSE) {
+                    Object.assign(request.headers, hdrs);
+                  }
+                });
+              }
+
+              sp.configure({
+                streaming: {
+                  bufferingGoal: 14,
+                  rebufferingGoal: 1.5,
+                  bufferBehind: 25,
+                  jumpLargeGaps: true,
+                  stallEnabled: true,
+                  stallThreshold: 1.5,
+                  stallSkip: 0.25,
+                  retryParameters: {
+                    maxAttempts: 5,
+                    baseDelay: 400,
+                    backoffFactor: 1.5,
+                    fuzzFactor: 0.3,
+                    timeout: 15000,
+                  },
+                },
+                abr: {
+                  enabled: true,
+                },
+                drm: {
+                  ...(clearKeysMap ? { clearKeys: clearKeysMap } : {}),
+                  ...(Object.keys(drmServers).length > 0 ? { servers: drmServers } : {}),
+                  advanced: {
+                    'com.widevine.alpha': {
+                      videoRobustness: 'SW_SECURE_CRYPTO',
+                      audioRobustness: 'SW_SECURE_CRYPTO',
+                    },
+                  },
+                },
+              });
+
+              sp.addEventListener('adaptation', () => {
+                if (cancelled) return;
+                const activeTrack = sp.getVariantTracks().find((t) => t.active);
+                if (activeTrack?.width && activeTrack?.height) {
+                  setTelemetry((prev) => ({
+                    ...prev,
+                    resolution: `${activeTrack.width}x${activeTrack.height}`,
+                  }));
+                }
+              });
+
+              sp.addEventListener('error', (evt: Event) => {
+                if (cancelled) return;
+                const detail = (evt as CustomEvent).detail;
+                if (detail?.severity === 2) {
+                  if (
+                    allowDirectFallback &&
+                    info.isDirectHttps &&
+                    info.directStreamUrl &&
+                    info.directStreamUrl !== urlToPlay
+                  ) {
+                    sp.destroy().catch(() => {});
+                    shakaRef.current = null;
+                    tryPlayUrl(info.directStreamUrl, 'Direct HTTPS', false);
+                  } else {
+                    setLoading(false);
+                    setErrorMsg(
+                      `DRM / DASH stream error (code ${detail?.code || 'unknown'}).`
+                    );
+                  }
+                }
+              });
+
+              const mimeHint =
+                info.streamKind === 'dash'
+                  ? 'application/dash+xml'
+                  : info.streamKind === 'hls'
+                    ? 'application/x-mpegurl'
+                    : undefined;
+
+              await sp.load(urlToPlay, null, mimeHint);
+              if (cancelled) return;
+
+              // Populate quality variants (deduplicated by height, descending)
+              const allVariants = sp
+                .getVariantTracks()
+                .filter((t) => Boolean(t.height))
+                .sort((a, b) => (b.height || 0) - (a.height || 0));
+              const uniqueVariants: shaka.extern.Track[] = [];
+              const seenHeights = new Set<number>();
+              for (const v of allVariants) {
+                if (v.height && !seenHeights.has(v.height)) {
+                  seenHeights.add(v.height);
+                  uniqueVariants.push(v);
+                }
+              }
+              shakaVariantsRef.current = uniqueVariants;
+              setQualities(
+                uniqueVariants.map((v, idx) => ({
+                  index: idx,
+                  label: `${v.height}p (${Math.round((v.bandwidth || 0) / 1000)}k)`,
+                }))
+              );
+
+              // Populate audio tracks & enforce Primary (Bangla) -> Secondary (Hindi)
+              const aTracks = sp.getAudioTracks();
+              shakaAudioTracksRef.current = aTracks;
+              if (aTracks.length > 0) {
+                setAudioTracks(
+                  aTracks.map((tr, idx) => ({
+                    index: idx,
+                    label: (tr.label || tr.language || `Audio ${idx + 1}`).toUpperCase(),
+                  }))
+                );
+                let prefIdx = aTracks.findIndex((tr) =>
+                  matchesPrefLang(
+                    `${tr.language || ''} ${tr.label || ''}`.toLowerCase(),
+                    primaryLanguage
+                  )
+                );
+                if (prefIdx < 0) {
+                  prefIdx = aTracks.findIndex((tr) =>
+                    matchesPrefLang(
+                      `${tr.language || ''} ${tr.label || ''}`.toLowerCase(),
+                      secondaryLanguage
+                    )
+                  );
+                }
+                if (prefIdx >= 0) {
+                  sp.selectAudioTrack(aTracks[prefIdx]);
+                  setSelectedAudioTrack(prefIdx);
+                } else {
+                  const activeIdx = aTracks.findIndex((tr) => tr.active);
+                  setSelectedAudioTrack(Math.max(0, activeIdx));
+                }
+              }
+
+              setLoading(false);
+              setTelemetry({
+                engine: 'Shaka DRM/DASH',
+                deliveryMode,
+                resolution: uniqueVariants[0]?.height
+                  ? `${uniqueVariants[0].width || ''}x${uniqueVariants[0].height}`
+                  : 'Adaptive',
+                streamUrl: urlToPlay,
+                status: 'playing',
+                drmLabel: drmBadgeText,
+              });
+              attemptAutoplay(vid);
+            } catch (err) {
+              if (cancelled) return;
+              if (
+                allowDirectFallback &&
+                info.isDirectHttps &&
+                info.directStreamUrl &&
+                info.directStreamUrl !== urlToPlay
+              ) {
+                if (shakaRef.current) {
+                  shakaRef.current.destroy().catch(() => {});
+                  shakaRef.current = null;
+                }
+                tryPlayUrl(info.directStreamUrl, 'Direct HTTPS', false);
+                return;
+              }
+              setLoading(false);
+              setErrorMsg(
+                (err as Error).message || 'DRM / MPEG-DASH stream failed to initialize.'
+              );
+            }
+          })();
+          return;
+        }
+
+        // 1. Water-Smooth Tuned HLS Playback
         if (info.streamKind === 'hls') {
           if (Hls.isSupported()) {
+            let networkRetries = 0;
             const hls = new Hls({
               enableWorker: true,
-              lowLatencyMode: true,
+              lowLatencyMode: false,
+              startFragPrefetch: true,
+              capLevelToPlayerSize: true,
               backBufferLength: 30,
               maxBufferLength: 30,
+              maxMaxBufferLength: 60,
+              maxBufferHole: 0.5,
+              highBufferWatchdogPeriod: 2,
+              nudgeOffset: 0.2,
+              nudgeMaxRetry: 10,
+              liveSyncDurationCount: 3,
+              liveMaxLatencyDurationCount: 8,
+              manifestLoadingMaxRetry: 4,
+              levelLoadingMaxRetry: 4,
+              fragLoadingMaxRetry: 6,
             });
             hlsRef.current = hls;
 
@@ -382,6 +679,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                 deliveryMode,
                 streamUrl: urlToPlay,
                 status: 'playing',
+                drmLabel: null,
               }));
               attemptAutoplay(vid);
             });
@@ -396,16 +694,13 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
               }));
               setAudioTracks(tracks.map(({ index, label }) => ({ index, label })));
 
-              const matchesPref = (hay: string, pref: SupportedPriorityLang) => {
-                if (pref === 'bangla') return /\b(bn|ben|bangla|bengali)\b/.test(hay);
-                if (pref === 'hindi') return /\b(hi|hin|hindi)\b/.test(hay);
-                if (pref === 'english') return /\b(en|eng|english)\b/.test(hay);
-                return false;
-              };
-
-              let preferredIdx = tracks.findIndex((t) => matchesPref(t.haystack, primaryLanguage));
+              let preferredIdx = tracks.findIndex((t) =>
+                matchesPrefLang(t.haystack, primaryLanguage)
+              );
               if (preferredIdx < 0) {
-                preferredIdx = tracks.findIndex((t) => matchesPref(t.haystack, secondaryLanguage));
+                preferredIdx = tracks.findIndex((t) =>
+                  matchesPrefLang(t.haystack, secondaryLanguage)
+                );
               }
               if (preferredIdx >= 0 && hls.audioTrack !== preferredIdx) {
                 hls.audioTrack = preferredIdx;
@@ -427,6 +722,18 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
 
             hls.on(Hls.Events.ERROR, (_evt, data) => {
               if (!data.fatal || cancelled) return;
+
+              if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
+                hls.recoverMediaError();
+                return;
+              }
+
+              if (data.type === Hls.ErrorTypes.NETWORK_ERROR && networkRetries < 2) {
+                networkRetries++;
+                hls.startLoad();
+                return;
+              }
+
               if (
                 allowDirectFallback &&
                 info.isDirectHttps &&
@@ -436,11 +743,6 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                 hls.destroy();
                 hlsRef.current = null;
                 tryPlayUrl(info.directStreamUrl, 'Direct HTTPS', false);
-                return;
-              }
-
-              if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
-                hls.recoverMediaError();
                 return;
               }
 
@@ -495,18 +797,25 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           }
         }
 
-        // 2. Raw MPEG-TS Live Stream Playback
+        // 2. Water-Smooth Raw MPEG-TS Live Stream Playback
         if (info.streamKind === 'mpegts' && mpegts.isSupported()) {
           const player = mpegts.createPlayer(
             {
               type: 'mpegts',
               isLive: true,
+              cors: true,
               url: urlToPlay,
             },
             {
               enableWorker: true,
-              enableStashBuffer: false,
-              stashInitialSize: 128,
+              enableStashBuffer: true,
+              stashInitialSize: 64 * 1024,
+              autoCleanupSourceBuffer: true,
+              autoCleanupMaxBackwardDuration: 30,
+              autoCleanupMinBackwardDuration: 15,
+              liveBufferLatencyChasing: true,
+              liveBufferLatencyMaxLatency: 4.5,
+              liveBufferLatencyMinRemain: 1.0,
             }
           );
           mpegtsRef.current = player;
@@ -529,6 +838,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                   resolution: 'Live TS',
                   streamUrl: urlToPlay,
                   status: 'playing',
+                  drmLabel: null,
                 });
               }
             })
@@ -562,14 +872,22 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           resolution: 'Auto',
           streamUrl: urlToPlay,
           status: 'playing',
+          drmLabel: null,
         });
       };
 
       const pageIsHttps = window.location.protocol === 'https:';
-      const mustTryProxyFirst = info.proxyEnabled || (pageIsHttps && !info.isDirectHttps);
+      const mustTryProxyFirst =
+        info.proxyEnabled ||
+        Boolean(info.requiresHeaderProxy) ||
+        (pageIsHttps && !info.isDirectHttps);
 
       if (mustTryProxyFirst) {
-        tryPlayUrl(info.proxyStreamUrl, 'XOR Proxy', true);
+        tryPlayUrl(
+          info.proxyStreamUrl,
+          'XOR Proxy',
+          !info.requiresHeaderProxy
+        );
       } else {
         tryPlayUrl(
           info.directStreamUrl,
@@ -586,6 +904,47 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       destroyEngines();
     };
   }, [portalId, channel?.id, reloadTrigger, miniMode, destroyEngines, attemptAutoplay]);
+
+  // Self-Healing Live Stream Stall Watchdog (nudges over micro-gaps so playback flows like water)
+  useEffect(() => {
+    if (!channel || studioFallbackActive || errorMsg) return;
+    let lastTime = -1;
+    let stuckTicks = 0;
+
+    const timer = window.setInterval(() => {
+      const vid = videoRef.current;
+      if (!vid || vid.paused || vid.ended) {
+        stuckTicks = 0;
+        return;
+      }
+      if (Math.abs(vid.currentTime - lastTime) < 0.01) {
+        stuckTicks++;
+        if (stuckTicks === 2 && vid.buffered.length > 0) {
+          // Jump micro-hole into next buffered segment
+          for (let i = 0; i < vid.buffered.length; i++) {
+            const start = vid.buffered.start(i);
+            const end = vid.buffered.end(i);
+            if (start > vid.currentTime && start - vid.currentTime < 4) {
+              vid.currentTime = start + 0.1;
+              break;
+            }
+            if (end > vid.currentTime + 0.5 && vid.readyState < 3) {
+              vid.currentTime = Math.min(end - 0.3, vid.currentTime + 0.25);
+              break;
+            }
+          }
+        } else if (stuckTicks >= 4 && hlsRef.current) {
+          hlsRef.current.startLoad();
+          stuckTicks = 0;
+        }
+      } else {
+        lastTime = vid.currentTime;
+        stuckTicks = 0;
+      }
+    }, 2200);
+
+    return () => window.clearInterval(timer);
+  }, [channel?.id, studioFallbackActive, errorMsg]);
 
   // Studio Calibration Signal Canvas for loopback XOR test channel
   useEffect(() => {
@@ -669,6 +1028,16 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     setShowQualityMenu(false);
     if (hlsRef.current) {
       hlsRef.current.currentLevel = levelIdx;
+    } else if (shakaRef.current) {
+      if (levelIdx === -1) {
+        shakaRef.current.configure({ abr: { enabled: true } });
+      } else {
+        shakaRef.current.configure({ abr: { enabled: false } });
+        const targetTrack = shakaVariantsRef.current[levelIdx];
+        if (targetTrack) {
+          shakaRef.current.selectVariantTrack(targetTrack, true);
+        }
+      }
     }
   };
 
@@ -1253,6 +1622,12 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                     <span className="w-1.5 h-1.5 rounded-full bg-rose-500 animate-pulse" />
                     LIVE
                   </span>
+                  {telemetry.drmLabel && (
+                    <span className="inline-flex items-center gap-1 text-[10px] font-mono font-bold px-2 py-0.5 rounded bg-emerald-500/20 text-emerald-300 border border-emerald-400/35">
+                      <KeyRound className="w-2.5 h-2.5 text-emerald-400" />
+                      {telemetry.drmLabel}
+                    </span>
+                  )}
                   <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-slate-800 text-sky-300 border border-slate-700">
                     {telemetry.resolution}
                   </span>
@@ -1431,6 +1806,11 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                             setShowAudioMenu(false);
                             if (hlsRef.current) {
                               hlsRef.current.audioTrack = t.index;
+                            } else if (shakaRef.current) {
+                              const tr = shakaAudioTracksRef.current[t.index];
+                              if (tr) {
+                                shakaRef.current.selectAudioTrack(tr);
+                              }
                             }
                           }}
                           className={`w-full text-left px-3 py-2 hover:bg-slate-800 cursor-pointer ${

@@ -4,6 +4,8 @@ import zlib from 'node:zlib';
 import { URL } from 'node:url';
 
 export interface HttpFetchOptions {
+  method?: 'GET' | 'POST' | 'HEAD';
+  body?: Buffer;
   headers?: Record<string, string>;
   timeoutMs?: number;
   maxRedirects?: number;
@@ -20,11 +22,19 @@ export interface HttpFetchResult {
 
 const insecureHttpsAgent = new https.Agent({
   keepAlive: true,
+  keepAliveMsecs: 30_000,
+  maxSockets: 128,
+  maxFreeSockets: 32,
+  scheduling: 'lifo',
   rejectUnauthorized: false,
 });
 
 const keepAliveHttpAgent = new http.Agent({
   keepAlive: true,
+  keepAliveMsecs: 30_000,
+  maxSockets: 128,
+  maxFreeSockets: 32,
+  scheduling: 'lifo',
 });
 
 export function httpFetchBuffer(
@@ -33,9 +43,15 @@ export function httpFetchBuffer(
 ): Promise<HttpFetchResult> {
   const maxRedirects = options.maxRedirects ?? 5;
   const timeoutMs = options.timeoutMs ?? 20_000;
+  const initialMethod = options.method ?? 'GET';
 
   return new Promise((resolve) => {
-    const attempt = (currentUrl: string, redirectsLeft: number) => {
+    const attempt = (
+      currentUrl: string,
+      redirectsLeft: number,
+      method: 'GET' | 'POST' | 'HEAD',
+      payload?: Buffer
+    ) => {
       let parsed: URL;
       try {
         parsed = new URL(currentUrl);
@@ -53,17 +69,21 @@ export function httpFetchBuffer(
 
       const isHttps = parsed.protocol === 'https:';
       const lib = isHttps ? https : http;
+      const reqHeaders: Record<string, string> = {
+        Accept: '*/*',
+        'Accept-Encoding': 'gzip, deflate',
+        Connection: 'keep-alive',
+        ...options.headers,
+      };
+      if (payload && payload.length > 0 && !reqHeaders['Content-Length']) {
+        reqHeaders['Content-Length'] = String(payload.length);
+      }
 
       const req = lib.request(
         parsed,
         {
-          method: 'GET',
-          headers: {
-            Accept: '*/*',
-            'Accept-Encoding': 'gzip, deflate',
-            Connection: 'keep-alive',
-            ...options.headers,
-          },
+          method,
+          headers: reqHeaders,
           agent: isHttps ? insecureHttpsAgent : keepAliveHttpAgent,
           insecureHTTPParser: true,
           timeout: timeoutMs,
@@ -80,7 +100,13 @@ export function httpFetchBuffer(
             res.resume();
             try {
               const nextUrl = new URL(res.headers.location, currentUrl).toString();
-              attempt(nextUrl, redirectsLeft - 1);
+              const preservePost = code === 307 || code === 308;
+              attempt(
+                nextUrl,
+                redirectsLeft - 1,
+                preservePost ? method : 'GET',
+                preservePost ? payload : undefined
+              );
               return;
             } catch {
               // Fall through if redirect URL is malformed
@@ -125,6 +151,10 @@ export function httpFetchBuffer(
         }
       );
 
+      req.on('socket', (socket) => {
+        socket.setNoDelay(true);
+      });
+
       req.on('timeout', () => {
         req.destroy(new Error(`Request timed out after ${timeoutMs}ms`));
       });
@@ -140,10 +170,13 @@ export function httpFetchBuffer(
         });
       });
 
+      if (payload && payload.length > 0) {
+        req.write(payload);
+      }
       req.end();
     };
 
-    attempt(targetUrl, maxRedirects);
+    attempt(targetUrl, maxRedirects, initialMethod, options.body);
   });
 }
 
@@ -218,6 +251,10 @@ export function openUpstreamStream(
           });
         }
       );
+
+      req.on('socket', (socket) => {
+        socket.setNoDelay(true);
+      });
 
       const connectTimer = setTimeout(() => {
         req.destroy(new Error('Upstream stream connection timed out'));

@@ -23,6 +23,9 @@
   - **Automatic AES-256-GCM Browser Vault (`IndexedDB` + `localStorage`)**: Continuously mirrors an encrypted, authenticated snapshot in your browser and transparently rehydrates the server if an ephemeral cloud container (e.g. Render Free Tier) sleeps or redeploys.
   - **Stateless 30-Day HMAC Session Cookies + On-Demand Lazy Channel Sync**: Server restarts never log you out, and `/playlist.m3u` / Live TV automatically re-syncs missing Stalker channel caches on the fly.
   - **Headless Cloud Persistence (`NEXUS_BACKUP_SEED` & Secret GitHub Gist Sync)** + **9-Minute Anti-Sleep Self-Pinger (`/api/health`)**.
+- **🎬 Kodi-Compatible Playlist (`?format=kodi`) & Universal DRM + DASH Engine**:
+  - **Full Kodi PVR + InputStream Adaptive Support**: Parses and emits `#KODIPROP:inputstream=inputstream.adaptive`, `manifest_type=mpd|hls`, `license_type` & `license_key` (`org.w3.clearkey`, `com.widevine.alpha`, `com.microsoft.playready`, FairPlay), `#EXTVLCOPT:`, `#EXTHTTP:`, and `|User-Agent=...&Referer=...` pipe headers.
+  - **Quad-Engine "Play Like Water" Web Player (`Shaka Player` + `HLS.js` + `MPEGTS.js` + `Native`)**: Plays MPEG-DASH (`.mpd`), ClearKey (Hex & JWK), Widevine, PlayReady, AES-128 HLS, and raw Live MPEG-TS with `TCP_NODELAY` Keep-Alive connection pooling, hover/D-Pad pre-resolve caching, MPEG-DASH `/api/dash/:token/*` byte-range proxying, and `/api/drm/license` EME license relay.
 - **📟 Complete Stalker / Ministra Engine**:
   - Supports `MAG250`, `MAG254`, `MAG256`, `MAG270`, `MAG275`, `MAG322`, `MAG324`, `MAG349`, `MAG351`, `MAG420`, `MAG424`, `MAG520`, and `MAG524`.
   - Automatically computes `SN`, `SN Cut`, `Device ID 1`, `Device ID 2`, and `Signature` from your MAC address (with optional manual overrides).

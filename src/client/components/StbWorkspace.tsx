@@ -1395,6 +1395,7 @@ export const StbWorkspace: React.FC<StbWorkspaceProps> = ({
                   return (
                     <div
                       key={ch.id}
+                      onMouseEnter={() => api.prefetchStream(activePortal.id, ch.id)}
                       onClick={() => selectChannel(ch)}
                       className={`relative group flex items-center gap-2.5 px-3 lg:px-2.5 py-2.5 lg:py-2 rounded-xl cursor-pointer border transition-all duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] ${
                         isSelected
@@ -1449,6 +1450,11 @@ export const StbWorkspace: React.FC<StbWorkspaceProps> = ({
                           {ch.censored && (
                             <span className="text-[9px] font-mono font-bold px-1 rounded bg-rose-500/20 text-rose-300 border border-rose-500/35 shrink-0">
                               18+
+                            </span>
+                          )}
+                          {ch.drm && (
+                            <span className="text-[9px] font-mono font-bold px-1 rounded bg-purple-500/20 text-purple-300 border border-purple-400/35 shrink-0">
+                              DRM
                             </span>
                           )}
                           {ch.hd && (

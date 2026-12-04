@@ -1,4 +1,4 @@
-import { Router } from 'express';
+import express, { Router } from 'express';
 import crypto from 'node:crypto';
 import { PORT } from './config.js';
 
@@ -481,6 +481,57 @@ export function createDemoPortalRouter(): Router {
 
     res.json({ js: [] });
   });
+
+  // Loopback MPEG-DASH (.mpd), fMP4 Segment Range & DRM License Test Endpoints
+  router.get('/dash-test/live.mpd', (req, res) => {
+    res.setHeader('Content-Type', 'application/dash+xml');
+    res.setHeader('X-Seen-UA', String(req.headers['user-agent'] || ''));
+    res.send(`<?xml version="1.0" encoding="utf-8"?>
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="dynamic" profiles="urn:mpeg:dash:profile:isoff-live:2011">
+  <Period id="0">
+    <AdaptationSet mimeType="video/mp4" contentType="video">
+      <SegmentTemplate initialization="init-$RepresentationID$.mp4" media="seg-$RepresentationID$-$Number$.m4s" startNumber="1" duration="4" />
+      <Representation id="1080p" width="1920" height="1080" bandwidth="4500000" />
+    </AdaptationSet>
+  </Period>
+</MPD>`);
+  });
+
+  router.get('/dash-test/:segFile', (req, res) => {
+    const sample = Buffer.from(`FMP4_SEGMENT:${req.params.segFile}:${req.headers['user-agent'] || ''}`);
+    const range = req.headers.range;
+    if (typeof range === 'string' && range.startsWith('bytes=')) {
+      const [s, e] = range.slice(6).split('-');
+      const start = Number(s) || 0;
+      const end = e ? Math.min(sample.length - 1, Number(e)) : sample.length - 1;
+      const slice = sample.subarray(start, end + 1);
+      res.status(206);
+      res.setHeader('Content-Range', `bytes ${start}-${end}/${sample.length}`);
+      res.setHeader('Accept-Ranges', 'bytes');
+      res.setHeader('Content-Type', 'video/iso.segment');
+      res.send(slice);
+      return;
+    }
+    res.setHeader('Accept-Ranges', 'bytes');
+    res.setHeader('Content-Type', 'video/iso.segment');
+    res.send(sample);
+  });
+
+  router.post(
+    '/dash-test/wv-license',
+    express.raw({ type: '*/*', limit: '1mb' }),
+    (req, res) => {
+      const authHdr = String(req.headers['x-drm-auth'] || '');
+      const challenge = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+      res.setHeader('Content-Type', 'application/octet-stream');
+      res.send(
+        Buffer.concat([
+          Buffer.from(`LICENSE_OK:${authHdr}:`),
+          challenge,
+        ])
+      );
+    }
+  );
 
   return router;
 }

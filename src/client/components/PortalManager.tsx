@@ -605,8 +605,10 @@ export const PortalManager: React.FC<PortalManagerProps> = ({
                 <FileUp className="w-4 h-4" />
               </div>
               <div>
-                <h2 className="text-sm font-bold text-white">Import Custom M3U</h2>
-                <p className="text-xs text-slate-400">URL or .m3u/.m3u8 file</p>
+                <h2 className="text-sm font-bold text-white">Import Custom / Kodi M3U</h2>
+                <p className="text-xs text-slate-400">
+                  Supports #KODIPROP, ClearKey, Widevine, PlayReady &amp; |Headers
+                </p>
               </div>
             </div>
 
