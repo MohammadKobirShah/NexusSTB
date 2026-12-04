@@ -27,6 +27,66 @@ const resolvedStreamCache = new Map<
 >();
 const inFlightResolves = new Map<string, Promise<ResolvedStreamInfo>>();
 
+function inferClientStreamKind(
+  url: string,
+  manifestType?: 'mpd' | 'hls' | 'ism'
+): 'dash' | 'hls' | 'mpegts' | 'mp4' {
+  if (manifestType === 'mpd' || manifestType === 'ism') return 'dash';
+  if (manifestType === 'hls') return 'hls';
+  const lower = url.toLowerCase();
+  const pathPart = lower.split('?')[0];
+  if (
+    pathPart.endsWith('.mpd') ||
+    /\/mpd(?:\/|$)/.test(pathPart) ||
+    lower.includes('.mpd?') ||
+    lower.includes('manifest=mpd') ||
+    lower.includes('format=mpd')
+  ) {
+    return 'dash';
+  }
+  if (
+    pathPart.endsWith('.m3u8') ||
+    pathPart.endsWith('.m3u') ||
+    lower.includes('m3u8')
+  ) {
+    return 'hls';
+  }
+  if (pathPart.endsWith('.mp4') || pathPart.endsWith('.webm')) {
+    return 'mp4';
+  }
+  return 'mpegts';
+}
+
+function preseedM3uStreamCache(store: ChannelStore): void {
+  if (store.portalType !== 'm3u') return;
+  const expiresAt = Date.now() + 10 * 60_000;
+  const proxyEnabled = store.proxyEnabled ?? true;
+
+  for (const ch of store.channels) {
+    if (!ch.cmd || !/^https?:\/\//i.test(ch.cmd)) continue;
+    const cleanUrl = ch.cmd.split('|')[0].trim();
+    const requiresHeaderProxy = Boolean(
+      (ch.streamHeaders && Object.keys(ch.streamHeaders).length > 0) ||
+        ch.cmd.includes('|')
+    );
+    const effManifest = ch.drm?.manifestType || ch.manifestType;
+    const info: ResolvedStreamInfo = {
+      success: true,
+      portalId: store.portalId,
+      channelId: ch.id,
+      isDemo: false,
+      proxyEnabled,
+      requiresHeaderProxy,
+      proxyStreamUrl: `/playlist.m3u?id=${encodeURIComponent(ch.id)}&portal=${encodeURIComponent(store.portalId)}&force_proxy=1`,
+      directStreamUrl: cleanUrl,
+      isDirectHttps: /^https:\/\//i.test(cleanUrl),
+      streamKind: inferClientStreamKind(cleanUrl, effManifest),
+      drm: ch.drm,
+    };
+    resolvedStreamCache.set(`${store.portalId}:${ch.id}`, { info, expiresAt });
+  }
+}
+
 function fetchResolvedStreamCached(
   portalId: string,
   channelId: string,
@@ -231,6 +291,11 @@ export const api = {
     requestJson<{ success: boolean; user: UserState }>('/api/auth/settings', {
       method: 'POST',
       body: JSON.stringify(payload),
+    }).then((res) => {
+      if (payload.streamProxy !== undefined || payload.regenerateXorKey) {
+        resolvedStreamCache.clear();
+      }
+      return res;
     }),
 
   toggleFavorite: (portalId: string, channelId: string) =>
@@ -331,7 +396,12 @@ export const api = {
     }),
 
   getChannels: (portalId: string) =>
-    requestJson<ChannelStore>(`/api/portals/${encodeURIComponent(portalId)}/channels`),
+    requestJson<ChannelStore>(`/api/portals/${encodeURIComponent(portalId)}/channels`).then(
+      (store) => {
+        preseedM3uStreamCache(store);
+        return store;
+      }
+    ),
 
   getEpg: (portalId: string, channelId: string) =>
     requestJson<{ epg: EpgEntry[] }>(

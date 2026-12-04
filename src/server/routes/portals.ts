@@ -31,6 +31,7 @@ import { DEMO_PORTAL_MAC, DEMO_PORTAL_URL } from '../demoPortal.js';
 import { parseM3uPlaylist } from '../m3uParser.js';
 import { httpFetchBuffer } from '../httpHelper.js';
 import { asyncHandler } from '../asyncHandler.js';
+import { encodeProxyTarget } from '../streamProxy.js';
 
 const epgCache = new Map<string, { expiresAt: number; data: EpgEntry[] }>();
 
@@ -364,6 +365,8 @@ export function createPortalsRouter(): Router {
       if (!store) {
         res.json({
           portalId: portal.id,
+          portalType: portal.type,
+          proxyEnabled: user?.stream_proxy === 'active',
           fetched_at: null,
           count: 0,
           adultBlockedCount: 0,
@@ -374,7 +377,13 @@ export function createPortalsRouter(): Router {
       }
 
       let adultBlockedCount = 0;
-      const enriched: typeof store.channels = [];
+      const enriched: Array<
+        (typeof store.channels)[number] & {
+          drm?: NonNullable<(typeof store.channels)[number]['drm']> & {
+            proxiedLicenseUrl?: string;
+          };
+        }
+      > = [];
 
       for (const ch of store.channels) {
         const adult = isAdultChannel(ch);
@@ -382,10 +391,25 @@ export function createPortalsRouter(): Router {
           adultBlockedCount++;
           if (adultFilterOn) continue;
         }
+        let clientDrm = ch.drm ? { ...ch.drm } : undefined;
+        if (clientDrm?.licenseUrl && user?.xor_key) {
+          const encLic = encodeURIComponent(
+            encodeProxyTarget(
+              clientDrm.licenseUrl,
+              user.xor_key,
+              clientDrm.licenseHeaders
+            )
+          );
+          clientDrm = {
+            ...clientDrm,
+            proxiedLicenseUrl: `/api/drm/license?lic=${encLic}`,
+          };
+        }
         enriched.push({
           ...ch,
+          ...(clientDrm ? { drm: clientDrm } : {}),
           censored: adult,
-          lang: detectChannelLanguage(ch),
+          lang: ch.lang && ch.lang !== 'other' ? ch.lang : detectChannelLanguage(ch),
         });
       }
 
@@ -403,6 +427,8 @@ export function createPortalsRouter(): Router {
 
       res.json({
         portalId: portal.id,
+        portalType: portal.type,
+        proxyEnabled: user?.stream_proxy === 'active',
         fetched_at: store.fetched_at,
         count: sortedChannels.length,
         adultBlockedCount,

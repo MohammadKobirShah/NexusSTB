@@ -6,6 +6,7 @@ export interface ChannelDrmConfig {
   rawLicenseKey?: string;
   clearKeys?: Record<string, string>;
   licenseUrl?: string;
+  proxiedLicenseUrl?: string;
   licenseHeaders?: Record<string, string>;
   serverCertificate?: string;
   manifestType?: 'mpd' | 'hls' | 'ism';

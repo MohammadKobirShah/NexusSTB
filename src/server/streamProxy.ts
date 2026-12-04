@@ -529,6 +529,35 @@ export async function proxyKeyResource(
   res.send(fetched.buffer);
 }
 
+// Ultra-short (1.8s) manifest micro-cache to deduplicate back-to-back probe + player manifest loads
+// Keyed by xorKey prefix so XOR key rotation immediately produces fresh tokens.
+const manifestMicroCache = new Map<
+  string,
+  { contentType: string; body: string; expiresAt: number }
+>();
+
+function getMicroCachedManifest(key: string): { contentType: string; body: string } | null {
+  const hit = manifestMicroCache.get(key);
+  if (!hit) return null;
+  if (hit.expiresAt <= Date.now()) {
+    manifestMicroCache.delete(key);
+    return null;
+  }
+  return { contentType: hit.contentType, body: hit.body };
+}
+
+function setMicroCachedManifest(key: string, contentType: string, body: string): void {
+  if (manifestMicroCache.size >= 100) {
+    const oldest = manifestMicroCache.keys().next().value;
+    if (oldest) manifestMicroCache.delete(oldest);
+  }
+  manifestMicroCache.set(key, {
+    contentType,
+    body,
+    expiresAt: Date.now() + 1_800,
+  });
+}
+
 export async function proxyDashManifest(
   targetUrl: string,
   proxyEndpoint: string,
@@ -539,6 +568,17 @@ export async function proxyDashManifest(
 ): Promise<void> {
   if (!isSafeStreamTarget(targetUrl)) {
     res.status(400).send('Blocked or invalid MPD URL');
+    return;
+  }
+
+  const publicBaseUrl = getPublicBaseUrl(req);
+  const microKey = `mpd|${xorKey.slice(0, 12)}|${publicBaseUrl}|${proxyEndpoint}|${targetUrl}|${JSON.stringify(customHeaders || {})}`;
+  const cached = getMicroCachedManifest(microKey);
+  if (cached) {
+    res.setHeader('Content-Type', cached.contentType);
+    res.setHeader('Cache-Control', 'no-cache, no-store');
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.send(cached.body);
     return;
   }
 
@@ -556,7 +596,6 @@ export async function proxyDashManifest(
     return;
   }
 
-  const publicBaseUrl = getPublicBaseUrl(req);
   const rewritten = rewriteDashManifest(
     fetched.body,
     fetched.finalUrl,
@@ -566,7 +605,10 @@ export async function proxyDashManifest(
     customHeaders
   );
 
-  res.setHeader('Content-Type', 'application/dash+xml; charset=utf-8');
+  const ct = 'application/dash+xml; charset=utf-8';
+  setMicroCachedManifest(microKey, ct, rewritten);
+
+  res.setHeader('Content-Type', ct);
   res.setHeader('Cache-Control', 'no-cache, no-store');
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.send(rewritten);
@@ -585,6 +627,17 @@ export async function proxySubManifest(
     return;
   }
 
+  const publicBaseUrl = getPublicBaseUrl(req);
+  const microKey = `hls|${xorKey.slice(0, 12)}|${publicBaseUrl}|${proxyEndpoint}|${targetUrl}|${JSON.stringify(customHeaders || {})}`;
+  const cached = getMicroCachedManifest(microKey);
+  if (cached) {
+    res.setHeader('Content-Type', cached.contentType);
+    res.setHeader('Cache-Control', 'no-cache, no-store');
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.send(cached.body);
+    return;
+  }
+
   const fetched = await httpFetchBuffer(targetUrl, {
     headers: getStreamHeaders(customHeaders),
     timeoutMs: 10_000,
@@ -600,7 +653,6 @@ export async function proxySubManifest(
   }
 
   if (/<MPD[\s>]/i.test(fetched.body.slice(0, 512))) {
-    const publicBaseUrl = getPublicBaseUrl(req);
     const rewrittenMpd = rewriteDashManifest(
       fetched.body,
       fetched.finalUrl,
@@ -609,7 +661,9 @@ export async function proxySubManifest(
       xorKey,
       customHeaders
     );
-    res.setHeader('Content-Type', 'application/dash+xml; charset=utf-8');
+    const mpdCt = 'application/dash+xml; charset=utf-8';
+    setMicroCachedManifest(microKey, mpdCt, rewrittenMpd);
+    res.setHeader('Content-Type', mpdCt);
     res.setHeader('Cache-Control', 'no-cache, no-store');
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.send(rewrittenMpd);
@@ -629,7 +683,9 @@ export async function proxySubManifest(
     xorKey,
     customHeaders
   );
-  res.setHeader('Content-Type', 'application/vnd.apple.mpegurl');
+  const hlsCt = 'application/vnd.apple.mpegurl';
+  setMicroCachedManifest(microKey, hlsCt, rewritten);
+  res.setHeader('Content-Type', hlsCt);
   res.setHeader('Cache-Control', 'no-cache, no-store');
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.send(rewritten);

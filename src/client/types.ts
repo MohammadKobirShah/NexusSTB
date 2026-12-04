@@ -94,6 +94,8 @@ export interface GenreSummary {
 
 export interface ChannelStore {
   portalId: string;
+  portalType?: 'stalker' | 'm3u';
+  proxyEnabled?: boolean;
   fetched_at: string | null;
   count: number;
   adultBlockedCount?: number;

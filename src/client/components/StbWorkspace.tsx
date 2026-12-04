@@ -298,6 +298,24 @@ export const StbWorkspace: React.FC<StbWorkspaceProps> = ({
     [onRecordRecent, setIsMuted]
   );
 
+  // Pre-resolve adjacent CH+ / CH- channels in the background so channel zapping is instant (0ms)
+  useEffect(() => {
+    if (!activePortal || !activeChannel) return;
+    const list = filteredChannels.length > 0 ? filteredChannels : channels;
+    if (list.length < 2) return;
+    const idx = list.findIndex((c) => c.id === activeChannel.id);
+    if (idx < 0) return;
+    const nextCh = list[(idx + 1) % list.length];
+    const prevCh = list[(idx - 1 + list.length) % list.length];
+    const timer = window.setTimeout(() => {
+      if (nextCh) api.prefetchStream(activePortal.id, nextCh.id);
+      if (prevCh && prevCh.id !== nextCh?.id) {
+        api.prefetchStream(activePortal.id, prevCh.id);
+      }
+    }, 350);
+    return () => window.clearTimeout(timer);
+  }, [activePortal?.id, activeChannel?.id, filteredChannels, channels]);
+
   // Load Short EPG when channel changes
   useEffect(() => {
     if (!activePortal || !activeChannel) {
@@ -1396,6 +1414,7 @@ export const StbWorkspace: React.FC<StbWorkspaceProps> = ({
                     <div
                       key={ch.id}
                       onMouseEnter={() => api.prefetchStream(activePortal.id, ch.id)}
+                      onTouchStart={() => api.prefetchStream(activePortal.id, ch.id)}
                       onClick={() => selectChannel(ch)}
                       className={`relative group flex items-center gap-2.5 px-3 lg:px-2.5 py-2.5 lg:py-2 rounded-xl cursor-pointer border transition-all duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] ${
                         isSelected
