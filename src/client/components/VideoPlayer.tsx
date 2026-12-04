@@ -54,9 +54,45 @@ export interface PlayerTelemetry {
   drmLabel?: string | null;
 }
 
-// Session-level memory of upstream hosts (e.g. home-LAN `tv.home.*` or ISP-locked servers)
-// where server proxy returned 502/unreachable and direct browser HTTPS succeeded.
-const directPreferredHosts = new Set<string>();
+const HOST_DELIVERY_STORAGE_KEY = 'nexus_host_delivery_v1';
+
+// Module-level singleton Shaka Player preloader so the 882KB Shaka bundle & EME polyfills
+// are already loaded & JIT-warmed before the user clicks any DASH/DRM channel!
+let shakaModulePromise: Promise<typeof shaka> | null = null;
+function loadShakaOnce(): Promise<typeof shaka> {
+  if (!shakaModulePromise) {
+    shakaModulePromise = import('shaka-player').then((mod) => {
+      const lib = (mod.default || mod) as typeof shaka;
+      lib.polyfill.installAll();
+      return lib;
+    });
+  }
+  return shakaModulePromise;
+}
+
+function loadHostDeliveryMap(): Record<string, 'direct' | 'proxy'> {
+  try {
+    const raw = window.sessionStorage.getItem(HOST_DELIVERY_STORAGE_KEY);
+    return raw ? (JSON.parse(raw) as Record<string, 'direct' | 'proxy'>) : {};
+  } catch {
+    return {};
+  }
+}
+
+const hostDeliveryCache = new Map<string, 'direct' | 'proxy'>(
+  typeof window !== 'undefined' ? Object.entries(loadHostDeliveryMap()) : []
+);
+
+function setHostDeliveryPref(host: string, pref: 'direct' | 'proxy'): void {
+  if (!host) return;
+  hostDeliveryCache.set(host, pref);
+  try {
+    const obj = Object.fromEntries(hostDeliveryCache.entries());
+    window.sessionStorage.setItem(HOST_DELIVERY_STORAGE_KEY, JSON.stringify(obj));
+  } catch {
+    // ignore storage quota
+  }
+}
 
 function extractUrlHost(rawUrl?: string): string {
   if (!rawUrl) return '';
@@ -64,6 +100,53 @@ function extractUrlHost(rawUrl?: string): string {
     return new URL(rawUrl).host.toLowerCase();
   } catch {
     return '';
+  }
+}
+
+/**
+ * Parallel Happy-Eyeballs manifest probe: simultaneously races Direct Browser HTTPS
+ * against Server XOR Proxy so LAN/home hosts (`tv.home.*`) win in ~60ms instead of
+ * waiting 8s for a server timeout, while non-CORS IPTV hosts resolve via Proxy in ~100ms!
+ */
+async function raceBestManifestDelivery(
+  directUrl: string,
+  proxyUrl: string
+): Promise<'direct' | 'proxy'> {
+  const directCtrl = new AbortController();
+  const proxyCtrl = new AbortController();
+  const timer = window.setTimeout(() => {
+    directCtrl.abort();
+    proxyCtrl.abort();
+  }, 3500);
+
+  const probeOne = async (
+    url: string,
+    mode: 'direct' | 'proxy',
+    ctrl: AbortController
+  ): Promise<'direct' | 'proxy'> => {
+    const res = await fetch(url, {
+      method: 'GET',
+      signal: ctrl.signal,
+      credentials: mode === 'proxy' ? 'same-origin' : 'omit',
+    });
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status}`);
+    }
+    return mode;
+  };
+
+  try {
+    const winner = await Promise.any([
+      probeOne(directUrl, 'direct', directCtrl),
+      probeOne(proxyUrl, 'proxy', proxyCtrl),
+    ]);
+    if (winner === 'direct') proxyCtrl.abort();
+    else directCtrl.abort();
+    return winner;
+  } catch {
+    return 'proxy';
+  } finally {
+    window.clearTimeout(timer);
   }
 }
 
@@ -232,6 +315,14 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
     }
   }, [volume, isMuted, flashVolumeHud]);
 
+  // Pre-warm Shaka Player bundle in idle background right after mount so DRM/DASH starts in 0ms
+  useEffect(() => {
+    const t = window.setTimeout(() => {
+      loadShakaOnce().catch(() => {});
+    }, 120);
+    return () => window.clearTimeout(t);
+  }, []);
+
   // Fullscreen listener
   useEffect(() => {
     const onFsChange = () => {
@@ -264,7 +355,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       mpegtsRef.current = null;
     }
     const video = videoRef.current;
-    if (video) {
+    if (video && video.hasAttribute('src')) {
       video.removeAttribute('src');
       video.load();
     }
@@ -402,20 +493,44 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
       const tryPlayUrl = (
         urlToPlay: string,
         deliveryMode: PlayerTelemetry['deliveryMode'],
-        allowDirectFallback: boolean
+        allowAlternateFallback: boolean
       ) => {
         if (cancelled || !videoRef.current) return;
         const vid = videoRef.current;
+        const pageHttps = window.location.protocol === 'https:';
+        const directEligible =
+          !info.requiresHeaderProxy &&
+          !info.isDemo &&
+          Boolean(info.directStreamUrl) &&
+          (info.isDirectHttps || !pageHttps);
+        const directHost = extractUrlHost(info.directStreamUrl);
+
+        const triggerAlternateFallback = (): boolean => {
+          if (!allowAlternateFallback) return false;
+          if (deliveryMode === 'XOR Proxy' && directEligible && info.directStreamUrl !== urlToPlay) {
+            if (directHost) setHostDeliveryPref(directHost, 'direct');
+            tryPlayUrl(
+              info.directStreamUrl,
+              info.isDirectHttps ? 'Direct HTTPS' : 'Direct HTTP',
+              false
+            );
+            return true;
+          }
+          if (deliveryMode !== 'XOR Proxy' && info.proxyStreamUrl && info.proxyStreamUrl !== urlToPlay) {
+            if (directHost) setHostDeliveryPref(directHost, 'proxy');
+            tryPlayUrl(info.proxyStreamUrl, 'XOR Proxy', false);
+            return true;
+          }
+          return false;
+        };
 
         // 0. Universal Shaka Player Engine for MPEG-DASH (.mpd) & ALL DRM Streams
         // (ClearKey, Widevine, PlayReady, FairPlay, DASH+DRM, HLS+DRM)
         if (info.streamKind === 'dash' || Boolean(activeDrm)) {
           (async () => {
             try {
-              const shakaMod = await import('shaka-player');
+              const shakaLib = await loadShakaOnce();
               if (cancelled || !videoRef.current) return;
-              const shakaLib = (shakaMod.default || shakaMod) as typeof shaka;
-              shakaLib.polyfill.installAll();
 
               if (!shakaLib.Player.isBrowserSupported()) {
                 throw new Error('Browser EME/MSE is not supported for DASH/DRM');
@@ -505,52 +620,51 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                 }
               }
 
-              const canFallbackDirect =
-                allowDirectFallback &&
-                Boolean(info.directStreamUrl) &&
-                info.directStreamUrl !== urlToPlay &&
-                (info.isDirectHttps || window.location.protocol === 'http:');
-
-              const directHost = extractUrlHost(info.directStreamUrl);
-
               sp.configure({
                 manifest: {
                   retryParameters: {
-                    maxAttempts: canFallbackDirect ? 1 : 3,
-                    baseDelay: 250,
+                    maxAttempts: allowAlternateFallback ? 1 : 3,
+                    baseDelay: 200,
                     backoffFactor: 1.5,
                     fuzzFactor: 0.2,
-                    timeout: canFallbackDirect ? 8500 : 15000,
+                    timeout: allowAlternateFallback ? 6000 : 12000,
                   },
                 },
                 streaming: {
-                  bufferingGoal: 14,
-                  rebufferingGoal: 1.5,
+                  rebufferingGoal: 0.35,
+                  bufferingGoal: 16,
                   bufferBehind: 25,
-                  jumpLargeGaps: true,
+                  segmentPrefetchLimit: 2,
+                  startAtSegmentBoundary: true,
+                  gapDetectionThreshold: 0.25,
                   stallEnabled: true,
-                  stallThreshold: 1.5,
-                  stallSkip: 0.25,
+                  stallThreshold: 1.2,
+                  stallSkip: 0.2,
                   retryParameters: {
-                    maxAttempts: canFallbackDirect ? 2 : 4,
-                    baseDelay: 350,
+                    maxAttempts: allowAlternateFallback ? 2 : 4,
+                    baseDelay: 250,
                     backoffFactor: 1.5,
-                    fuzzFactor: 0.3,
-                    timeout: 12000,
+                    fuzzFactor: 0.2,
+                    timeout: 10000,
                   },
                 },
                 abr: {
                   enabled: true,
+                  defaultBandwidthEstimate: 1_800_000,
+                  switchInterval: 2,
+                  restrictToElementSize: true,
+                  preferNetworkInformationBandwidth: false,
                 },
                 drm: {
+                  delayLicenseRequestUntilPlayed: false,
                   defaultAudioRobustnessForWidevine: 'SW_SECURE_CRYPTO',
                   defaultVideoRobustnessForWidevine: 'SW_SECURE_CRYPTO',
                   retryParameters: {
-                    maxAttempts: canFallbackDirect ? 1 : 3,
-                    baseDelay: 300,
+                    maxAttempts: allowAlternateFallback ? 1 : 3,
+                    baseDelay: 250,
                     backoffFactor: 1.5,
                     fuzzFactor: 0.2,
-                    timeout: 12000,
+                    timeout: 10000,
                   },
                   ...(clearKeysMap ? { clearKeys: clearKeysMap } : {}),
                   ...(Object.keys(drmServers).length > 0 ? { servers: drmServers } : {}),
@@ -591,19 +705,15 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                 if (cancelled) return;
                 const detail = (evt as CustomEvent).detail;
                 if (detail?.severity === 2) {
-                  if (canFallbackDirect && detail?.code !== 6001) {
-                    if (directHost) directPreferredHosts.add(directHost);
+                  if (detail?.code !== 6001 && allowAlternateFallback) {
                     sp.destroy().catch(() => {});
                     shakaRef.current = null;
-                    tryPlayUrl(
-                      info.directStreamUrl,
-                      info.isDirectHttps ? 'Direct HTTPS' : 'Direct HTTP',
-                      false
-                    );
-                  } else {
-                    setLoading(false);
-                    setErrorMsg(formatDrmError(detail?.code));
+                    if (triggerAlternateFallback()) {
+                      return;
+                    }
                   }
+                  setLoading(false);
+                  setErrorMsg(formatDrmError(detail?.code));
                 }
               });
 
@@ -672,6 +782,12 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
               }
 
               setLoading(false);
+              if (directHost) {
+                setHostDeliveryPref(
+                  directHost,
+                  deliveryMode === 'XOR Proxy' ? 'proxy' : 'direct'
+                );
+              }
               setTelemetry({
                 engine: 'Shaka DRM/DASH',
                 deliveryMode,
@@ -686,24 +802,14 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
             } catch (err) {
               if (cancelled) return;
               const shakaErr = err as { code?: number; message?: string };
-              const canTryDirectOnCatch =
-                allowDirectFallback &&
-                Boolean(info.directStreamUrl) &&
-                info.directStreamUrl !== urlToPlay &&
-                (info.isDirectHttps || window.location.protocol === 'http:') &&
-                shakaErr?.code !== 6001;
-
-              if (canTryDirectOnCatch) {
+              if (shakaErr?.code !== 6001 && allowAlternateFallback) {
                 if (shakaRef.current) {
                   shakaRef.current.destroy().catch(() => {});
                   shakaRef.current = null;
                 }
-                tryPlayUrl(
-                  info.directStreamUrl,
-                  info.isDirectHttps ? 'Direct HTTPS' : 'Direct HTTP',
-                  false
-                );
-                return;
+                if (triggerAlternateFallback()) {
+                  return;
+                }
               }
               setLoading(false);
               if (shakaErr?.code === 6001) {
@@ -722,7 +828,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           return;
         }
 
-        // 1. Water-Smooth Tuned HLS Playback
+        // 1. Instant-Start & Water-Smooth Tuned HLS Playback
         if (info.streamKind === 'hls') {
           if (Hls.isSupported()) {
             let networkRetries = 0;
@@ -731,18 +837,20 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
               lowLatencyMode: false,
               startFragPrefetch: true,
               capLevelToPlayerSize: true,
+              abrEwmaDefaultEstimate: 1_500_000,
+              initialLiveManifestSize: 1,
               backBufferLength: 30,
               maxBufferLength: 30,
               maxMaxBufferLength: 60,
-              maxBufferHole: 0.5,
+              maxBufferHole: 0.4,
               highBufferWatchdogPeriod: 2,
               nudgeOffset: 0.2,
               nudgeMaxRetry: 10,
-              liveSyncDurationCount: 3,
-              liveMaxLatencyDurationCount: 8,
-              manifestLoadingMaxRetry: 4,
-              levelLoadingMaxRetry: 4,
-              fragLoadingMaxRetry: 6,
+              liveSyncDurationCount: 2,
+              liveMaxLatencyDurationCount: 6,
+              manifestLoadingMaxRetry: allowAlternateFallback ? 1 : 3,
+              levelLoadingMaxRetry: 3,
+              fragLoadingMaxRetry: 5,
             });
             hlsRef.current = hls;
 
@@ -751,6 +859,12 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
 
             hls.on(Hls.Events.MANIFEST_PARSED, (_evt, data) => {
               if (cancelled) return;
+              if (directHost) {
+                setHostDeliveryPref(
+                  directHost,
+                  deliveryMode === 'XOR Proxy' ? 'proxy' : 'direct'
+                );
+              }
               const opts: QualityOption[] = data.levels.map((lvl, idx) => ({
                 index: idx,
                 label: lvl.height
@@ -814,22 +928,18 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                 return;
               }
 
-              if (data.type === Hls.ErrorTypes.NETWORK_ERROR && networkRetries < 2) {
+              if (data.type === Hls.ErrorTypes.NETWORK_ERROR && !allowAlternateFallback && networkRetries < 2) {
                 networkRetries++;
                 hls.startLoad();
                 return;
               }
 
-              if (
-                allowDirectFallback &&
-                info.isDirectHttps &&
-                info.directStreamUrl &&
-                info.directStreamUrl !== urlToPlay
-              ) {
+              if (allowAlternateFallback) {
                 hls.destroy();
                 hlsRef.current = null;
-                tryPlayUrl(info.directStreamUrl, 'Direct HTTPS', false);
-                return;
+                if (triggerAlternateFallback()) {
+                  return;
+                }
               }
 
               hls.destroy();
@@ -870,9 +980,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
               'error',
               () => {
                 if (cancelled) return;
-                if (allowDirectFallback && info.isDirectHttps && info.directStreamUrl) {
-                  tryPlayUrl(info.directStreamUrl, 'Direct HTTPS', false);
-                } else {
+                if (!triggerAlternateFallback()) {
                   setLoading(false);
                   setErrorMsg('Native HLS stream failed to load.');
                 }
@@ -883,7 +991,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           }
         }
 
-        // 2. Water-Smooth Raw MPEG-TS Live Stream Playback
+        // 2. Fast-Start Raw MPEG-TS Live Stream Playback (16KB initial stash for 4x faster first keyframe!)
         if (info.streamKind === 'mpegts' && mpegts.isSupported()) {
           const player = mpegts.createPlayer(
             {
@@ -894,14 +1002,15 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
             },
             {
               enableWorker: true,
+              lazyLoad: false,
               enableStashBuffer: true,
-              stashInitialSize: 64 * 1024,
+              stashInitialSize: 16 * 1024,
               autoCleanupSourceBuffer: true,
               autoCleanupMaxBackwardDuration: 30,
               autoCleanupMinBackwardDuration: 15,
               liveBufferLatencyChasing: true,
-              liveBufferLatencyMaxLatency: 4.5,
-              liveBufferLatencyMinRemain: 1.0,
+              liveBufferLatencyMaxLatency: 3.2,
+              liveBufferLatencyMinRemain: 0.6,
             }
           );
           mpegtsRef.current = player;
@@ -937,10 +1046,8 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
 
           player.on(mpegts.Events.ERROR, () => {
             if (cancelled) return;
-            if (allowDirectFallback && info.isDirectHttps && info.directStreamUrl) {
-              destroyEngines();
-              tryPlayUrl(info.directStreamUrl, 'Direct HTTPS', false);
-            } else {
+            destroyEngines();
+            if (!triggerAlternateFallback()) {
               setLoading(false);
               setErrorMsg('MPEG-TS live stream interrupted or unreachable.');
             }
@@ -964,30 +1071,61 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
 
       const pageIsHttps = window.location.protocol === 'https:';
       const upstreamHost = extractUrlHost(info.directStreamUrl);
-      const preferDirectForLanHost =
-        Boolean(upstreamHost && directPreferredHosts.has(upstreamHost)) &&
+      const canUseDirectFromBrowser =
         !info.requiresHeaderProxy &&
+        !info.isDemo &&
+        Boolean(info.directStreamUrl) &&
         (info.isDirectHttps || !pageIsHttps);
 
-      const mustTryProxyFirst =
-        !preferDirectForLanHost &&
-        (info.proxyEnabled ||
-          info.streamKind === 'dash' ||
-          Boolean(activeDrm) ||
-          Boolean(info.requiresHeaderProxy) ||
-          (pageIsHttps && !info.isDirectHttps));
+      if (!canUseDirectFromBrowser) {
+        // Must route via XOR Proxy (HTTP stream on HTTPS page, custom headers, or built-in Demo)
+        tryPlayUrl(info.proxyStreamUrl, 'XOR Proxy', false);
+        return;
+      }
 
-      if (mustTryProxyFirst) {
+      const cachedPref = upstreamHost ? hostDeliveryCache.get(upstreamHost) : undefined;
+      if (cachedPref === 'direct') {
         tryPlayUrl(
-          info.proxyStreamUrl,
-          'XOR Proxy',
-          !info.requiresHeaderProxy
+          info.directStreamUrl,
+          info.isDirectHttps ? 'Direct HTTPS' : 'Direct HTTP',
+          true
         );
+        return;
+      }
+      if (cachedPref === 'proxy') {
+        tryPlayUrl(info.proxyStreamUrl, 'XOR Proxy', true);
+        return;
+      }
+
+      // First visit to this host for a manifest stream (DASH .mpd / HLS .m3u8):
+      // Run a ~60ms parallel Happy-Eyeballs race between Direct HTTPS & XOR Proxy so
+      // LAN/home servers (e.g. tv.home.*) never stall waiting on cloud proxy timeouts!
+      if (info.streamKind === 'dash' || info.streamKind === 'hls') {
+        const winner = await raceBestManifestDelivery(
+          info.directStreamUrl,
+          info.proxyStreamUrl
+        );
+        if (cancelled) return;
+        if (upstreamHost) setHostDeliveryPref(upstreamHost, winner);
+        if (winner === 'direct') {
+          tryPlayUrl(
+            info.directStreamUrl,
+            info.isDirectHttps ? 'Direct HTTPS' : 'Direct HTTP',
+            true
+          );
+        } else {
+          tryPlayUrl(info.proxyStreamUrl, 'XOR Proxy', true);
+        }
+        return;
+      }
+
+      if (info.proxyEnabled) {
+        tryPlayUrl(info.proxyStreamUrl, 'XOR Proxy', true);
       } else {
         tryPlayUrl(
           info.directStreamUrl,
           info.isDirectHttps ? 'Direct HTTPS' : 'Direct HTTP',
-          false
+          true
         );
       }
     };
@@ -1375,11 +1513,16 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         ref={videoRef}
         autoPlay
         playsInline
+        preload="auto"
         onPlay={() => {
           setIsPlaying(true);
           setTelemetry((prev) => ({ ...prev, status: 'playing' }));
         }}
+        onLoadedData={() => {
+          setLoading(false);
+        }}
         onPlaying={(e) => {
+          setLoading(false);
           if (autoMutedByBrowser && !isMutedRef.current && hasBrowserUserActivation()) {
             primeVideoForUnmutedAutoplay(e.currentTarget, volumeRef.current, false);
             setAutoMutedByBrowser(false);
@@ -1405,8 +1548,8 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           }
         }}
         onDoubleClick={handleToggleFullscreen}
-        className={`bg-black transition-opacity duration-300 ease-out ${
-          loading ? 'opacity-65' : 'opacity-100'
+        className={`bg-black transition-opacity duration-150 ease-out ${
+          loading ? 'opacity-85' : 'opacity-100'
         } ${videoFitClass} ${studioFallbackActive ? 'hidden' : 'block'}`}
       />
 

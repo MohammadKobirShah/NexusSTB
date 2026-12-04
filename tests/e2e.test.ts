@@ -848,8 +848,11 @@ ${baseUrl}/demo-stalker/jtv/live/mpd/458
     assert.equal(jalshaCh.lang, 'bangla');
     assert.equal(ftaMpdCh.lang, 'hindi');
     assert.equal(jtvChList.channels[0].name, 'Jalsha Movies HD');
+    assert.equal(jtvChList.portalType, 'm3u');
+    assert.equal(jtvChList.proxyEnabled, true);
     assert.equal(jalshaCh.drm.scheme, 'widevine');
     assert.equal(jalshaCh.drm.licenseUrl, `${baseUrl}/demo-stalker/jtv/live/key/457`);
+    assert.ok(jalshaCh.drm.proxiedLicenseUrl.startsWith('/api/drm/license?lic='));
     assert.equal(jalshaCh.logo, `${baseUrl}/demo-stalker/jtvimage/JalsaMoviesHD1.png`);
     assert.equal(jalshaCh.cmd, `${baseUrl}/demo-stalker/jtv/live/mpd/457`);
     assert.equal(jalshaCh.manifestType, 'mpd');
