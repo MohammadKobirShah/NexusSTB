@@ -121,7 +121,8 @@ export async function createApp() {
         portal.extras || {},
         portal.token,
         portal.server_url,
-        portal.portal_base
+        portal.portal_base,
+        portal.random
       );
       const channels = await client.getChannels();
       if (channels.length === 0) {
@@ -130,7 +131,7 @@ export async function createApp() {
       }
       const newToken = client.getToken();
       if (newToken && newToken !== portal.token) {
-        updatePortalToken(portal.id, newToken);
+        updatePortalToken(portal.id, newToken, client.getRandom());
       }
       saveChannelsForPortal(portal.id, channels);
       if (req.query.format === 'json') {

@@ -194,11 +194,22 @@ export function httpFetchBuffer(
 
       const isHttps = parsed.protocol === 'https:';
       const lib = isHttps ? https : http;
+      const baseHeaders = { ...options.headers };
+      if (baseHeaders.Referer) {
+        try {
+          const refUrl = new URL(baseHeaders.Referer);
+          if (refUrl.origin !== parsed.origin) {
+            baseHeaders.Referer = `${parsed.origin}${refUrl.pathname}`;
+          }
+        } catch {
+          // keep original Referer
+        }
+      }
       const reqHeaders = applyUpstreamCookies(currentUrl, {
         Accept: '*/*',
         'Accept-Encoding': 'gzip, deflate',
         Connection: 'keep-alive',
-        ...options.headers,
+        ...baseHeaders,
       });
       if (payload && payload.length > 0 && !reqHeaders['Content-Length']) {
         reqHeaders['Content-Length'] = String(payload.length);

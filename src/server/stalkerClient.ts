@@ -2,6 +2,10 @@ import crypto from 'node:crypto';
 import { MAG_USER_AGENT } from './config.js';
 import {
   computeStalkerDeviceInfo,
+  sanitizeDeviceField,
+  sanitizeMacAddress,
+  sanitizeStalkerPortalUrl,
+  sha1Lower,
   type ComputedDeviceInfo,
   type DeviceExtras,
 } from './crypto.js';
@@ -24,14 +28,19 @@ export interface EpgEntry {
 }
 
 export class StalkerClient {
+  private rawPortalUrl: string;
   private mac: string;
   private model: string;
   private serverUrl: string;
   private portalBase: string;
   private candidateEndpoints: Array<{ serverUrl: string; portalBase: string }>;
   private deviceInfo: ComputedDeviceInfo;
+  private hasExplicitSignature: boolean;
+  private hasExplicitDeviceOverrides: boolean;
   private token: string;
+  private random: string;
   private tokenVerified = false;
+  private lastProfileError = '';
 
   constructor(
     rawUrl: string,
@@ -40,17 +49,27 @@ export class StalkerClient {
     extras: DeviceExtras = {},
     existingToken = '',
     knownServerUrl = '',
-    knownPortalBase = ''
+    knownPortalBase = '',
+    existingRandom = ''
   ) {
-    this.mac = rawMac.trim().toUpperCase();
-    this.model = model || 'MAG250';
+    this.rawPortalUrl = sanitizeStalkerPortalUrl(rawUrl);
+    this.mac = sanitizeMacAddress(rawMac);
+    this.model = (model || 'MAG250').trim().toUpperCase();
     this.token = existingToken || '';
+    this.random = existingRandom || '';
+    this.hasExplicitSignature = Boolean(sanitizeDeviceField(extras.signature));
+    this.hasExplicitDeviceOverrides = Boolean(
+      sanitizeDeviceField(extras.sn_cut) ||
+        sanitizeDeviceField(extras.sn) ||
+        sanitizeDeviceField(extras.device_id) ||
+        sanitizeDeviceField(extras.device_id2)
+    );
     this.deviceInfo = computeStalkerDeviceInfo(this.mac, this.model, extras);
 
-    this.candidateEndpoints = this.buildCandidates(rawUrl);
+    this.candidateEndpoints = this.buildCandidates(this.rawPortalUrl);
     if (knownServerUrl && knownPortalBase) {
-      this.serverUrl = knownServerUrl;
-      this.portalBase = knownPortalBase;
+      this.serverUrl = sanitizeStalkerPortalUrl(knownServerUrl);
+      this.portalBase = sanitizeStalkerPortalUrl(knownPortalBase);
     } else {
       this.serverUrl = this.candidateEndpoints[0].serverUrl;
       this.portalBase = this.candidateEndpoints[0].portalBase;
@@ -60,41 +79,78 @@ export class StalkerClient {
   private buildCandidates(
     rawUrl: string
   ): Array<{ serverUrl: string; portalBase: string }> {
-    let clean = rawUrl.trim().replace(/\/+$/, '');
+    let clean = sanitizeStalkerPortalUrl(rawUrl).replace(/[?#].*$/, '').replace(/\/+$/, '');
     const hadStalkerPortal = /\/stalker_portal(\/|$)/i.test(clean);
 
-    // Strip known endpoint suffixes to get clean base URL
+    // Strip known endpoint suffixes to get clean base origin + optional subpath
     clean = clean
       .replace(/\/server\/load\.php$/i, '')
       .replace(/\/portal\.php$/i, '')
+      .replace(/\/index\.html?$/i, '')
       .replace(/\/c$/i, '')
       .replace(/\/stalker_portal$/i, '')
       .replace(/\/+$/, '');
 
-    const withStalker = {
+    const withStalkerLoad = {
       serverUrl: `${clean}/stalker_portal/server/load.php`,
       portalBase: `${clean}/stalker_portal/c/`,
+    };
+    const withStalkerPortalPhp = {
+      serverUrl: `${clean}/stalker_portal/portal.php`,
+      portalBase: `${clean}/stalker_portal/c/`,
+    };
+    const rootPortalPhp = {
+      serverUrl: `${clean}/portal.php`,
+      portalBase: `${clean}/c/`,
     };
     const rootLoad = {
       serverUrl: `${clean}/server/load.php`,
       portalBase: `${clean}/c/`,
     };
-    const portalPhp = {
-      serverUrl: `${clean}/portal.php`,
-      portalBase: `${clean}/c/`,
-    };
 
-    return hadStalkerPortal
-      ? [withStalker, rootLoad, portalPhp]
-      : [withStalker, rootLoad, portalPhp];
+    const ordered = hadStalkerPortal
+      ? [withStalkerLoad, withStalkerPortalPhp, rootPortalPhp, rootLoad]
+      : [rootPortalPhp, rootLoad, withStalkerLoad, withStalkerPortalPhp];
+
+    const seen = new Set<string>();
+    return ordered.filter((item) => {
+      if (seen.has(item.serverUrl)) return false;
+      seen.add(item.serverUrl);
+      return true;
+    });
+  }
+
+  private syncEndpointFromRedirect(finalUrl: string): void {
+    if (!finalUrl) return;
+    try {
+      const parsed = new URL(finalUrl);
+      const cleanServer = `${parsed.origin}${parsed.pathname}`;
+      if (/\/(load|portal)\.php$/i.test(cleanServer)) {
+        this.serverUrl = cleanServer;
+        if (/\/stalker_portal\//i.test(cleanServer)) {
+          const basePrefix = cleanServer.replace(/\/stalker_portal\/.*$/i, '');
+          this.portalBase = `${basePrefix}/stalker_portal/c/`;
+        } else {
+          const basePrefix = cleanServer
+            .replace(/\/server\/load\.php$/i, '')
+            .replace(/\/portal\.php$/i, '');
+          this.portalBase = `${basePrefix}/c/`;
+        }
+      }
+    } catch {
+      // keep existing serverUrl / portalBase
+    }
   }
 
   private buildHeaders(includeAuth = true): Record<string, string> {
+    // CRITICAL: Real Infomir MAG STBs, TiviMate, OTT Navigator, and StbEmu send literal colons
+    // in the MAC cookie (`mac=00:1A:79:00:09:D9`), NOT URL-encoded `%3A`. Stream4K / XUI.one /
+    // Nginx gateways validate raw `$http_cookie` regexes and reject `00%3A1A%3A79...`!
     const headers: Record<string, string> = {
       'User-Agent': MAG_USER_AGENT,
       'X-User-Agent': `Model: ${this.model}; Link: WiFi`,
       Accept: '*/*',
-      Cookie: `mac=${encodeURIComponent(this.mac)}; stb_lang=en; timezone=GMT`,
+      Cookie: `mac=${this.mac}; stb_lang=en; timezone=GMT`,
       Referer: this.portalBase,
     };
     if (includeAuth && this.token) {
@@ -106,20 +162,164 @@ export class StalkerClient {
   private parseJsonLoose(body: string): Record<string, any> | null {
     if (!body) return null;
     try {
-      return JSON.parse(body);
+      const direct = JSON.parse(body);
+      return direct && typeof direct === 'object' ? direct : null;
     } catch {
-      // Some portals prepend BOM or whitespace/warnings before JSON object
+      // Some portals prepend BOM or PHP warnings before JSON object
       const start = body.indexOf('{');
       const end = body.lastIndexOf('}');
       if (start >= 0 && end > start) {
         try {
-          return JSON.parse(body.slice(start, end + 1));
+          const sliced = JSON.parse(body.slice(start, end + 1));
+          return sliced && typeof sliced === 'object' ? sliced : null;
         } catch {
           return null;
         }
       }
       return null;
     }
+  }
+
+  private async tryHandshakeOnCandidate(
+    candidate: { serverUrl: string; portalBase: string }
+  ): Promise<{
+    success: boolean;
+    token: string;
+    random?: string;
+    statusCode: number;
+    body: string;
+    error: string;
+    rateLimited?: boolean;
+  }> {
+    this.serverUrl = candidate.serverUrl;
+    this.portalBase = candidate.portalBase;
+
+    // 1. Standard Infomir MAG / TiviMate handshake (`prehash=0`)
+    const handshakeQueries = [
+      new URLSearchParams({
+        type: 'stb',
+        action: 'handshake',
+        token: '',
+        prehash: '0',
+        JsHttpRequest: '1-xml',
+      }),
+      // 2. Fallback without `prehash` for strict legacy/custom Stalker builds
+      new URLSearchParams({
+        type: 'stb',
+        action: 'handshake',
+        token: '',
+        JsHttpRequest: '1-xml',
+      }),
+    ];
+
+    let lastStatus = 0;
+    let lastBody = '';
+    let lastErr = '';
+
+    for (let i = 0; i < handshakeQueries.length; i++) {
+      const url = `${this.serverUrl}?${handshakeQueries[i].toString()}`;
+      const res = await httpFetchBuffer(url, {
+        headers: this.buildHeaders(false),
+        timeoutMs: 14_000,
+      });
+
+      lastStatus = res.statusCode;
+      lastBody = res.body;
+      lastErr = res.error || '';
+
+      if (res.statusCode === 429) {
+        return {
+          success: false,
+          token: '',
+          statusCode: 429,
+          body: res.body,
+          error: 'Rate limited by portal (HTTP 429). Please wait a moment and try again.',
+          rateLimited: true,
+        };
+      }
+
+      if (res.statusCode === 200 && res.body) {
+        const parsed = this.parseJsonLoose(res.body);
+        const token = parsed?.js?.token || parsed?.token || '';
+        if (token) {
+          this.syncEndpointFromRedirect(res.finalUrl);
+          this.token = String(token).trim();
+          this.random = parsed?.js?.random
+            ? String(parsed.js.random).trim()
+            : parsed?.random
+              ? String(parsed.random).trim()
+              : '';
+          return {
+            success: true,
+            token: this.token,
+            random: this.random,
+            statusCode: 200,
+            body: res.body,
+            error: '',
+          };
+        }
+      }
+
+      // Only try the second query variant if the endpoint actually answered HTTP 200 without a token
+      if (res.statusCode !== 200) {
+        break;
+      }
+    }
+
+    return {
+      success: false,
+      token: '',
+      statusCode: lastStatus,
+      body: lastBody,
+      error: lastErr,
+    };
+  }
+
+  private async discoverRedirectedCandidates(): Promise<
+    Array<{ serverUrl: string; portalBase: string }>
+  > {
+    if (!this.rawPortalUrl) return [];
+    const res = await httpFetchBuffer(this.rawPortalUrl, {
+      headers: this.buildHeaders(false),
+      timeoutMs: 10_000,
+    });
+
+    const discoveredUrls = new Set<string>();
+    if (res.finalUrl && res.finalUrl !== this.rawPortalUrl) {
+      discoveredUrls.add(res.finalUrl);
+    }
+
+    // Detect HTML meta-refresh or JS location redirects used by Stalker entry domains
+    if (res.body) {
+      const metaMatch = res.body.match(
+        /http-equiv=["']?refresh["']?[^>]*content=["'][^"']*url=([^"'\s>]+)/i
+      );
+      if (metaMatch?.[1]) {
+        try {
+          discoveredUrls.add(new URL(metaMatch[1], res.finalUrl || this.rawPortalUrl).toString());
+        } catch {
+          // ignore invalid URL
+        }
+      }
+      const jsLocMatch = res.body.match(
+        /(?:window\.)?location(?:\.href)?\s*=\s*["'](https?:\/\/[^"']+)["']/i
+      );
+      if (jsLocMatch?.[1]) {
+        discoveredUrls.add(jsLocMatch[1]);
+      }
+    }
+
+    const existingServers = new Set(this.candidateEndpoints.map((c) => c.serverUrl));
+    const extra: Array<{ serverUrl: string; portalBase: string }> = [];
+    for (const disc of discoveredUrls) {
+      for (const cand of this.buildCandidates(disc)) {
+        if (!existingServers.has(cand.serverUrl)) {
+          existingServers.add(cand.serverUrl);
+          extra.push(cand);
+        }
+      }
+    }
+    return extra;
   }
 
   public async handshake(): Promise<{
@@ -134,51 +334,63 @@ export class StalkerClient {
     let lastErr = '';
 
     // Put current serverUrl first, followed by other candidates
+    const seen = new Set<string>();
     const ordered = [
       { serverUrl: this.serverUrl, portalBase: this.portalBase },
-      ...this.candidateEndpoints.filter((c) => c.serverUrl !== this.serverUrl),
-    ];
+      ...this.candidateEndpoints,
+    ].filter((c) => {
+      if (seen.has(c.serverUrl)) return false;
+      seen.add(c.serverUrl);
+      return true;
+    });
 
     for (const candidate of ordered) {
-      this.serverUrl = candidate.serverUrl;
-      this.portalBase = candidate.portalBase;
+      const attempt = await this.tryHandshakeOnCandidate(candidate);
+      lastStatus = attempt.statusCode;
+      lastBody = attempt.body;
+      lastErr = attempt.error;
 
-      const qs = new URLSearchParams({
-        type: 'stb',
-        action: 'handshake',
-        prehash: this.mac,
-        token: '',
-        JsHttpRequest: '1-xml',
-      });
-      const url = `${this.serverUrl}?${qs.toString()}`;
-      const res = await httpFetchBuffer(url, {
-        headers: this.buildHeaders(false),
-        timeoutMs: 15_000,
-      });
-
-      lastStatus = res.statusCode;
-      lastBody = res.body;
-      lastErr = res.error || '';
-
-      if (res.statusCode === 429) {
+      if (attempt.rateLimited) {
         return {
           success: false,
           token: '',
-          error: 'Rate limited by portal (HTTP 429). Please wait a moment and try again.',
+          error: attempt.error,
         };
       }
+      if (attempt.success) {
+        return {
+          success: true,
+          token: attempt.token,
+          random: attempt.random || '',
+        };
+      }
+    }
 
-      if (res.statusCode === 200 && res.body) {
-        const parsed = this.parseJsonLoose(res.body);
-        const token = parsed?.js?.token || parsed?.token || '';
-        if (token) {
-          this.token = String(token);
-          return {
-            success: true,
-            token: this.token,
-            random: parsed?.js?.random ? String(parsed.js.random) : '',
-          };
-        }
+    // Fallback: probe raw `/c/` portal URL for HTTP/HTML domain redirect and retry discovered endpoints
+    const redirectedCandidates = await this.discoverRedirectedCandidates();
+    for (const candidate of redirectedCandidates) {
+      const attempt = await this.tryHandshakeOnCandidate(candidate);
+      lastStatus = attempt.statusCode;
+      lastBody = attempt.body;
+      lastErr = attempt.error;
+
+      if (attempt.rateLimited) {
+        return {
+          success: false,
+          token: '',
+          error: attempt.error,
+        };
+      }
+      if (attempt.success) {
+        this.candidateEndpoints.unshift({
+          serverUrl: this.serverUrl,
+          portalBase: this.portalBase,
+        });
+        return {
+          success: true,
+          token: attempt.token,
+          random: attempt.random || '',
+        };
       }
     }
 
@@ -187,6 +399,28 @@ export class StalkerClient {
         success: false,
         token: '',
         error: `Connection error: ${lastErr}`,
+      };
+    }
+
+    const lowerBody = (lastBody || '').toLowerCase();
+    if (
+      lastStatus === 403 &&
+      (lowerBody.includes('cloudflare') || lowerBody.includes('cf-ray') || lowerBody.includes('access denied'))
+    ) {
+      return {
+        success: false,
+        token: '',
+        error: 'Portal firewall / Cloudflare blocked server request (HTTP 403). Check portal URL or region lock.',
+        raw: lastBody.slice(0, 300),
+      };
+    }
+
+    if (lowerBody.includes('banned') || lowerBody.includes('your stb is blocked')) {
+      return {
+        success: false,
+        token: '',
+        error: 'Portal rejected MAC during handshake (MAC blocked or banned by provider).',
+        raw: lastBody.slice(0, 300),
       };
     }
 
@@ -200,31 +434,124 @@ export class StalkerClient {
     };
   }
 
-  public async getProfile(): Promise<PortalProfile | null> {
-    if (!this.token) return null;
+  private buildMagVerString(model: string): string {
+    const modelNum = model.replace(/[^0-9]/g, '') || '250';
+    return (
+      `ImageDescription: 0.2.18-r23-${modelNum}; ` +
+      `ImageDate: Wed Aug 29 10:49:53 EEST 2018; ` +
+      `PORTAL version: 5.6.1; ` +
+      `API Version: JS API version: 343; STB API version: 146; Player Engine version: 0x58c`
+    );
+  }
 
+  private extractProfileErrorMessage(js: any, rawBody: string): string {
+    if (js && typeof js === 'object' && !Array.isArray(js)) {
+      const blockMsg = String(js.block_msg || '').trim();
+      if (blockMsg && !js.id) {
+        return blockMsg.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+      }
+      const msg = String(js.msg || js.text_msg || '').trim();
+      if (msg && !js.id && !js.fname && !js.login) {
+        return msg.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+      }
+    }
+    const trimmed = (rawBody || '').trim();
+    if (trimmed && !trimmed.startsWith('{') && trimmed.length < 180) {
+      return trimmed.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim();
+    }
+    return '';
+  }
+
+  private isValidProfileObject(js: any): js is Record<string, any> {
+    if (!js || typeof js !== 'object' || Array.isArray(js)) {
+      return false;
+    }
+
+    // Explicit device-lock / authentication error returned instead of user profile
+    const errText = String(js.block_msg || js.msg || '').toLowerCase();
+    if (
+      !js.id &&
+      (errText.includes('device conflict') ||
+        errText.includes('authentication') ||
+        errText.includes('auth') ||
+        errText.includes('not valid') ||
+        errText.includes('wrong') ||
+        errText.includes('invalid'))
+    ) {
+      return false;
+    }
+
+    // Valid Ministra / Stalker / XUI.one profiles contain at least one subscriber field
+    return (
+      js.id !== undefined ||
+      js.fname !== undefined ||
+      js.name !== undefined ||
+      js.login !== undefined ||
+      js.mac !== undefined ||
+      js.tariff_plan !== undefined ||
+      js.tariff_plan_name !== undefined ||
+      js.expire_billing_date !== undefined ||
+      js.end_date !== undefined ||
+      js.parent_password !== undefined ||
+      js.storages !== undefined
+    );
+  }
+
+  private async requestProfileOnce(
+    signatureValue: string,
+    authSecondStep: '0' | '1',
+    minimalQuery = false
+  ): Promise<{ js: any; rawBody: string; statusCode: number }> {
     const di = this.deviceInfo;
+    const randomToken = this.random || crypto.randomBytes(16).toString('hex');
     const metrics = JSON.stringify({
       mac: di.mac,
-      sn: di.sn,
+      sn: di.snCut,
       model: di.model,
       type: 'STB',
-      random: crypto.randomBytes(8).toString('hex'),
+      uid: di.deviceId2 || di.deviceId,
+      random: randomToken,
     });
 
-    const qs = new URLSearchParams({
-      type: 'stb',
-      action: 'get_profile',
-      hd: '1',
-      sn: di.snCut,
-      stb_type: di.model,
-      device_id: di.deviceId,
-      device_id2: di.deviceId2,
-      signature: di.signature,
-      timestamp: String(Math.floor(Date.now() / 1000)),
-      metrics,
-      JsHttpRequest: '1-xml',
-    });
+    const qs = minimalQuery
+      ? new URLSearchParams({
+          type: 'stb',
+          action: 'get_profile',
+          hd: '1',
+          sn: di.snCut,
+          stb_type: di.model,
+          device_id: di.deviceId,
+          device_id2: di.deviceId2,
+          signature: signatureValue,
+          auth_second_step: authSecondStep,
+          not_valid_token: '0',
+          metrics,
+          JsHttpRequest: '1-xml',
+        })
+      : new URLSearchParams({
+          type: 'stb',
+          action: 'get_profile',
+          hd: '1',
+          ver: this.buildMagVerString(di.model),
+          num_banks: '2',
+          sn: di.snCut,
+          stb_type: di.model,
+          client_type: 'STB',
+          image_version: '218',
+          video_out: 'hdmi',
+          device_id: di.deviceId,
+          device_id2: di.deviceId2,
+          signature: signatureValue,
+          auth_second_step: authSecondStep,
+          hw_version: '1.7-BD-00',
+          not_valid_token: '0',
+          hw_version_2: sha1Lower(di.mac),
+          timestamp: String(Math.floor(Date.now() / 1000)),
+          api_signature: '263',
+          metrics,
+          prehash: '0',
+          JsHttpRequest: '1-xml',
+        });
 
     const res = await httpFetchBuffer(`${this.serverUrl}?${qs.toString()}`, {
       headers: this.buildHeaders(true),
@@ -232,8 +559,80 @@ export class StalkerClient {
     });
 
     const parsed = this.parseJsonLoose(res.body);
-    const js = parsed?.js ?? parsed;
-    if (!js || typeof js !== 'object') return null;
+    const js = parsed?.js !== undefined ? parsed.js : parsed;
+    return { js, rawBody: res.body, statusCode: res.statusCode };
+  }
+
+  public async getProfile(allowRehandshake = true): Promise<PortalProfile | null> {
+    if (!this.token) return null;
+    this.lastProfileError = '';
+
+    const di = this.deviceInfo;
+
+    // Signature negotiation order:
+    // - If user explicitly entered a Signature -> try [explicitSig, '']
+    // - If user provided MAC + SN / Device ID 1 / Device ID 2 without Signature (standard TiviMate /
+    //   OTT Navigator / Stream4K setup) -> try '' (TiviMate default) first, then SHA256(snCut + mac) (StbEmu)!
+    // - Otherwise -> try SHA256(snCut + mac) first, then ''!
+    const sigCandidates: Array<{ sig: string; minimal: boolean }> = this.hasExplicitSignature
+      ? [
+          { sig: di.signature, minimal: false },
+          { sig: '', minimal: false },
+          { sig: di.signature, minimal: true },
+        ]
+      : this.hasExplicitDeviceOverrides
+        ? [
+            { sig: '', minimal: false },
+            { sig: di.signature, minimal: false },
+            { sig: '', minimal: true },
+          ]
+        : [
+            { sig: di.signature, minimal: false },
+            { sig: '', minimal: false },
+            { sig: '', minimal: true },
+          ];
+
+    let validJs: Record<string, any> | null = null;
+
+    for (let idx = 0; idx < sigCandidates.length; idx++) {
+      if (idx > 0) {
+        if (!allowRehandshake) break;
+        // Ministra invalidates `handshake` random/token after a rejected `get_profile`,
+        // so refresh handshake before trying the next signature variant!
+        const hs = await this.handshake();
+        if (!hs.success) break;
+      }
+
+      const candidate = sigCandidates[idx];
+      let attempt = await this.requestProfileOnce(candidate.sig, '0', candidate.minimal);
+
+      // Handle Ministra 2-step authentication request (`status === 2` without profile id)
+      if (
+        attempt.js &&
+        typeof attempt.js === 'object' &&
+        !Array.isArray(attempt.js) &&
+        Number(attempt.js.status) === 2 &&
+        !attempt.js.id
+      ) {
+        attempt = await this.requestProfileOnce(candidate.sig, '1', candidate.minimal);
+      }
+
+      if (this.isValidProfileObject(attempt.js)) {
+        validJs = attempt.js;
+        break;
+      }
+
+      const extractedErr = this.extractProfileErrorMessage(attempt.js, attempt.rawBody);
+      if (extractedErr) {
+        this.lastProfileError = extractedErr;
+      }
+    }
+
+    if (!validJs) {
+      return null;
+    }
+
+    const js = validJs;
 
     // Optional secondary account_info fetch for portals storing expiry in get_main_info
     let expiry: string | null =
@@ -253,11 +652,11 @@ export class StalkerClient {
       });
       const accRes = await httpFetchBuffer(`${this.serverUrl}?${accQs.toString()}`, {
         headers: this.buildHeaders(true),
-        timeoutMs: 8_000,
+        timeoutMs: 7_000,
       });
       const accParsed = this.parseJsonLoose(accRes.body);
       const accJs = accParsed?.js;
-      if (accJs && typeof accJs === 'object') {
+      if (accJs && typeof accJs === 'object' && !Array.isArray(accJs)) {
         expiry = accJs.phone || accJs.end_date || expiry;
         if (!tariff && typeof accJs.tariff_plan === 'string') {
           tariff = accJs.tariff_plan;
@@ -270,13 +669,16 @@ export class StalkerClient {
         ? String(js.parent_password).trim()
         : '';
 
+    const isBlocked =
+      Boolean(js.block_msg) || String(js.status || '').toLowerCase() === 'blocked';
+
     return {
       id: String(js.id ?? ''),
       login: String(js.login ?? ''),
       name: String(js.name || js.fname || ''),
       expiry: expiry ? String(expiry) : null,
       tariff: String(tariff || ''),
-      status: js.status !== undefined ? (Number(js.status) === 0 ? 'Blocked' : 'Active') : 'Active',
+      status: isBlocked ? 'Blocked' : 'Active',
       maxConnections: js.storages ? String(Object.keys(js.storages).length) : undefined,
       password: String(parentPassword || js.password || ''),
       parentPassword,
@@ -288,8 +690,8 @@ export class StalkerClient {
     if (this.tokenVerified) return true;
 
     if (this.token) {
-      const profile = await this.getProfile();
-      if (profile && profile.id) {
+      const profile = await this.getProfile(false);
+      if (profile) {
         this.tokenVerified = true;
         return true;
       }
@@ -299,12 +701,7 @@ export class StalkerClient {
     const hs = await this.handshake();
     if (!hs.success) return false;
 
-    const profile = await this.getProfile();
-    if (profile && (profile.id || profile.login || profile.name)) {
-      this.tokenVerified = true;
-      return true;
-    }
-    // Some minimalist Stalker emulators return {} for get_profile but valid token
+    const profile = await this.getProfile(true);
     if (profile) {
       this.tokenVerified = true;
       return true;
@@ -325,6 +722,13 @@ export class StalkerClient {
     raw?: string;
   }> {
     this.tokenVerified = false;
+    if (!this.mac) {
+      return {
+        success: false,
+        error: 'Valid MAC address is required (e.g. 00:1A:79:00:09:D9).',
+      };
+    }
+
     const hs = await this.handshake();
     if (!hs.success) {
       return {
@@ -334,20 +738,23 @@ export class StalkerClient {
       };
     }
 
-    const profile = await this.getProfile();
+    const profile = await this.getProfile(true);
     if (!profile) {
+      const detail = this.lastProfileError
+        ? ` (${this.lastProfileError})`
+        : ' (MAC/SN/Device ID may be unauthorized, locked to another signature, or expired)';
       return {
         success: false,
-        error: 'Handshake succeeded, but profile verification failed (MAC may be unauthorized or blocked).',
-        token: hs.token,
+        error: `Handshake succeeded, but profile verification failed${detail}.`,
+        token: this.token,
       };
     }
 
     this.tokenVerified = true;
     return {
       success: true,
-      token: hs.token,
-      random: hs.random || '',
+      token: this.token,
+      random: this.random || '',
       device: this.deviceInfo,
       server_url: this.serverUrl,
       portal_base: this.portalBase,
@@ -465,36 +872,42 @@ export class StalkerClient {
   public async getChannels(): Promise<ChannelItem[]> {
     if (!(await this.ensureToken())) return [];
 
+    const syncStartedAt = Date.now();
     const genreDetails = await this.getGenreDetails(false);
 
-    const res = await httpFetchBuffer(
-      `${this.serverUrl}?type=itv&action=get_all_channels&include_censored=1&JsHttpRequest=1-xml`,
-      {
-        headers: this.buildHeaders(true),
-        timeoutMs: 90_000,
-      }
-    );
-
-    const parsed = this.parseJsonLoose(res.body);
-    let raw: any[] = [];
-
-    if (Array.isArray(parsed?.js?.data)) {
-      raw = parsed.js.data;
-    } else if (Array.isArray(parsed?.data)) {
-      raw = parsed.data;
-    } else if (Array.isArray(parsed?.js)) {
-      raw = parsed.js;
-    } else if (parsed?.js && typeof parsed.js === 'object') {
-      for (const val of Object.values(parsed.js)) {
-        if (Array.isArray(val) && val.length > 0 && typeof val[0] === 'object') {
-          raw = val;
-          break;
+    const extractChannelArray = (parsed: Record<string, any> | null): any[] => {
+      if (!parsed) return [];
+      if (Array.isArray(parsed?.js?.data)) return parsed.js.data;
+      if (Array.isArray(parsed?.data)) return parsed.data;
+      if (Array.isArray(parsed?.js)) return parsed.js;
+      if (parsed?.js && typeof parsed.js === 'object') {
+        for (const val of Object.values(parsed.js)) {
+          if (Array.isArray(val) && val.length > 0 && typeof val[0] === 'object') {
+            return val;
+          }
         }
       }
+      return [];
+    };
+
+    // Standard Infomir MAG / TiviMate get_all_channels query (avoids non-standard params rejected by strict WAFs)
+    const allChQueries = [
+      '?type=itv&action=get_all_channels&JsHttpRequest=1-xml',
+      '?type=itv&action=get_all_channels&force_ch_link_check=0&JsHttpRequest=1-xml',
+    ];
+
+    let raw: any[] = [];
+    for (const q of allChQueries) {
+      const res = await httpFetchBuffer(`${this.serverUrl}${q}`, {
+        headers: this.buildHeaders(true),
+        timeoutMs: 45_000,
+      });
+      raw = extractChannelArray(this.parseJsonLoose(res.body));
+      if (raw.length > 0) break;
     }
 
     if (raw.length === 0) {
-      raw = await this.fetchChannelsPaginated('*', 350);
+      raw = await this.fetchChannelsPaginated('*', 200);
     }
 
     const channels: ChannelItem[] = [];
@@ -513,11 +926,13 @@ export class StalkerClient {
     }
 
     // Stalker/Ministra/XtreamUI get_all_channels & genre=* explicitly omit censored=1 genres!
-    // Fetch each censored/adult genre directly via get_ordered_list&genre=<gid> so unlocking Adult Filter shows them!
+    // Bound initial-connect backfill time so 30k+ channel portals never hit cloud gateway timeouts
+    // (full backfill also runs on-demand via syncMissingAdultChannels when Adult Filter is unlocked).
     const censoredGenres = Object.entries(genreDetails).filter(([, info]) => info.censored);
     for (const [gid] of censoredGenres) {
+      if (Date.now() - syncStartedAt > 20_000) break;
       if ((countPerGenre.get(gid) || 0) === 0) {
-        const adultRaw = await this.fetchChannelsPaginated(gid, 120);
+        const adultRaw = await this.fetchChannelsPaginated(gid, 25);
         for (let j = 0; j < adultRaw.length; j++) {
           const normalized = this.normalizeRawChannel(
             { ...adultRaw[j], censored: 1 },
@@ -666,44 +1081,86 @@ export class StalkerClient {
     const cmd = rawCmd.trim();
     if (!cmd) return '';
 
-    // Check if cmd is ALREADY a real external HTTP(S) stream URL without Stalker placeholders
     const strippedCheck = cmd.replace(/^(ffmpeg|ffrt\d*|solution)\s+/i, '').trim();
-    const isDirectExternal =
-      /^https?:\/\//i.test(strippedCheck) &&
-      !/^https?:\/\/(localhost|127\.0\.0\.1)\b/i.test(strippedCheck) &&
-      !/^(ffrt|ffmpeg|solution)\b/i.test(cmd);
+    let samePortalHost = false;
+    try {
+      if (/^https?:\/\//i.test(strippedCheck) && this.serverUrl) {
+        samePortalHost =
+          new URL(strippedCheck).hostname.toLowerCase() ===
+          new URL(this.serverUrl).hostname.toLowerCase();
+      }
+    } catch {
+      samePortalHost = false;
+    }
 
-    if (isDirectExternal) {
+    // Stream4K / XUI.one / XtreamUI often return `http://host/play/live.php?mac=...&stream=...`
+    // WITHOUT `ffrt` prefix and WITHOUT `&play_token=...` — `create_link` MUST be called to sign it!
+    const needsCreateLink =
+      /^(ffrt|ffmpeg|solution)\b/i.test(cmd) ||
+      /^https?:\/\/(localhost|127\.0\.0\.1)\b/i.test(strippedCheck) ||
+      /\/play\/(live|movie|b2b)\.php/i.test(strippedCheck) ||
+      /\/ch\/\d+/i.test(strippedCheck) ||
+      samePortalHost ||
+      !/^https?:\/\//i.test(strippedCheck);
+
+    if (!needsCreateLink) {
       const m = strippedCheck.match(/(https?:\/\/[^\s"']+)/i);
       return m ? m[1] : strippedCheck;
     }
 
-    // Call Stalker create_link API with the original cmd
-    const qs = new URLSearchParams({
-      type: 'itv',
-      action: 'create_link',
-      cmd,
-      forced_storage: 'undefined',
-      disable_ad: '1',
-      JsHttpRequest: '1-xml',
-    });
+    if (!this.token) {
+      await this.ensureToken();
+    }
 
-    const res = await httpFetchBuffer(`${this.serverUrl}?${qs.toString()}`, {
-      headers: this.buildHeaders(true),
-      timeoutMs: 15_000,
-    });
-    const parsed = this.parseJsonLoose(res.body);
-    const js = parsed?.js ?? parsed;
-    const resolvedRaw = String(js?.cmd ?? js?.url ?? '').trim();
+    const requestLinkOnce = async (): Promise<string> => {
+      const qs = new URLSearchParams({
+        type: 'itv',
+        action: 'create_link',
+        cmd,
+        series: '',
+        forced_storage: 'undefined',
+        disable_ad: '0',
+        download: '0',
+        force_ch_link_check: '0',
+        JsHttpRequest: '1-xml',
+      });
 
-    if (resolvedRaw) {
+      const res = await httpFetchBuffer(`${this.serverUrl}?${qs.toString()}`, {
+        headers: this.buildHeaders(true),
+        timeoutMs: 15_000,
+      });
+      const parsed = this.parseJsonLoose(res.body);
+      const js = parsed?.js ?? parsed;
+      const resolvedRaw = String(js?.cmd ?? js?.url ?? '').trim();
+      if (!resolvedRaw) return '';
+
       const clean = resolvedRaw.replace(/^(ffmpeg|ffrt\d*|solution)\s+/i, '').trim();
       const match = clean.match(/(https?:\/\/[^\s"']+)/i);
       if (match) return match[1];
       if (/^https?:\/\//i.test(clean)) return clean;
+      if (clean.startsWith('/') && this.serverUrl) {
+        try {
+          return new URL(clean, this.serverUrl).toString();
+        } catch {
+          return '';
+        }
+      }
+      return '';
+    };
+
+    let resolved = await requestLinkOnce();
+    if (!resolved) {
+      // Stale Stalker token recovery: re-handshake + get_profile once and retry create_link
+      this.token = '';
+      this.tokenVerified = false;
+      if (await this.ensureToken()) {
+        resolved = await requestLinkOnce();
+      }
     }
 
-    // Fallback: if cmd contained a non-localhost HTTP URL despite ffmpeg prefix
+    if (resolved) return resolved;
+
+    // Fallback: if cmd contained a non-localhost HTTP URL
     if (
       /^https?:\/\//i.test(strippedCheck) &&
       !/^https?:\/\/(localhost|127\.0\.0\.1)\b/i.test(strippedCheck)
@@ -728,6 +1185,10 @@ export class StalkerClient {
 
   public getToken(): string {
     return this.token;
+  }
+
+  public getRandom(): string {
+    return this.random;
   }
 
   public getServerUrl(): string {

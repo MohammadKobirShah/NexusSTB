@@ -4,6 +4,10 @@ export function md5Upper(input: string): string {
   return crypto.createHash('md5').update(input).digest('hex').toUpperCase();
 }
 
+export function sha1Lower(input: string): string {
+  return crypto.createHash('sha1').update(input).digest('hex').toLowerCase();
+}
+
 export function sha256Upper(input: string): string {
   return crypto.createHash('sha256').update(input).digest('hex').toUpperCase();
 }
@@ -87,23 +91,89 @@ export interface DeviceExtras {
   signature?: string;
 }
 
+export function sanitizeStalkerPortalUrl(raw: string): string {
+  let clean = String(raw || '').trim();
+  if (!clean) return '';
+
+  // Unwrap Markdown link syntax [label](url) -> url
+  const mdMatch = clean.match(/^\[[^\]]*\]\((https?:\/\/[^)\s]+)\)$/i);
+  if (mdMatch) {
+    clean = mdMatch[1].trim();
+  } else {
+    const embeddedMd = clean.match(/\]\((https?:\/\/[^)\s]+)\)/i);
+    if (embeddedMd) {
+      clean = embeddedMd[1].trim();
+    } else {
+      const httpMatch = clean.match(/(https?:\/\/[^\s<>"')\]`]+)/i);
+      if (httpMatch) {
+        clean = httpMatch[1].trim();
+      }
+    }
+  }
+
+  // Strip common pasted prefixes like "Portal URL:" or "URL-"
+  clean = clean
+    .replace(/^(?:portal\s*url|server\s*url|portal|server|url)\s*[:=-]\s*/i, '')
+    .replace(/^[<"'`\s]+|[>"'`\s]+$/g, '')
+    .trim();
+
+  if (clean && !/^https?:\/\//i.test(clean)) {
+    clean = `http://${clean}`;
+  }
+  return clean;
+}
+
+export function sanitizeMacAddress(raw: string): string {
+  let clean = String(raw || '').trim();
+  if (!clean) return '';
+
+  // Extract explicit colon/dash-separated MAC if embedded in pasted text (e.g. "MAC- 00:1A:79:00:09:D9")
+  const sepMatch = clean.match(/([0-9A-Fa-f]{2}(?:[:-][0-9A-Fa-f]{2}){5})/);
+  if (sepMatch) {
+    return sepMatch[1].replace(/-/g, ':').toUpperCase();
+  }
+
+  clean = clean.replace(/^(?:mac\s*address|mac)\s*[:=-]\s*/i, '').trim();
+  const hexOnly = clean.replace(/[^0-9A-Fa-f]/g, '');
+  if (hexOnly.length === 12) {
+    return (hexOnly.match(/.{2}/g) || []).join(':').toUpperCase();
+  }
+  return clean.toUpperCase();
+}
+
+export function sanitizeDeviceField(raw: string | undefined): string {
+  if (!raw) return '';
+  return String(raw)
+    .trim()
+    .replace(
+      /^(?:serial\s*number|serial|sn_cut|sn|device\s*id\s*[12]?|device_id2?|dev\s*id\s*[12]?|signature|sig)\s*[:=-]\s*/i,
+      ''
+    )
+    .replace(/^[:=\-\s"'`]+|[\s"'`]+$/g, '')
+    .trim();
+}
+
 export function computeStalkerDeviceInfo(
   rawMac: string,
   model = 'MAG250',
   extras: DeviceExtras = {}
 ): ComputedDeviceInfo {
-  const mac = rawMac.trim().toUpperCase();
+  const mac = sanitizeMacAddress(rawMac);
   const sn = md5Upper(mac);
-  const snCut = extras.sn_cut?.trim()
-    ? extras.sn_cut.trim()
-    : extras.sn?.trim()
-      ? extras.sn.trim().slice(0, 13)
+  const cleanSnCut = sanitizeDeviceField(extras.sn_cut);
+  const cleanSn = sanitizeDeviceField(extras.sn);
+  const cleanDev1 = sanitizeDeviceField(extras.device_id);
+  const cleanDev2 = sanitizeDeviceField(extras.device_id2);
+  const cleanSig = sanitizeDeviceField(extras.signature);
+
+  const snCut = cleanSnCut
+    ? cleanSnCut.toUpperCase()
+    : cleanSn
+      ? cleanSn.slice(0, 13).toUpperCase()
       : sn.slice(0, 13);
-  const deviceId = extras.device_id?.trim() ? extras.device_id.trim() : sha256Upper(mac);
-  const deviceId2 = extras.device_id2?.trim() ? extras.device_id2.trim() : deviceId;
-  const signature = extras.signature?.trim()
-    ? extras.signature.trim()
-    : sha256Upper(snCut + mac);
+  const deviceId = cleanDev1 ? cleanDev1.toUpperCase() : sha256Upper(mac);
+  const deviceId2 = cleanDev2 ? cleanDev2.toUpperCase() : deviceId;
+  const signature = cleanSig ? cleanSig.toUpperCase() : sha256Upper(snCut + mac);
 
   return {
     mac,
@@ -112,6 +182,6 @@ export function computeStalkerDeviceInfo(
     deviceId,
     deviceId2,
     signature,
-    model: model || 'MAG250',
+    model: (model || 'MAG250').trim().toUpperCase(),
   };
 }
