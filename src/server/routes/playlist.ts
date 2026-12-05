@@ -1,12 +1,14 @@
 import express, { Router, type Request, type Response } from 'express';
 import { URL } from 'node:url';
 import { getPublicBaseUrl, MAG_USER_AGENT } from '../config.js';
+import { extractViewerPublicIp } from '../clientIpHelper.js';
 import {
   SESSION_COOKIE_NAME,
   getPortalById,
   loadChannelsForPortal,
   loadUserAccount,
   resolveEffectiveProxyUrl,
+  resolveEffectiveViewerIp,
   updatePortalToken,
   validateSession,
   type ChannelItem,
@@ -53,7 +55,8 @@ const logoCache = new Map<
 
 async function resolveChannelStreamUrl(
   portal: PortalConfig,
-  channelId: string
+  channelId: string,
+  req?: Request
 ): Promise<{
   url: string;
   channel?: ChannelItem;
@@ -70,7 +73,9 @@ async function resolveChannelStreamUrl(
     return { url: '', error: 'Channel not found.' };
   }
 
-  const cacheKey = `${portal.id}:${channelId}`;
+  const effectivePortalProxy = resolveEffectiveProxyUrl(portal, 'portal');
+  const viewerIp = resolveEffectiveViewerIp(req, effectivePortalProxy);
+  const cacheKey = `${portal.id}:${channelId}:${viewerIp || 'server'}`;
   const cached = resolvedLinkCache.get(cacheKey);
   if (cached && cached.expiresAt > Date.now()) {
     return {
@@ -97,8 +102,9 @@ async function resolveChannelStreamUrl(
     portal.server_url,
     portal.portal_base,
     portal.random,
-    resolveEffectiveProxyUrl(portal, 'portal'),
-    portal.uaProfile || 'mag'
+    effectivePortalProxy,
+    portal.uaProfile || 'mag',
+    viewerIp
   );
 
   let rawStreamUrl = await client.createLink(channel.cmd);
@@ -195,7 +201,7 @@ export async function handlePlaylistAndProxy(req: Request, res: Response): Promi
       res.status(400).send('Invalid encrypted key token');
       return;
     }
-    await proxyKeyResource(desc.url, res, desc.headers, desc.proxyUrl);
+    await proxyKeyResource(desc.url, res, desc.headers, desc.proxyUrl, req);
     return;
   }
 
@@ -275,16 +281,18 @@ export async function handlePlaylistAndProxy(req: Request, res: Response): Promi
       }
     }
 
-    const resolved = await resolveChannelStreamUrl(portal, channelId);
+    const resolved = await resolveChannelStreamUrl(portal, channelId, req);
     if (!resolved.url) {
       res.status(502).send(resolved.error || 'Could not resolve stream URL');
       return;
     }
 
     const forceProxy = req.query.force_proxy === '1';
+    const forceDirect = req.query.direct === '1' && !forceProxy;
     const effectiveStreamProxy = resolveEffectiveProxyUrl(portal, 'stream');
     const proxyEnabled =
-      forceProxy || user.stream_proxy === 'active' || Boolean(effectiveStreamProxy);
+      !forceDirect &&
+      (forceProxy || user.stream_proxy === 'active' || Boolean(effectiveStreamProxy));
 
     if (proxyEnabled) {
       const kind = inferStreamKind(
@@ -388,7 +396,8 @@ export async function handlePlaylistAndProxy(req: Request, res: Response): Promi
   res.setHeader('Pragma', 'no-cache');
   res.setHeader('Access-Control-Allow-Origin', '*');
 
-  const proxyOn = user.stream_proxy === 'active';
+  const directMode = req.query.direct === '1';
+  const proxyOn = !directMode && user.stream_proxy === 'active';
   const lines: string[] = [
     kodiMode ? '#EXTM3U catchup="default"' : '#EXTM3U',
     '#',
@@ -403,7 +412,7 @@ export async function handlePlaylistAndProxy(req: Request, res: Response): Promi
     `#  Portal   : ${portal.name}`,
     `#  Profile  : ${kodiMode ? 'Kodi PVR + InputStream Adaptive / FFmpegDirect' : 'Universal M3U8 (TiviMate / OTT / VLC / Kodi)'}`,
     `#  Channels : ${filteredChannels.length}`,
-    `#  Proxy    : ${proxyOn ? 'ON (XOR Encrypted + DRM/DASH Relay)' : 'OFF (302 Direct)'}`,
+    `#  Proxy    : ${directMode ? 'DIRECT USER-IP (302 Ultra-Low-Latency Redirect)' : proxyOn ? 'ON (XOR Encrypted + DRM/DASH Relay)' : 'OFF (302 Direct)'}`,
     `#  Synced   : ${store.fetched_at}`,
     `#  Generated: ${new Date().toISOString()}`,
     '#',
@@ -412,6 +421,9 @@ export async function handlePlaylistAndProxy(req: Request, res: Response): Promi
 
   for (const ch of filteredChannels) {
     const params = new URLSearchParams({ id: ch.id, portal: portal.id });
+    if (directMode) {
+      params.set('direct', '1');
+    }
     if (user.playlistTokenEnabled && user.playlistToken) {
       params.set('token', user.playlistToken);
     }
@@ -572,6 +584,7 @@ export function createPlayerApiRouter(): Router {
         headers: forwardHeaders,
         timeoutMs: 15_000,
         proxyUrl: desc.proxyUrl,
+        clientIp: resolveEffectiveViewerIp(req, desc.proxyUrl) || undefined,
       });
 
       if (upstream.statusCode === 0 || upstream.statusCode >= 500) {
@@ -624,6 +637,7 @@ export function createPlayerApiRouter(): Router {
         headers: { 'User-Agent': MAG_USER_AGENT },
         timeoutMs: 8_000,
         proxyUrl: logoProxyUrl || undefined,
+        clientIp: resolveEffectiveViewerIp(req, logoProxyUrl) || undefined,
       });
 
       const contentType = String(fetched.headers['content-type'] || 'image/png');
@@ -677,7 +691,7 @@ export function createPlayerApiRouter(): Router {
         }
       }
 
-      const resolved = await resolveChannelStreamUrl(portal, channelId);
+      const resolved = await resolveChannelStreamUrl(portal, channelId, req);
       if (!resolved.url) {
         res.status(502).json({
           success: false,
@@ -700,6 +714,11 @@ export function createPlayerApiRouter(): Router {
         Boolean(
           resolved.streamHeaders && Object.keys(resolved.streamHeaders).length > 0
         ) || Boolean(effectiveStreamProxy);
+      const useClientIpLowLatency = user?.useClientIpLowLatency !== false;
+      const preferDirectUserIp = Boolean(
+        useClientIpLowLatency && !portal.isDemo && !requiresHeaderProxy
+      );
+      const detectedClientIp = extractViewerPublicIp(req) || null;
 
       let clientDrm:
         | (ChannelDrmConfig & { proxiedLicenseUrl?: string })
@@ -733,6 +752,9 @@ export function createPlayerApiRouter(): Router {
         channelId,
         isDemo: Boolean(portal.isDemo),
         proxyEnabled,
+        useClientIpLowLatency,
+        preferDirectUserIp,
+        detectedClientIp,
         requiresHeaderProxy,
         proxyStreamUrl,
         directStreamUrl: resolved.url,

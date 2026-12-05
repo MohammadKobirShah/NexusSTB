@@ -25,6 +25,40 @@ class ApiError extends Error {
 
 let inFlightAutoRehydrate: Promise<boolean> | null = null;
 
+/**
+ * Attempts a fast direct fetch from the user's browser/ISP IP for CORS-enabled M3U URLs
+ * (e.g. BDIX local playlists, GitHub/Gist raw, Workers) before falling back to server fetch.
+ */
+async function tryBrowserDirectM3uFetch(rawUrl?: string): Promise<string | undefined> {
+  if (!rawUrl || typeof window === 'undefined') return undefined;
+  const trimmed = rawUrl.trim();
+  if (!/^https?:\/\//i.test(trimmed)) return undefined;
+  if (window.location.protocol === 'https:' && !/^https:\/\//i.test(trimmed)) {
+    return undefined;
+  }
+  const ctrl = new AbortController();
+  const timer = window.setTimeout(() => ctrl.abort(), 4_500);
+  try {
+    const res = await fetch(trimmed, {
+      method: 'GET',
+      mode: 'cors',
+      credentials: 'omit',
+      cache: 'no-store',
+      signal: ctrl.signal,
+    });
+    if (!res.ok) return undefined;
+    const text = await res.text();
+    if (text && text.includes('#EXTM3U')) {
+      return text;
+    }
+    return undefined;
+  } catch {
+    return undefined;
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
 // Instant 20s client-side stream resolve cache + deduplication so hover/focus zapping takes 0ms
 const resolvedStreamCache = new Map<
   string,
@@ -224,6 +258,7 @@ export const api = {
 
   updateSettings: (payload: {
     streamProxy?: boolean;
+    useClientIpLowLatency?: boolean;
     outboundProxy?: {
       enabled?: boolean;
       url?: string;
@@ -327,25 +362,32 @@ export const api = {
       method: 'POST',
     }),
 
-  importM3u: (payload: {
+  importM3u: async (payload: {
     name: string;
     url?: string;
     content?: string;
     proxyMode?: PortalProxyMode;
     proxyUrl?: string;
-  }) =>
-    requestJson<{
+  }) => {
+    let prefetchedContent = payload.content;
+    if (!prefetchedContent && payload.url && payload.proxyMode !== 'custom') {
+      prefetchedContent = await tryBrowserDirectM3uFetch(payload.url);
+    }
+    const res = await requestJson<{
       success: boolean;
       portalId: string;
       syncedCount: number;
       state: PortalsState;
     }>('/api/portals/import-m3u', {
       method: 'POST',
-      body: JSON.stringify(payload),
-    }).then((res) => {
-      resolvedStreamCache.clear();
-      return res;
-    }),
+      body: JSON.stringify({
+        ...payload,
+        ...(prefetchedContent ? { content: prefetchedContent } : {}),
+      }),
+    });
+    resolvedStreamCache.clear();
+    return res;
+  },
 
   activatePortal: (portalId: string) =>
     requestJson<{ success: boolean; state: PortalsState }>(
@@ -353,11 +395,18 @@ export const api = {
       { method: 'POST' }
     ),
 
-  syncPortal: (portalId: string) =>
-    requestJson<{ success: boolean; count: number; state: PortalsState }>(
+  syncPortal: async (portalId: string, m3uDirectUrl?: string) => {
+    const prefetched = m3uDirectUrl ? await tryBrowserDirectM3uFetch(m3uDirectUrl) : undefined;
+    const res = await requestJson<{ success: boolean; count: number; state: PortalsState }>(
       `/api/portals/${encodeURIComponent(portalId)}/sync`,
-      { method: 'POST' }
-    ),
+      {
+        method: 'POST',
+        body: JSON.stringify(prefetched ? { content: prefetched } : {}),
+      }
+    );
+    resolvedStreamCache.clear();
+    return res;
+  },
 
   deletePortal: (portalId: string) =>
     requestJson<{ success: boolean; state: PortalsState }>(

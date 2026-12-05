@@ -4,6 +4,7 @@ import { URL } from 'node:url';
 import { getPublicBaseUrl, MAG_USER_AGENT, PORT } from './config.js';
 import { xorDecode, xorEncode } from './crypto.js';
 import { httpFetchBuffer, openUpstreamStream } from './httpHelper.js';
+import { resolveEffectiveViewerIp } from './storage.js';
 
 export interface ProxyTargetDescriptor {
   url: string;
@@ -457,12 +458,14 @@ export async function proxyBinarySegment(
       forwardHeaders.Range = req.headers.range;
     }
 
+    const viewerIp = resolveEffectiveViewerIp(req, proxyUrl);
     const upstream = await openUpstreamStream(
       targetUrl,
       getStreamHeaders(forwardHeaders),
       12_000,
       5,
-      proxyUrl
+      proxyUrl,
+      viewerIp
     );
 
     // Tear down upstream socket ONLY if client disconnects before response finishes
@@ -527,17 +530,20 @@ export async function proxyKeyResource(
   targetUrl: string,
   res: Response,
   customHeaders?: Record<string, string>,
-  proxyUrl?: string
+  proxyUrl?: string,
+  req?: Request
 ): Promise<void> {
   if (!isSafeStreamTarget(targetUrl)) {
     res.status(400).send('Blocked or invalid key URL');
     return;
   }
 
+  const viewerIp = resolveEffectiveViewerIp(req, proxyUrl);
   const fetched = await httpFetchBuffer(targetUrl, {
     headers: getStreamHeaders(customHeaders),
     timeoutMs: 12_000,
     proxyUrl,
+    clientIp: viewerIp || undefined,
   });
 
   if (fetched.statusCode !== 200 || fetched.buffer.length === 0) {
@@ -565,10 +571,12 @@ export async function proxyDashManifest(
     return;
   }
 
+  const viewerIp = resolveEffectiveViewerIp(req, proxyUrl);
   const fetched = await httpFetchBuffer(targetUrl, {
     headers: getStreamHeaders(customHeaders),
     timeoutMs: 8_000,
     proxyUrl,
+    clientIp: viewerIp || undefined,
   });
 
   if (fetched.statusCode !== 200 || fetched.buffer.length === 0) {
@@ -611,10 +619,12 @@ export async function proxySubManifest(
     return;
   }
 
+  const viewerIp = resolveEffectiveViewerIp(req, proxyUrl);
   const fetched = await httpFetchBuffer(targetUrl, {
     headers: getStreamHeaders(customHeaders),
     timeoutMs: 10_000,
     proxyUrl,
+    clientIp: viewerIp || undefined,
   });
 
   if (fetched.statusCode !== 200 || fetched.buffer.length === 0) {
@@ -679,12 +689,14 @@ export async function smartProxyLiveStream(
   }
 
   try {
+    const viewerIp = resolveEffectiveViewerIp(req, proxyUrl);
     const upstream = await openUpstreamStream(
       targetUrl,
       getStreamHeaders(customHeaders),
       12_000,
       5,
-      proxyUrl
+      proxyUrl,
+      viewerIp
     );
 
     // Tear down upstream socket ONLY when client disconnects before response completes

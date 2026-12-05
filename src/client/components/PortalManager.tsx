@@ -457,7 +457,15 @@ export const PortalManager: React.FC<PortalManagerProps> = ({
   const handleResync = async (portalId: string) => {
     setSyncingId(portalId);
     try {
-      const res = await api.syncPortal(portalId);
+      const targetPortal = portalsState.portals.find((x) => x.id === portalId);
+      const m3uDirectUrl =
+        user?.useClientIpLowLatency !== false &&
+        targetPortal?.type === 'm3u' &&
+        targetPortal?.proxyMode !== 'custom' &&
+        targetPortal?.url.startsWith('http')
+          ? targetPortal.url
+          : undefined;
+      const res = await api.syncPortal(portalId, m3uDirectUrl);
       onStateUpdated(res.state, false);
       showToast('success', `${res.count.toLocaleString()} channels synced!`);
     } catch (err) {

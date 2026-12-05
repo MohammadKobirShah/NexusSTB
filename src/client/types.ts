@@ -163,6 +163,8 @@ export interface EpgEntry {
 export interface UserState {
   username: string;
   streamProxy: boolean;
+  useClientIpLowLatency?: boolean;
+  detectedClientIp?: string | null;
   outboundProxy?: OutboundProxyState;
   xorKeyPreview: string;
   playlistTokenEnabled: boolean;
@@ -191,6 +193,9 @@ export interface ResolvedStreamInfo {
   channelId: string;
   isDemo: boolean;
   proxyEnabled: boolean;
+  useClientIpLowLatency?: boolean;
+  preferDirectUserIp?: boolean;
+  detectedClientIp?: string | null;
   requiresHeaderProxy?: boolean;
   proxyStreamUrl: string;
   directStreamUrl: string;

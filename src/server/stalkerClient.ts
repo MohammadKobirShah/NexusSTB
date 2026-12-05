@@ -65,6 +65,7 @@ export class StalkerClient {
   private token: string;
   private random: string;
   private proxyUrl: string;
+  private clientIp: string;
   private uaProfile: StalkerUaProfile;
   private usePostRequests = false;
   private tokenVerified = false;
@@ -80,7 +81,8 @@ export class StalkerClient {
     knownPortalBase = '',
     existingRandom = '',
     proxyUrl = '',
-    uaProfile: StalkerUaProfile = 'mag'
+    uaProfile: StalkerUaProfile = 'mag',
+    clientIp = ''
   ) {
     this.rawPortalUrl = sanitizeStalkerPortalUrl(rawUrl);
     this.mac = sanitizeMacAddress(rawMac);
@@ -88,6 +90,7 @@ export class StalkerClient {
     this.token = existingToken || '';
     this.random = existingRandom || '';
     this.proxyUrl = (proxyUrl || '').trim();
+    this.clientIp = (clientIp || '').trim();
     this.uaProfile = ALL_UA_PROFILES.includes(uaProfile) ? uaProfile : 'mag';
     this.hasExplicitSignature = Boolean(sanitizeDeviceField(extras.signature));
     this.hasExplicitDeviceOverrides = Boolean(
@@ -124,6 +127,7 @@ export class StalkerClient {
               'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
             },
             ...(this.proxyUrl ? { proxyUrl: this.proxyUrl } : {}),
+            ...(this.clientIp ? { clientIp: this.clientIp } : {}),
           });
         }
       } catch {
@@ -133,6 +137,7 @@ export class StalkerClient {
     return httpFetchBuffer(url, {
       ...options,
       ...(this.proxyUrl ? { proxyUrl: this.proxyUrl } : {}),
+      ...(this.clientIp ? { clientIp: this.clientIp } : {}),
     });
   }
 
@@ -371,6 +376,7 @@ export class StalkerClient {
           headers: this.buildHeaders(false, profileToTry),
           timeoutMs: 12_000,
           ...(this.proxyUrl ? { proxyUrl: this.proxyUrl } : {}),
+          ...(this.clientIp ? { clientIp: this.clientIp } : {}),
         });
 
         lastStatus = res.statusCode;
@@ -423,6 +429,7 @@ export class StalkerClient {
           },
           timeoutMs: 12_000,
           ...(this.proxyUrl ? { proxyUrl: this.proxyUrl } : {}),
+          ...(this.clientIp ? { clientIp: this.clientIp } : {}),
         });
         const extractedPost = this.extractTokenFromHandshakeResponse(postRes);
         if (extractedPost) {
@@ -471,6 +478,7 @@ export class StalkerClient {
       headers: this.buildHeaders(false, 'chrome-stb'),
       timeoutMs: 10_000,
       ...(this.proxyUrl ? { proxyUrl: this.proxyUrl } : {}),
+      ...(this.clientIp ? { clientIp: this.clientIp } : {}),
     });
 
     if (res.statusCode === 403) {
@@ -478,6 +486,7 @@ export class StalkerClient {
         headers: this.buildHeaders(false, 'mag'),
         timeoutMs: 8_000,
         ...(this.proxyUrl ? { proxyUrl: this.proxyUrl } : {}),
+        ...(this.clientIp ? { clientIp: this.clientIp } : {}),
       });
       if (fallbackRes.statusCode === 200 || fallbackRes.headers['set-cookie']) {
         res = fallbackRes;

@@ -11,6 +11,7 @@ import {
   loadPortalsState,
   loadUserAccount,
   resolveEffectiveProxyUrl,
+  resolveEffectiveViewerIp,
   sanitizePortalsStateForClient,
   saveChannelsForPortal,
   savePortalsState,
@@ -25,6 +26,7 @@ import {
   verifyPassword,
 } from '../crypto.js';
 import { MAG_USER_AGENT } from '../config.js';
+import { extractViewerPublicIp } from '../clientIpHelper.js';
 import { httpFetchBuffer } from '../httpHelper.js';
 import {
   maskProxyUrl,
@@ -68,10 +70,16 @@ export function requireAuth(req: Request, res: Response, next: NextFunction): vo
   next();
 }
 
-export function formatSafeUser(user: NonNullable<ReturnType<typeof loadUserAccount>>) {
+export function formatSafeUser(
+  user: NonNullable<ReturnType<typeof loadUserAccount>>,
+  req?: Request
+) {
+  const detectedClientIp = extractViewerPublicIp(req);
   return {
     username: user.username,
     streamProxy: user.stream_proxy === 'active',
+    useClientIpLowLatency: user.useClientIpLowLatency !== false,
+    detectedClientIp: detectedClientIp || null,
     outboundProxy: {
       enabled: Boolean(user.outboundProxy?.enabled),
       url: user.outboundProxy?.url || '',
@@ -124,7 +132,7 @@ export function createAuthRouter(): Router {
     res.json({
       isSetupRequired: false,
       authenticated: true,
-      user: formatSafeUser(user),
+      user: formatSafeUser(user, req),
     });
   });
 
@@ -160,7 +168,7 @@ export function createAuthRouter(): Router {
     res.json({
       success: true,
       authenticated: true,
-      user: formatSafeUser(user),
+      user: formatSafeUser(user, req),
     });
   });
 
@@ -195,7 +203,7 @@ export function createAuthRouter(): Router {
     res.json({
       success: true,
       authenticated: true,
-      user: formatSafeUser(user),
+      user: formatSafeUser(user, req),
     });
   });
 
@@ -265,7 +273,7 @@ export function createAuthRouter(): Router {
         authenticated: true,
         restoredPortals: info.restoredPortals,
         restoredChannels: info.restoredChannels,
-        user: formatSafeUser(restoredUser),
+        user: formatSafeUser(restoredUser, req),
         state: sanitizePortalsStateForClient(loadPortalsState()),
       });
     } catch (err) {
@@ -392,6 +400,7 @@ export function createAuthRouter(): Router {
 
         // If portal was saved before parentPassword tracking, fetch fresh profile from Stalker server
         if (!stalkerParentPass) {
+          const targetPortalProxy = resolveEffectiveProxyUrl(targetPortal, 'portal');
           const client = new StalkerClient(
             targetPortal.url,
             targetPortal.mac,
@@ -401,8 +410,9 @@ export function createAuthRouter(): Router {
             targetPortal.server_url,
             targetPortal.portal_base,
             targetPortal.random,
-            resolveEffectiveProxyUrl(targetPortal, 'portal'),
-            targetPortal.uaProfile || 'mag'
+            targetPortalProxy,
+            targetPortal.uaProfile || 'mag',
+            resolveEffectiveViewerIp(req, targetPortalProxy)
           );
           if (await client.ensureToken()) {
             const freshProfile = await client.getProfile();
@@ -465,6 +475,7 @@ export function createAuthRouter(): Router {
         const store = loadChannelsForPortal(p.id);
         if (store && !store.adultGenresSynced) {
           try {
+            const pProxy = resolveEffectiveProxyUrl(p, 'portal');
             const client = new StalkerClient(
               p.url,
               p.mac,
@@ -474,8 +485,9 @@ export function createAuthRouter(): Router {
               p.server_url,
               p.portal_base,
               p.random,
-              resolveEffectiveProxyUrl(p, 'portal'),
-              p.uaProfile || 'mag'
+              pProxy,
+              p.uaProfile || 'mag',
+              resolveEffectiveViewerIp(req, pProxy)
             );
             const updatedChannels = await client.syncMissingAdultChannels(store.channels);
             saveChannelsForPortal(p.id, updatedChannels, store.fetched_at, true);
@@ -487,7 +499,7 @@ export function createAuthRouter(): Router {
 
       res.json({
         success: true,
-        user: formatSafeUser(user),
+        user: formatSafeUser(user, req),
       });
     })
   );
@@ -501,6 +513,7 @@ export function createAuthRouter(): Router {
 
     const {
       streamProxy,
+      useClientIpLowLatency,
       outboundProxy,
       playlistTokenEnabled,
       primaryLanguage,
@@ -520,6 +533,9 @@ export function createAuthRouter(): Router {
 
     if (typeof streamProxy === 'boolean') {
       user.stream_proxy = streamProxy ? 'active' : 'inactive';
+    }
+    if (typeof useClientIpLowLatency === 'boolean') {
+      user.useClientIpLowLatency = useClientIpLowLatency;
     }
     if (outboundProxy && typeof outboundProxy === 'object') {
       if (typeof outboundProxy.url === 'string') {
@@ -606,7 +622,7 @@ export function createAuthRouter(): Router {
 
     res.json({
       success: true,
-      user: formatSafeUser(user),
+      user: formatSafeUser(user, req),
     });
   });
 

@@ -17,6 +17,7 @@ import {
   HeartPulse,
   Globe,
   Activity,
+  Zap,
 } from 'lucide-react';
 import { api } from '../api';
 import { saveBrowserVault, getLastVaultSyncTime } from '../vaultStorage';
@@ -55,6 +56,7 @@ export const PlaylistStudio: React.FC<PlaylistStudioProps> = ({
   const [endpointStyle, setEndpointStyle] = useState<'m3u' | 'kodi' | 'php'>('m3u');
   const [filterGenre, setFilterGenre] = useState('');
   const [onlyFavs, setOnlyFavs] = useState(false);
+  const [directExport, setDirectExport] = useState(false);
   const [copiedUrl, setCopiedUrl] = useState(false);
   const [syncing, setSyncing] = useState(false);
 
@@ -101,6 +103,9 @@ export const PlaylistStudio: React.FC<PlaylistStudioProps> = ({
     if (onlyFavs) {
       params.set('fav', '1');
     }
+    if (directExport) {
+      params.set('direct', '1');
+    }
     if (user.playlistTokenEnabled && user.playlistToken) {
       params.set('token', user.playlistToken);
     }
@@ -112,6 +117,7 @@ export const PlaylistStudio: React.FC<PlaylistStudioProps> = ({
     portalsState.portals.length,
     filterGenre,
     onlyFavs,
+    directExport,
     user.playlistTokenEnabled,
     user.playlistToken,
   ]);
@@ -131,7 +137,14 @@ export const PlaylistStudio: React.FC<PlaylistStudioProps> = ({
     if (!activePortal) return;
     setSyncing(true);
     try {
-      const res = await api.syncPortal(activePortal.id);
+      const m3uDirectUrl =
+        user.useClientIpLowLatency !== false &&
+        activePortal.type === 'm3u' &&
+        activePortal.proxyMode !== 'custom' &&
+        activePortal.url.startsWith('http')
+          ? activePortal.url
+          : undefined;
+      const res = await api.syncPortal(activePortal.id, m3uDirectUrl);
       onStateUpdated(res.state);
       showToast('success', `Resynced ${res.count.toLocaleString()} channels!`);
     } catch (err) {
@@ -219,7 +232,7 @@ export const PlaylistStudio: React.FC<PlaylistStudioProps> = ({
 
           <div className="p-6 space-y-5">
             {/* Optional Filters */}
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
               <div>
                 <label className="block text-xs font-semibold text-slate-400 mb-1">
                   Filter by Bouquet / Genre
@@ -248,6 +261,24 @@ export const PlaylistStudio: React.FC<PlaylistStudioProps> = ({
                     checked={onlyFavs}
                     onChange={(e) => setOnlyFavs(e.target.checked)}
                     className="accent-sky-500 w-4 h-4"
+                  />
+                </label>
+              </div>
+
+              <div className="flex items-end">
+                <label
+                  title="External IPTV players (TiviMate, OTT Navigator, VLC, Kodi) connect directly from your own IP via instant 302 redirect for minimum latency"
+                  className="w-full flex items-center justify-between px-3.5 py-2 rounded-xl bg-slate-950 border border-emerald-500/35 cursor-pointer"
+                >
+                  <span className="text-xs font-medium text-emerald-300 flex items-center gap-1.5">
+                    <Zap className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                    Direct User-IP (Low Latency)
+                  </span>
+                  <input
+                    type="checkbox"
+                    checked={directExport}
+                    onChange={(e) => setDirectExport(e.target.checked)}
+                    className="accent-emerald-500 w-4 h-4"
                   />
                 </label>
               </div>
@@ -698,6 +729,101 @@ export const PlaylistStudio: React.FC<PlaylistStudioProps> = ({
                   )}
                 </div>
               </div>
+            </div>
+          </div>
+        </div>
+
+        {/* User-IP Ultra-Low-Latency Mode (Direct Browser Edge + Upstream Client-IP Forwarding) */}
+        <div className="rounded-3xl nexus-card-premium border-sky-500/35 overflow-hidden">
+          <div className="px-6 py-4 bg-slate-950/60 border-b border-slate-800 flex items-center justify-between gap-4">
+            <div className="flex items-center gap-3">
+              <div className="w-9 h-9 rounded-lg bg-sky-500/15 border border-sky-500/35 text-sky-400 flex items-center justify-center">
+                <Zap className="w-4 h-4" />
+              </div>
+              <div>
+                <div className="flex items-center gap-2 flex-wrap">
+                  <h3 className="text-sm font-bold text-white">
+                    User-IP Ultra-Low-Latency Routing (Direct Edge + Client-IP Forwarding)
+                  </h3>
+                  <span
+                    className={`text-[10px] font-mono font-bold px-2 py-0.5 rounded-full border ${
+                      user.useClientIpLowLatency !== false
+                        ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35'
+                        : 'bg-slate-800 text-slate-400 border-slate-700'
+                    }`}
+                  >
+                    {user.useClientIpLowLatency !== false ? 'LOW-LATENCY ON' : 'OFF'}
+                  </span>
+                  {user.detectedClientIp && (
+                    <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-sky-500/15 text-sky-300 border border-sky-500/30">
+                      YOUR IP: {user.detectedClientIp}
+                    </span>
+                  )}
+                </div>
+                <p className="text-xs text-slate-400">
+                  Sends stream &amp; portal requests using your own IP for nearest BDIX / regional CDN edge routing &amp; zero cloud relay lag
+                </p>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              onClick={async () => {
+                const nextVal = user.useClientIpLowLatency === false;
+                try {
+                  const res = await api.updateSettings({
+                    useClientIpLowLatency: nextVal,
+                  });
+                  onUserUpdated(res.user);
+                  showToast(
+                    'success',
+                    nextVal
+                      ? 'User-IP Ultra-Low-Latency Mode enabled!'
+                      : 'User-IP Low-Latency Mode disabled (routing strictly via server).'
+                  );
+                } catch (err) {
+                  showToast('error', (err as Error).message || 'Could not update setting');
+                }
+              }}
+              className={`w-13 h-7 rounded-full p-1 transition cursor-pointer shrink-0 ${
+                user.useClientIpLowLatency !== false ? 'bg-sky-500' : 'bg-slate-700'
+              }`}
+            >
+              <div
+                className={`w-5 h-5 rounded-full bg-white shadow transition-transform ${
+                  user.useClientIpLowLatency !== false ? 'translate-x-6' : 'translate-x-0'
+                }`}
+              />
+            </button>
+          </div>
+
+          <div className="p-5 grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
+            <div className="p-3.5 rounded-xl bg-slate-950/80 border border-slate-800 space-y-1">
+              <div className="font-bold text-emerald-300 flex items-center gap-1.5">
+                <Zap className="w-3.5 h-3.5" />
+                1. Direct Browser-to-CDN Stream
+              </div>
+              <p className="text-slate-400 leading-relaxed">
+                Web STB connects directly from your ISP / BDIX IP first, eliminating cloud hop latency, with instant ~40ms auto-failover to XOR Proxy if CORS or HTTP mixed-content requires relay.
+              </p>
+            </div>
+            <div className="p-3.5 rounded-xl bg-slate-950/80 border border-slate-800 space-y-1">
+              <div className="font-bold text-sky-300 flex items-center gap-1.5">
+                <Globe className="w-3.5 h-3.5" />
+                2. Upstream Viewer-IP Edge Headers
+              </div>
+              <p className="text-slate-400 leading-relaxed">
+                Stalker <code className="text-slate-300">create_link</code>, M3U sync &amp; XOR Proxy forward your real IP (<code className="text-slate-300">X-Forwarded-For</code> / <code className="text-slate-300">True-Client-IP</code>) so multi-CDN balancers assign your closest local edge.
+              </p>
+            </div>
+            <div className="p-3.5 rounded-xl bg-slate-950/80 border border-slate-800 space-y-1">
+              <div className="font-bold text-purple-300 flex items-center gap-1.5">
+                <Shield className="w-3.5 h-3.5" />
+                3. Smart Proxy Coexistence
+              </div>
+              <p className="text-slate-400 leading-relaxed">
+                Whenever an Outbound SOCKS5/HTTP Proxy is enabled for a geo-locked portal, NexusSTB automatically isolates your IP so the proxy&apos;s regional exit IP is never leaked.
+              </p>
             </div>
           </div>
         </div>

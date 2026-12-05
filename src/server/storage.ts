@@ -18,8 +18,10 @@ import {
   computeStalkerDeviceInfo,
 } from './crypto.js';
 
+import type { Request } from 'express';
 import type { DetectedLanguage, SupportedPriorityLang } from './contentClassifier.js';
 import type { ChannelDrmConfig } from './drmHelper.js';
+import { extractViewerPublicIp } from './clientIpHelper.js';
 import {
   normalizeProxyUrl,
   type OutboundProxyScope,
@@ -31,6 +33,7 @@ export interface UserAccount {
   username: string;
   passwordHash: string;
   stream_proxy: 'active' | 'inactive';
+  useClientIpLowLatency: boolean;
   outboundProxy: OutboundProxySettings;
   xor_key: string;
   playlistTokenEnabled: boolean;
@@ -202,6 +205,8 @@ export function loadUserAccount(): UserAccount | null {
     username: raw.username.trim(),
     passwordHash: (raw.passwordHash as string) || (raw.password as string) || '',
     stream_proxy: raw.stream_proxy === 'active' ? 'active' : 'inactive',
+    useClientIpLowLatency:
+      typeof raw.useClientIpLowLatency === 'boolean' ? raw.useClientIpLowLatency : true,
     outboundProxy,
     xor_key: xorKey,
     playlistTokenEnabled: Boolean(raw.playlistTokenEnabled),
@@ -241,6 +246,7 @@ export function createInitialUserAccount(username: string, password: string): Us
     username: username.trim(),
     passwordHash: hashPassword(password),
     stream_proxy: 'active', // Default ON so Web STB & obfuscated M3U work seamlessly out of the box
+    useClientIpLowLatency: true, // Default ON: Direct User-IP playback + Viewer IP edge forwarding for ultra-low latency
     outboundProxy: {
       enabled: Boolean(envProxyUrl),
       url: envProxyUrl,
@@ -301,6 +307,18 @@ export function resolveFallbackProxyUrls(
   if (globalProxy.scope === 'portal_auth' && trafficKind === 'stream') return [];
   if (globalProxy.scope === 'streams_only' && trafficKind === 'portal') return [];
   return globalProxy.fallbacks;
+}
+
+export function resolveEffectiveViewerIp(
+  req: Request | undefined | null,
+  effectiveProxyUrl?: string
+): string {
+  // When an explicit outbound SOCKS/HTTP proxy tunnel is active, keep the proxy's own exit IP clean;
+  // otherwise forward the viewer's real public IP so Stalker/CDNs pick the nearest regional edge!
+  if (effectiveProxyUrl) return '';
+  const user = loadUserAccount();
+  if (user && user.useClientIpLowLatency === false) return '';
+  return extractViewerPublicIp(req);
 }
 
 export function sanitizePortalsStateForClient(state: PortalsState): PortalsState {
