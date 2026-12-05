@@ -2,6 +2,108 @@ export type DetectedLanguage = 'bangla' | 'hindi' | 'other';
 export type SupportedPriorityLang = 'bangla' | 'hindi' | 'english' | 'none';
 export type OutboundProxyScope = 'all' | 'portal_auth' | 'streams_only';
 export type PortalProxyMode = 'inherit' | 'custom' | 'direct';
+export type ServerAccessMode = 'private' | 'client_accounts' | 'public';
+export type ViewerRole = 'admin' | 'client' | 'public';
+
+export interface PublicServerInfo {
+  serverMode: ServerAccessMode;
+  serverTitle: string;
+  serverSubtitle: string;
+  logoUrl: string;
+  announcementEnabled: boolean;
+  announcementText: string;
+  supportUrl: string;
+  supportLabel: string;
+  allowPublicPortalSwitch: boolean;
+  allowPublicM3uDownload: boolean;
+  enforceAdultFilterOnPublic: boolean;
+  hideUpstreamUrlsFromClients?: boolean;
+  maintenanceMode: boolean;
+  maintenanceMessage: string;
+}
+
+export interface AdminPublicServerSettings extends PublicServerInfo {
+  allowedPortalIds: string[];
+  defaultPortalId: string | null;
+  hideUpstreamUrlsFromClients: boolean;
+  maxPublicViewers: number;
+  blockedIps: string[];
+}
+
+export interface ClientSessionState {
+  id: string;
+  username: string;
+  displayName: string;
+  expiresAt: string | null;
+  maxConnections: number;
+  allowM3u: boolean;
+  allowAdult: boolean;
+  playlistToken: string;
+  primaryLanguage: SupportedPriorityLang;
+  secondaryLanguage: SupportedPriorityLang;
+}
+
+export interface AdminClientAccount {
+  id: string;
+  username: string;
+  displayName: string;
+  note: string;
+  enabled: boolean;
+  isExpired: boolean;
+  expiresAt: string | null;
+  maxConnections: number;
+  activeConnections: number;
+  allowedPortalIds: string[];
+  allowM3u: boolean;
+  allowAdult: boolean;
+  playlistToken: string;
+  createdAt: string;
+  lastSeenAt: string | null;
+  lastIp: string | null;
+}
+
+export interface ActiveViewerRecord {
+  viewerKey: string;
+  role: ViewerRole;
+  clientId?: string;
+  username: string;
+  ip: string;
+  deviceLabel: string;
+  userAgent: string;
+  portalId?: string;
+  portalName?: string;
+  channelId?: string;
+  channelName?: string;
+  deliveryMode?: string;
+  connectedAt: number;
+  lastSeenAt: number;
+}
+
+export interface AdminOverviewStats {
+  totalPortals: number;
+  publishedPortals: number;
+  totalChannels: number;
+  publishedChannels: number;
+  totalClients: number;
+  activeClients: number;
+  expiredClients: number;
+  activeViewersCount: number;
+  publicViewersCount: number;
+  uptimeSec: number;
+  memoryMb: number;
+  nodeVersion: string;
+  callerIp: string;
+}
+
+export interface AdminOverviewResponse {
+  success: boolean;
+  user: UserState;
+  publicServer: AdminPublicServerSettings;
+  clients: AdminClientAccount[];
+  activeViewers: ActiveViewerRecord[];
+  stats: AdminOverviewStats;
+  createdClient?: AdminClientAccount;
+}
 
 export interface OutboundProxyState {
   enabled: boolean;
@@ -162,10 +264,13 @@ export interface EpgEntry {
 
 export interface UserState {
   username: string;
+  role?: 'admin';
   streamProxy: boolean;
   useClientIpLowLatency?: boolean;
   detectedClientIp?: string | null;
   outboundProxy?: OutboundProxyState;
+  publicServer?: PublicServerInfo;
+  clientAccountsCount?: number;
   xorKeyPreview: string;
   playlistTokenEnabled: boolean;
   playlistToken: string;
@@ -183,8 +288,22 @@ export interface UserState {
 export interface AuthStatusResponse {
   isSetupRequired: boolean;
   authenticated: boolean;
+  publicAccess?: boolean;
+  ipBlocked?: boolean;
+  role?: ViewerRole;
   expired?: boolean;
   user?: UserState;
+  client?: ClientSessionState;
+  publicConfig?: PublicServerInfo;
+}
+
+export interface LoginResponse {
+  success: boolean;
+  authenticated: boolean;
+  role: 'admin' | 'client';
+  user?: UserState;
+  client?: ClientSessionState;
+  publicConfig?: PublicServerInfo;
 }
 
 export interface ResolvedStreamInfo {
@@ -205,6 +324,6 @@ export interface ResolvedStreamInfo {
   error?: string;
 }
 
-export type ActiveTab = 'tv' | 'portals' | 'playlist';
+export type ActiveTab = 'tv' | 'admin' | 'portals' | 'playlist';
 
 export type AspectRatioMode = 'contain' | 'fill' | 'cover' | '4:3';

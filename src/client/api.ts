@@ -1,9 +1,12 @@
 import type {
+  AdminOverviewResponse,
+  AdminPublicServerSettings,
   AuthStatusResponse,
   BatchProxyScanResponse,
   ChannelStore,
   ComputedDeviceInfo,
   EpgEntry,
+  LoginResponse,
   OutboundProxyScope,
   PortalProxyMode,
   PortalsState,
@@ -185,14 +188,17 @@ export const api = {
     ),
 
   login: (username: string, password: string) =>
-    requestJson<{ success: boolean; user: UserState }>(
+    requestJson<LoginResponse>(
       '/api/auth/login',
       {
         method: 'POST',
         body: JSON.stringify({ username, password }),
       },
       false
-    ),
+    ).then((res) => {
+      resolvedStreamCache.clear();
+      return res;
+    }),
 
   logout: () =>
     requestJson<{ success: boolean }>(
@@ -201,7 +207,10 @@ export const api = {
         method: 'POST',
       },
       false
-    ),
+    ).then((res) => {
+      resolvedStreamCache.clear();
+      return res;
+    }),
 
   heartbeat: () =>
     requestJson<{ ok: boolean }>('/api/auth/heartbeat', {
@@ -435,6 +444,89 @@ export const api = {
   prefetchStream: (portalId: string, channelId: string) => {
     fetchResolvedStreamCached(portalId, channelId, false).catch(() => {});
   },
+
+  clearStreamCache: () => {
+    resolvedStreamCache.clear();
+  },
+
+  // ─── Pro Admin / Host / Client / Public Server Control Panel API ───
+  getAdminOverview: () => requestJson<AdminOverviewResponse>('/api/admin/overview'),
+
+  updatePublicServer: (payload: Partial<AdminPublicServerSettings>) =>
+    requestJson<AdminOverviewResponse>('/api/admin/public-server', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }).then((res) => {
+      resolvedStreamCache.clear();
+      return res;
+    }),
+
+  createClient: (payload: {
+    username: string;
+    password: string;
+    displayName?: string;
+    note?: string;
+    durationDays?: number;
+    expiresAt?: string | null;
+    maxConnections?: number;
+    allowedPortalIds?: string[];
+    allowM3u?: boolean;
+    allowAdult?: boolean;
+    enabled?: boolean;
+  }) =>
+    requestJson<AdminOverviewResponse>('/api/admin/clients', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  updateClient: (
+    clientId: string,
+    payload: {
+      displayName?: string;
+      note?: string;
+      password?: string;
+      enabled?: boolean;
+      expiresAt?: string | null;
+      extendDays?: number;
+      maxConnections?: number;
+      allowedPortalIds?: string[];
+      allowM3u?: boolean;
+      allowAdult?: boolean;
+      regeneratePlaylistToken?: boolean;
+      disconnectSessions?: boolean;
+    }
+  ) =>
+    requestJson<AdminOverviewResponse>(
+      `/api/admin/clients/${encodeURIComponent(clientId)}`,
+      {
+        method: 'PUT',
+        body: JSON.stringify(payload),
+      }
+    ),
+
+  deleteClient: (clientId: string) =>
+    requestJson<AdminOverviewResponse>(
+      `/api/admin/clients/${encodeURIComponent(clientId)}`,
+      { method: 'DELETE' }
+    ),
+
+  kickViewer: (viewerKey: string) =>
+    requestJson<AdminOverviewResponse>('/api/admin/viewers/kick', {
+      method: 'POST',
+      body: JSON.stringify({ viewerKey }),
+    }),
+
+  blockIp: (ip: string) =>
+    requestJson<AdminOverviewResponse>('/api/admin/ips/block', {
+      method: 'POST',
+      body: JSON.stringify({ ip }),
+    }),
+
+  unblockIp: (ip: string) =>
+    requestJson<AdminOverviewResponse>('/api/admin/ips/unblock', {
+      method: 'POST',
+      body: JSON.stringify({ ip }),
+    }),
 };
 
 export { ApiError };

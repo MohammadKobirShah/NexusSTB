@@ -23,10 +23,10 @@ async function runFinalTests() {
   const baseUrl = 'http://127.0.0.1:3498';
   let sessionCookie = '';
 
-  const pass = (step: number, label: string) => console.log(`  ✅ [${String(step).padStart(2, '0')}/31] ${label}`);
+  const pass = (step: number, label: string) => console.log(`  ✅ [${String(step).padStart(2, '0')}/32] ${label}`);
 
   try {
-    console.log('\n🔬 Running NexusSTB Final Verification Suite (31 Checks)...\n');
+    console.log('\n🔬 Running NexusSTB Final Verification Suite (32 Checks)...\n');
 
     // 01. /data HTTP Protection
     for (const p of ['/data', '/data/', '/data/users_account.json', '/data/portals.json']) {
@@ -2101,7 +2101,328 @@ ${baseUrl}/demo-stalker/jtv/live/mpd/458
       'User-IP Ultra-Low-Latency Routing (Viewer Public IP Detection, Upstream Edge Header Forwarding, Per-Viewer create_link Geo-Cache, ?direct=1 302 M3U Redirect & Settings Toggle) verified'
     );
 
-    console.log('\n🎉 ALL 31/31 FINAL TESTS PASSED SUCCESSFULLY!\n');
+    // 32. Host / Client / Public Server Modes + Pro Admin Control Panel Verification
+    {
+      // 32a. Unauthenticated caller cannot access /api/admin/overview
+      const unauthAdminRes = await fetch(`${baseUrl}/api/admin/overview`);
+      assert.equal(unauthAdminRes.status, 401);
+
+      // Admin overview succeeds with sessionCookie
+      const adminOverviewRes = await fetch(`${baseUrl}/api/admin/overview`, {
+        headers: { Cookie: sessionCookie },
+      });
+      assert.equal(adminOverviewRes.status, 200);
+      const adminOverviewJson = await adminOverviewRes.json();
+      assert.equal(adminOverviewJson.publicServer.serverMode, 'private');
+
+      // Import a clean 2-channel test M3U playlist for Public/Client publishing
+      const pubImportRes = await fetch(`${baseUrl}/api/portals/import-m3u`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: sessionCookie },
+        body: JSON.stringify({
+          name: 'Farabi Public Bouquet',
+          content: [
+            '#EXTM3U',
+            '#EXTINF:-1 group-title="Sports",TSports HD Live',
+            'https://secret-upstream-origin.example/live/tsports/index.m3u8',
+            '#EXTINF:-1 group-title="XXX Adult",Midnight XXX 18+',
+            'https://secret-upstream-origin.example/live/xxx/index.m3u8',
+          ].join('\n'),
+        }),
+      });
+      assert.equal(pubImportRes.status, 200);
+      const pubImportJson = await pubImportRes.json();
+      const publishedPortalId = pubImportJson.portalId as string;
+      const otherPrivatePortal = pubImportJson.state.portals.find(
+        (p: { id: string }) => p.id !== publishedPortalId
+      );
+      assert.ok(otherPrivatePortal, 'Should have another portal to test whitelist isolation');
+
+      // 32b. Switch Server to PUBLIC LIVE TV SERVER mode with Branding, Portal Whitelist & Anti-Scrape Protection
+      const enablePubRes = await fetch(`${baseUrl}/api/admin/public-server`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: sessionCookie },
+        body: JSON.stringify({
+          serverMode: 'public',
+          serverTitle: 'Farabi Live TV Hub',
+          announcementEnabled: true,
+          announcementText: 'Live Cricket Final Tonight 8PM!',
+          allowedPortalIds: [publishedPortalId],
+          defaultPortalId: publishedPortalId,
+          allowPublicPortalSwitch: false,
+          allowPublicM3uDownload: false,
+          enforceAdultFilterOnPublic: true,
+          hideUpstreamUrlsFromClients: true,
+        }),
+      });
+      assert.equal(enablePubRes.status, 200);
+
+      // Unauthenticated visitor checks /api/auth/status -> publicAccess: true + custom branding!
+      const pubStatusRes = await fetch(`${baseUrl}/api/auth/status`, {
+        headers: { 'X-Forwarded-For': '103.55.12.10' },
+      });
+      const pubStatusJson = await pubStatusRes.json();
+      assert.equal(pubStatusJson.publicAccess, true);
+      assert.equal(pubStatusJson.publicConfig.serverTitle, 'Farabi Live TV Hub');
+      assert.equal(
+        pubStatusJson.publicConfig.announcementText,
+        'Live Cricket Final Tonight 8PM!'
+      );
+
+      // Unauthenticated visitor fetches /api/portals -> ONLY publishedPortalId, MAC & URL redacted!
+      const pubPortalsRes = await fetch(`${baseUrl}/api/portals`, {
+        headers: { 'X-Forwarded-For': '103.55.12.10' },
+      });
+      assert.equal(pubPortalsRes.status, 200);
+      const pubPortalsJson = await pubPortalsRes.json();
+      assert.equal(pubPortalsJson.portals.length, 1);
+      assert.equal(pubPortalsJson.portals[0].id, publishedPortalId);
+      assert.equal(pubPortalsJson.portals[0].mac, 'PROTECTED');
+      assert.equal(pubPortalsJson.portals[0].url, '');
+
+      // Unauthenticated visitor blocked from accessing non-published private portal (403)!
+      const privPortalAttempt = await fetch(
+        `${baseUrl}/api/portals/${otherPrivatePortal.id}/channels`,
+        { headers: { 'X-Forwarded-For': '103.55.12.10' } }
+      );
+      assert.equal(privPortalAttempt.status, 403);
+
+      // Unauthenticated visitor fetches channels on published portal:
+      // - 18+ Adult channel is filtered out (only 1 safe channel returned)
+      // - Anti-scrape protection hides raw `cmd` URL (`protected://stream`)
+      const pubChannelsRes = await fetch(
+        `${baseUrl}/api/portals/${publishedPortalId}/channels`,
+        { headers: { 'X-Forwarded-For': '103.55.12.10' } }
+      );
+      assert.equal(pubChannelsRes.status, 200);
+      const pubChannelsJson = await pubChannelsRes.json();
+      assert.equal(pubChannelsJson.channels.length, 1);
+      assert.equal(pubChannelsJson.channels[0].name, 'TSports HD Live');
+      assert.equal(pubChannelsJson.channels[0].cmd, 'protected://stream');
+
+      // Anti-scrape check on /api/player/resolve -> never leaks secret-upstream-origin.example!
+      const safeChId = pubChannelsJson.channels[0].id;
+      const pubResolveRes = await fetch(
+        `${baseUrl}/api/player/resolve/${publishedPortalId}/${safeChId}`,
+        { headers: { 'X-Forwarded-For': '103.55.12.10' } }
+      );
+      assert.equal(pubResolveRes.status, 200);
+      const pubResolveJson = await pubResolveRes.json();
+      assert.ok(
+        !String(pubResolveJson.directStreamUrl).includes('secret-upstream-origin.example'),
+        'Anti-scrape must hide raw upstream stream URL from public viewers'
+      );
+      assert.ok(String(pubResolveJson.directStreamUrl).startsWith('/playlist.m3u?'));
+
+      // 32c. Maintenance Mode blocks Public viewers (503) while Admin still gets 200!
+      await fetch(`${baseUrl}/api/admin/public-server`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: sessionCookie },
+        body: JSON.stringify({ maintenanceMode: true }),
+      });
+      const maintPubRes = await fetch(`${baseUrl}/api/portals`, {
+        headers: { 'X-Forwarded-For': '103.55.12.10' },
+      });
+      assert.equal(maintPubRes.status, 503);
+      const maintAdminRes = await fetch(`${baseUrl}/api/portals`, {
+        headers: { Cookie: sessionCookie },
+      });
+      assert.equal(maintAdminRes.status, 200);
+
+      // 32d. Switch to CLIENT SUBSCRIBER PORTAL mode & test full Client Account lifecycle
+      await fetch(`${baseUrl}/api/admin/public-server`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: sessionCookie },
+        body: JSON.stringify({
+          serverMode: 'client_accounts',
+          maintenanceMode: false,
+        }),
+      });
+      // Unauthenticated visitor now receives 401
+      const unauthInClientMode = await fetch(`${baseUrl}/api/portals`, {
+        headers: { 'X-Forwarded-For': '103.55.12.10' },
+      });
+      assert.equal(unauthInClientMode.status, 401);
+
+      // Create Client Account with maxConnections=1, allowM3u=true, allowAdult=false
+      const createClientRes = await fetch(`${baseUrl}/api/admin/clients`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: sessionCookie },
+        body: JSON.stringify({
+          username: 'vip_subscriber1',
+          password: 'clientPass99',
+          displayName: 'Rahim VIP',
+          durationDays: 30,
+          maxConnections: 1,
+          allowM3u: true,
+          allowAdult: false,
+        }),
+      });
+      assert.equal(createClientRes.status, 200);
+      const createClientJson = await createClientRes.json();
+      const createdClient = createClientJson.createdClient;
+      assert.ok(createdClient?.id && createdClient?.playlistToken);
+
+      // Client logs in via /api/auth/login
+      const clientLoginRes = await fetch(`${baseUrl}/api/auth/login`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Forwarded-For': '103.88.10.1',
+          'User-Agent': 'TiviMate/4.7.0 (Android TV)',
+        },
+        body: JSON.stringify({
+          username: 'vip_subscriber1',
+          password: 'clientPass99',
+        }),
+      });
+      assert.equal(clientLoginRes.status, 200);
+      const clientLoginJson = await clientLoginRes.json();
+      assert.equal(clientLoginJson.role, 'client');
+      const clientSetCookie = clientLoginRes.headers.get('set-cookie') || '';
+      const clientCookie = clientSetCookie.split(';')[0];
+      assert.ok(clientCookie.startsWith('nexus_client_sid='));
+
+      // Client CANNOT access Admin Panel or mutate portals (strictly 401)
+      assert.equal(
+        (
+          await fetch(`${baseUrl}/api/admin/overview`, {
+            headers: { Cookie: clientCookie },
+          })
+        ).status,
+        401
+      );
+      assert.equal(
+        (
+          await fetch(`${baseUrl}/api/portals/demo`, {
+            method: 'POST',
+            headers: { Cookie: clientCookie },
+          })
+        ).status,
+        401
+      );
+
+      // Client CAN resolve & watch published channels + export M3U with personal ctoken
+      const clientResolveRes = await fetch(
+        `${baseUrl}/api/player/resolve/${publishedPortalId}/${safeChId}`,
+        {
+          headers: {
+            Cookie: clientCookie,
+            'X-Forwarded-For': '103.88.10.1',
+            'User-Agent': 'TiviMate/4.7.0 (Android TV)',
+          },
+        }
+      );
+      assert.equal(clientResolveRes.status, 200);
+
+      // Enable global playlistTokenEnabled=true and verify Client's ?ctoken=... still works!
+      await fetch(`${baseUrl}/api/auth/settings`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: sessionCookie },
+        body: JSON.stringify({ playlistTokenEnabled: true }),
+      });
+      const clientM3uRes = await fetch(
+        `${baseUrl}/playlist.m3u?ctoken=${encodeURIComponent(createdClient.playlistToken)}`,
+        {
+          headers: {
+            'X-Forwarded-For': '103.88.10.1',
+            'User-Agent': 'TiviMate/4.7.0 (Android TV)',
+          },
+        }
+      );
+      assert.equal(clientM3uRes.status, 200);
+      const clientM3uText = await clientM3uRes.text();
+      assert.ok(clientM3uText.includes('TSports HD Live'));
+      assert.ok(!clientM3uText.includes('Midnight XXX'));
+      assert.ok(clientM3uText.includes(`ctoken=${createdClient.playlistToken}`));
+
+      // Concurrent connection cap enforcement (maxConnections = 1): 2nd device IP gets 429!
+      const secondDeviceRes = await fetch(
+        `${baseUrl}/playlist.m3u?ctoken=${encodeURIComponent(createdClient.playlistToken)}`,
+        {
+          headers: {
+            'X-Forwarded-For': '198.51.100.77',
+            'User-Agent': 'VLC/3.0.20 LibVLC/3.0.20',
+          },
+        }
+      );
+      assert.equal(secondDeviceRes.status, 429);
+
+      // Live Telemetry check in /api/admin/overview shows active client viewer + TiviMate device!
+      const liveOverview = await (
+        await fetch(`${baseUrl}/api/admin/overview`, {
+          headers: { Cookie: sessionCookie },
+        })
+      ).json();
+      const trackedClientViewer = liveOverview.activeViewers.find(
+        (v: { username: string }) => v.username === 'vip_subscriber1'
+      );
+      assert.ok(trackedClientViewer, 'Client viewer should appear in live telemetry');
+      assert.equal(trackedClientViewer.deviceLabel, 'TiviMate');
+
+      // Suspend client -> immediately revokes both web cookie & personal M3U ctoken!
+      await fetch(`${baseUrl}/api/admin/clients/${createdClient.id}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', Cookie: sessionCookie },
+        body: JSON.stringify({ enabled: false }),
+      });
+      assert.equal(
+        (
+          await fetch(`${baseUrl}/api/portals`, {
+            headers: { Cookie: clientCookie, 'X-Forwarded-For': '103.88.10.1' },
+          })
+        ).status,
+        401
+      );
+      assert.equal(
+        (
+          await fetch(
+            `${baseUrl}/playlist.m3u?ctoken=${encodeURIComponent(createdClient.playlistToken)}`,
+            { headers: { 'X-Forwarded-For': '103.88.10.1' } }
+          )
+        ).status,
+        403
+      );
+
+      // 32e. IP Firewall Block & Unblock verification
+      await fetch(`${baseUrl}/api/admin/public-server`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: sessionCookie },
+        body: JSON.stringify({ serverMode: 'public' }),
+      });
+      await fetch(`${baseUrl}/api/admin/ips/block`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: sessionCookie },
+        body: JSON.stringify({ ip: '203.0.113.88' }),
+      });
+      assert.equal(
+        (
+          await fetch(`${baseUrl}/api/portals`, {
+            headers: { 'X-Forwarded-For': '203.0.113.88' },
+          })
+        ).status,
+        403
+      );
+      await fetch(`${baseUrl}/api/admin/ips/unblock`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: sessionCookie },
+        body: JSON.stringify({ ip: '203.0.113.88' }),
+      });
+      assert.equal(
+        (
+          await fetch(`${baseUrl}/api/portals`, {
+            headers: { 'X-Forwarded-For': '203.0.113.88' },
+          })
+        ).status,
+        200
+      );
+    }
+    pass(
+      32,
+      'Host / Client / Public Server Modes & Pro Admin Control Panel (Public TV Server, Portal Whitelist, Credential Redaction, Anti-Scrape URL Shield, Maintenance Mode, Client Accounts, Max Connections, M3U ctoken, Live Telemetry & IP Firewall) verified'
+    );
+
+    console.log('\n🎉 ALL 32/32 FINAL TESTS PASSED SUCCESSFULLY!\n');
   } finally {
     server.close();
     fs.rmSync(tmpDataDir, { recursive: true, force: true });

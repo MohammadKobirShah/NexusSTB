@@ -1,16 +1,28 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { CheckCircle2, AlertCircle } from 'lucide-react';
+import {
+  CheckCircle2,
+  AlertCircle,
+  Megaphone,
+  Wrench,
+  ShieldAlert,
+  KeyRound,
+  X,
+} from 'lucide-react';
 import { api, ApiError } from './api';
 import type {
   ActiveTab,
   ChannelStore,
+  ClientSessionState,
   PortalsState,
+  PublicServerInfo,
   UserState,
+  ViewerRole,
 } from './types';
 import { AuthScreen } from './components/AuthScreen';
 import { TopNav } from './components/TopNav';
 import { MobileBottomNav } from './components/MobileBottomNav';
 import { StbWorkspace } from './components/StbWorkspace';
+import { AdminControlPanel } from './components/AdminControlPanel';
 import { PortalManager } from './components/PortalManager';
 import { PlaylistStudio } from './components/PlaylistStudio';
 import { VirtualRemote } from './components/VirtualRemote';
@@ -22,11 +34,58 @@ import {
   wasExplicitlyLoggedOut,
 } from './vaultStorage';
 
+function loadLocalViewerFavorites(): Record<string, string[]> {
+  try {
+    const raw = localStorage.getItem('nexus_viewer_favs');
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function loadLocalViewerRecent(): Array<{
+  portalId: string;
+  channelId: string;
+  watchedAt: number;
+}> {
+  try {
+    const raw = localStorage.getItem('nexus_viewer_recent');
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
 export const App: React.FC = () => {
   const [booting, setBooting] = useState(true);
   const [isSetupRequired, setIsSetupRequired] = useState(false);
   const [expiredNotice, setExpiredNotice] = useState(false);
+
+  const [viewerRole, setViewerRole] = useState<ViewerRole>('public');
   const [user, setUser] = useState<UserState | null>(null);
+  const [clientSession, setClientSession] = useState<ClientSessionState | null>(null);
+  const [publicAccessActive, setPublicAccessActive] = useState(false);
+  const [publicConfig, setPublicConfig] = useState<PublicServerInfo | null>(null);
+  const [ipBlocked, setIpBlocked] = useState(false);
+
+  const [forceLoginScreen, setForceLoginScreen] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    const params = new URLSearchParams(window.location.search);
+    return params.get('admin') === '1' || window.location.pathname === '/admin';
+  });
+  const [announcementDismissed, setAnnouncementDismissed] = useState(false);
+
+  // Local favorites & recent channels for Public & Client viewers
+  const [viewerFavorites, setViewerFavorites] = useState<Record<string, string[]>>(() =>
+    loadLocalViewerFavorites()
+  );
+  const [viewerRecent, setViewerRecent] = useState<
+    Array<{ portalId: string; channelId: string; watchedAt: number }>
+  >(() => loadLocalViewerRecent());
 
   const [activeTab, setActiveTab] = useState<ActiveTab>('tv');
   const [isTvMode, setIsTvMode] = useState(false);
@@ -63,11 +122,69 @@ export const App: React.FC = () => {
     setToast({ type, msg });
   }, []);
 
+  const notifyAdapter = useCallback(
+    (msg: string, type: 'success' | 'error' = 'success') => {
+      setToast({ type, msg });
+    },
+    []
+  );
+
   useEffect(() => {
     if (!toast) return;
     const t = window.setTimeout(() => setToast(null), 3800);
     return () => window.clearTimeout(t);
   }, [toast]);
+
+  const applyStatusResponse = useCallback(
+    (res: Awaited<ReturnType<typeof api.getAuthStatus>>) => {
+      setIsSetupRequired(Boolean(res.isSetupRequired));
+      setExpiredNotice(Boolean(res.expired));
+      setIpBlocked(Boolean(res.ipBlocked));
+      if (res.publicConfig) {
+        setPublicConfig(res.publicConfig);
+      }
+
+      if (res.authenticated && res.role === 'admin' && res.user) {
+        setExplicitLogoutFlag(false);
+        setViewerRole('admin');
+        setUser(res.user);
+        setClientSession(null);
+        setPublicAccessActive(false);
+        setForceLoginScreen(false);
+        if (typeof window !== 'undefined') {
+          const params = new URLSearchParams(window.location.search);
+          if (params.get('admin') === '1' || window.location.pathname === '/admin') {
+            window.history.replaceState({}, '', '/');
+            setActiveTab('admin');
+          }
+        }
+        return;
+      }
+
+      if (res.authenticated && res.role === 'client' && res.client) {
+        setViewerRole('client');
+        setClientSession(res.client);
+        setUser(null);
+        setPublicAccessActive(false);
+        setActiveTab('tv');
+        return;
+      }
+
+      if (res.publicAccess) {
+        setViewerRole('public');
+        setPublicAccessActive(true);
+        setUser(null);
+        setClientSession(null);
+        setActiveTab('tv');
+        return;
+      }
+
+      setUser(null);
+      setClientSession(null);
+      setPublicAccessActive(false);
+    },
+    []
+  );
 
   // Initial auth check + Automatic Sleep/Redeploy Vault Rehydration
   useEffect(() => {
@@ -87,14 +204,19 @@ export const App: React.FC = () => {
               if (!mounted) return;
               if (wasExplicitlyLoggedOut()) {
                 await api.logout().catch(() => {});
-                setIsSetupRequired(false);
+                const freshStatus = await api.getAuthStatus().catch(() => null);
+                if (freshStatus && mounted) applyStatusResponse(freshStatus);
                 setBooting(false);
                 return;
               }
               setIsSetupRequired(false);
               setExpiredNotice(false);
               setPortalsState(restored.state);
+              setViewerRole('admin');
               setUser(restored.user);
+              if (restored.user.publicServer) {
+                setPublicConfig(restored.user.publicServer);
+              }
               setBooting(false);
               return;
             } catch {
@@ -103,12 +225,7 @@ export const App: React.FC = () => {
           }
         }
 
-        setIsSetupRequired(res.isSetupRequired);
-        setExpiredNotice(Boolean(res.expired));
-        if (res.authenticated && res.user) {
-          setExplicitLogoutFlag(false);
-          setUser(res.user);
-        }
+        applyStatusResponse(res);
       } catch {
         // ignore
       } finally {
@@ -120,11 +237,24 @@ export const App: React.FC = () => {
     return () => {
       mounted = false;
     };
-  }, []);
+  }, [applyStatusResponse]);
 
-  // Automatically keep Browser Encrypted Vault synchronized whenever account, portals, or channels update
+  const hasAuthorizedWorkspace = Boolean(
+    user || clientSession || (publicAccessActive && !forceLoginScreen)
+  );
+
+  // Update browser tab title dynamically when custom Server Branding is configured
+  const effectivePublicConfig = user?.publicServer || publicConfig;
   useEffect(() => {
-    if (!user) return;
+    if (typeof document === 'undefined') return;
+    const title = effectivePublicConfig?.serverTitle || 'NexusSTB';
+    const sub = effectivePublicConfig?.serverSubtitle || 'Live TV & Smart STB';
+    document.title = `${title} — ${sub}`;
+  }, [effectivePublicConfig?.serverTitle, effectivePublicConfig?.serverSubtitle]);
+
+  // Automatically keep Browser Encrypted Vault synchronized whenever Admin account, portals, or channels update
+  useEffect(() => {
+    if (!user || viewerRole !== 'admin') return;
     const timer = window.setTimeout(() => {
       api
         .getVault()
@@ -134,6 +264,7 @@ export const App: React.FC = () => {
     return () => window.clearTimeout(timer);
   }, [
     user,
+    viewerRole,
     portalsState.activePortalId,
     portalsState.portals.length,
     channelStore?.portalId,
@@ -145,18 +276,25 @@ export const App: React.FC = () => {
       const state = await api.getPortals();
       setPortalsState(state);
     } catch (err) {
-      if (err instanceof ApiError && err.status === 401) {
-        setUser(null);
-        setExpiredNotice(true);
+      if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+        if (viewerRole === 'admin') {
+          setUser(null);
+          setExpiredNotice(true);
+        } else if (viewerRole === 'client') {
+          setClientSession(null);
+          showToast('error', err.message || 'Session ended.');
+        } else {
+          setPublicAccessActive(false);
+        }
       }
     }
-  }, []);
+  }, [viewerRole, showToast]);
 
   useEffect(() => {
-    if (user) {
+    if (hasAuthorizedWorkspace) {
       refreshPortals();
     }
-  }, [user, refreshPortals]);
+  }, [hasAuthorizedWorkspace, viewerRole, user?.username, clientSession?.id, refreshPortals]);
 
   const activePortal = useMemo(() => {
     if (!portalsState.activePortalId) return portalsState.portals[0] || null;
@@ -167,9 +305,58 @@ export const App: React.FC = () => {
     );
   }, [portalsState]);
 
+  // Synthesize safe UserState for StbWorkspace & TopNav when viewing as Client or Public Guest
+  const effectiveUser: UserState | null = useMemo(() => {
+    if (user && viewerRole === 'admin') return user;
+    if (viewerRole === 'client' && clientSession) {
+      return {
+        username: clientSession.username,
+        streamProxy: true,
+        xorKeyPreview: '',
+        playlistTokenEnabled: true,
+        playlistToken: clientSession.playlistToken,
+        adultFilterEnabled: !clientSession.allowAdult,
+        primaryLanguage: clientSession.primaryLanguage || 'bangla',
+        secondaryLanguage: clientSession.secondaryLanguage || 'hindi',
+        idleTimeoutMinutes: 0,
+        favorites: viewerFavorites,
+        recentChannels: viewerRecent,
+        createdAt: '',
+      };
+    }
+    if (publicAccessActive) {
+      return {
+        username: 'Guest',
+        streamProxy: true,
+        xorKeyPreview: '',
+        playlistTokenEnabled: false,
+        playlistToken: '',
+        adultFilterEnabled:
+          publicConfig?.enforceAdultFilterOnPublic !== undefined
+            ? publicConfig.enforceAdultFilterOnPublic
+            : true,
+        primaryLanguage: 'bangla',
+        secondaryLanguage: 'hindi',
+        idleTimeoutMinutes: 0,
+        favorites: viewerFavorites,
+        recentChannels: viewerRecent,
+        createdAt: '',
+      };
+    }
+    return null;
+  }, [
+    user,
+    viewerRole,
+    clientSession,
+    publicAccessActive,
+    publicConfig?.enforceAdultFilterOnPublic,
+    viewerFavorites,
+    viewerRecent,
+  ]);
+
   // Load channels whenever active portal or its sync timestamp changes
   useEffect(() => {
-    if (!user || !activePortal) {
+    if (!hasAuthorizedWorkspace || !activePortal) {
       setChannelStore(null);
       return;
     }
@@ -184,7 +371,11 @@ export const App: React.FC = () => {
       .catch((err) => {
         if (err instanceof ApiError && err.status === 401) {
           setUser(null);
+          setClientSession(null);
+          setPublicAccessActive(false);
           setExpiredNotice(true);
+        } else if (err instanceof ApiError && (err.status === 403 || err.status === 429 || err.status === 503)) {
+          showToast('error', err.message);
         }
       })
       .finally(() => {
@@ -195,26 +386,29 @@ export const App: React.FC = () => {
       cancelled = true;
     };
   }, [
-    user?.username,
-    user?.adultFilterEnabled,
-    user?.primaryLanguage,
-    user?.secondaryLanguage,
+    hasAuthorizedWorkspace,
+    viewerRole,
+    effectiveUser?.username,
+    effectiveUser?.adultFilterEnabled,
+    effectiveUser?.primaryLanguage,
+    effectiveUser?.secondaryLanguage,
     activePortal?.id,
     activePortal?.lastSyncedAt,
+    showToast,
   ]);
 
-  // Keep session alive while active portal is playing; enforce idle timeout otherwise
+  // Keep viewer/admin session alive while active portal is open; enforce Admin idle timeout otherwise
   useEffect(() => {
-    if (!user) return;
+    if (!hasAuthorizedWorkspace) return;
 
     if (activePortal) {
       const hb = window.setInterval(() => {
         api.heartbeat().catch(() => {});
-      }, 120_000);
+      }, 90_000);
       return () => window.clearInterval(hb);
     }
 
-    if (user.idleTimeoutMinutes <= 0) return;
+    if (viewerRole !== 'admin' || !user || user.idleTimeoutMinutes <= 0) return;
     const timeoutMs = user.idleTimeoutMinutes * 60 * 1000;
     let idleTimer: number;
 
@@ -235,9 +429,14 @@ export const App: React.FC = () => {
       window.clearTimeout(idleTimer);
       events.forEach((ev) => window.removeEventListener(ev, resetIdle));
     };
-  }, [user, activePortal]);
+  }, [hasAuthorizedWorkspace, viewerRole, user, activePortal]);
 
   const handleSelectPortal = async (portalId: string) => {
+    if (viewerRole !== 'admin') {
+      // Switch bouquet locally for Client / Public viewer without mutating global Admin activePortalId
+      setPortalsState((prev) => ({ ...prev, activePortalId: portalId }));
+      return;
+    }
     try {
       const res = await api.activatePortal(portalId);
       setPortalsState(res.state);
@@ -247,13 +446,11 @@ export const App: React.FC = () => {
   };
 
   const handleClickAdultFilter = async () => {
-    if (!user) return;
+    if (!user || viewerRole !== 'admin') return;
     if (user.adultFilterEnabled) {
-      // Require Parental Control Password to turn OFF
       setShowParentalModal(true);
       return;
     }
-    // 1-Click instant Lock to turn Adult Filter BACK ON
     try {
       const res = await api.setAdultFilter({ enabled: true });
       setUser(res.user);
@@ -279,7 +476,7 @@ export const App: React.FC = () => {
         'success',
         unlockedCount > 0
           ? `Adult Filter OFF — ${unlockedCount.toLocaleString()} adult channels & categories unlocked!`
-          : 'Adult Filter OFF — No 18+ channels reported by this portal (try Resync if provider added new ones).'
+          : 'Adult Filter OFF — No 18+ channels reported by this portal.'
       );
     } else {
       showToast('success', 'Parental Control verified — Adult Filter turned OFF.');
@@ -287,7 +484,7 @@ export const App: React.FC = () => {
   };
 
   const handleToggleProxyQuick = async () => {
-    if (!user) return;
+    if (!user || viewerRole !== 'admin') return;
     try {
       const res = await api.updateSettings({ streamProxy: !user.streamProxy });
       setUser(res.user);
@@ -305,6 +502,21 @@ export const App: React.FC = () => {
   const handleToggleFavorite = useCallback(
     async (channelId: string) => {
       if (!activePortal) return;
+      if (viewerRole !== 'admin') {
+        setViewerFavorites((prev) => {
+          const list = new Set(prev[activePortal.id] || []);
+          if (list.has(channelId)) list.delete(channelId);
+          else list.add(channelId);
+          const next = { ...prev, [activePortal.id]: Array.from(list) };
+          try {
+            localStorage.setItem('nexus_viewer_favs', JSON.stringify(next));
+          } catch {
+            // ignore
+          }
+          return next;
+        });
+        return;
+      }
       try {
         const res = await api.toggleFavorite(activePortal.id, channelId);
         setUser((prev) => (prev ? { ...prev, favorites: res.favorites } : prev));
@@ -312,12 +524,30 @@ export const App: React.FC = () => {
         // ignore
       }
     },
-    [activePortal]
+    [activePortal, viewerRole]
   );
 
   const handleRecordRecent = useCallback(
     async (channelId: string) => {
       if (!activePortal) return;
+      if (viewerRole !== 'admin') {
+        setViewerRecent((prev) => {
+          const filtered = prev.filter(
+            (r) => !(r.portalId === activePortal.id && r.channelId === channelId)
+          );
+          const next = [
+            { portalId: activePortal.id, channelId, watchedAt: Date.now() },
+            ...filtered,
+          ].slice(0, 25);
+          try {
+            localStorage.setItem('nexus_viewer_recent', JSON.stringify(next));
+          } catch {
+            // ignore
+          }
+          return next;
+        });
+        return;
+      }
       try {
         const res = await api.recordRecent(activePortal.id, channelId);
         setUser((prev) =>
@@ -327,7 +557,7 @@ export const App: React.FC = () => {
         // ignore
       }
     },
-    [activePortal]
+    [activePortal, viewerRole]
   );
 
   const handleLaunchDemo = async () => {
@@ -345,7 +575,7 @@ export const App: React.FC = () => {
   };
 
   const handleResyncActive = async () => {
-    if (!activePortal) return;
+    if (!activePortal || viewerRole !== 'admin') return;
     try {
       const res = await api.syncPortal(activePortal.id);
       setPortalsState(res.state);
@@ -367,9 +597,18 @@ export const App: React.FC = () => {
     setExplicitLogoutFlag(true);
     await api.logout().catch(() => {});
     setUser(null);
+    setClientSession(null);
     setIsTvMode(false);
     setExpiredNotice(false);
     setIsSetupRequired(false);
+    setActiveTab('tv');
+
+    try {
+      const status = await api.getAuthStatus();
+      applyStatusResponse(status);
+    } catch {
+      setPublicAccessActive(false);
+    }
   };
 
   if (booting) {
@@ -385,26 +624,141 @@ export const App: React.FC = () => {
           />
         </div>
         <span className="text-xs font-mono font-semibold text-sky-300/90 tracking-[0.22em] uppercase">
-          Initializing NexusSTB...
+          Initializing Server...
         </span>
       </div>
     );
   }
 
-  if (!user) {
+  // IP Blocked Screen for non-admin visitors (still allows Admin Sign-In!)
+  if (ipBlocked && !user && !forceLoginScreen) {
+    return (
+      <div className="min-h-screen nexus-grid-bg flex items-center justify-center p-4">
+        <div className="max-w-md w-full rounded-3xl nexus-card-premium border border-rose-500/30 p-7 text-center space-y-4">
+          <div className="w-14 h-14 mx-auto rounded-2xl bg-rose-500/15 border border-rose-500/35 flex items-center justify-center text-rose-400">
+            <ShieldAlert className="w-7 h-7" />
+          </div>
+          <h1 className="text-lg font-extrabold text-white">Access Restricted</h1>
+          <p className="text-xs text-slate-300 leading-relaxed">
+            Access from your IP address has been restricted by the server firewall.
+          </p>
+          <button
+            type="button"
+            onClick={() => setForceLoginScreen(true)}
+            className="nexus-press inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-slate-200 border border-white/10 text-xs font-semibold cursor-pointer"
+          >
+            <KeyRound className="w-3.5 h-3.5 text-sky-400" />
+            <span>Administrator Sign In</span>
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  // Maintenance Screen for non-admin visitors (still allows Admin Sign-In!)
+  if (
+    !user &&
+    !isSetupRequired &&
+    publicConfig?.maintenanceMode &&
+    !forceLoginScreen
+  ) {
+    return (
+      <div className="min-h-screen nexus-grid-bg flex items-center justify-center p-4">
+        <div className="max-w-md w-full rounded-3xl nexus-card-premium border border-amber-500/30 p-7 text-center space-y-4">
+          <div className="w-14 h-14 mx-auto rounded-2xl bg-amber-500/15 border border-amber-500/35 flex items-center justify-center text-amber-300">
+            <Wrench className="w-7 h-7" />
+          </div>
+          <h1 className="text-lg font-extrabold text-white">
+            {publicConfig.serverTitle || 'NexusSTB'} — Scheduled Maintenance
+          </h1>
+          <p className="text-xs sm:text-sm text-slate-300 leading-relaxed">
+            {publicConfig.maintenanceMessage}
+          </p>
+          <button
+            type="button"
+            onClick={() => setForceLoginScreen(true)}
+            className="nexus-press inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-slate-200 border border-white/12 text-xs font-semibold cursor-pointer"
+          >
+            <KeyRound className="w-3.5 h-3.5 text-sky-400" />
+            <span>Administrator Sign In</span>
+          </button>
+        </div>
+      </div>
+    );
+  }
+
+  if (!effectiveUser || forceLoginScreen) {
+    const canReturnToPublic =
+      !isSetupRequired &&
+      publicConfig?.serverMode === 'public' &&
+      !publicConfig?.maintenanceMode &&
+      !ipBlocked;
+
     return (
       <AuthScreen
         isSetup={isSetupRequired}
         expiredNotice={expiredNotice}
-        onAuthenticated={(authedUser) => {
+        publicConfig={publicConfig}
+        onBackToPublicTv={
+          canReturnToPublic
+            ? () => {
+                setForceLoginScreen(false);
+                setPublicAccessActive(true);
+                setViewerRole('public');
+                if (typeof window !== 'undefined') {
+                  window.history.replaceState({}, '', '/');
+                }
+              }
+            : undefined
+        }
+        onAuthenticated={(payload) => {
           setExplicitLogoutFlag(false);
-          setUser(authedUser);
           setIsSetupRequired(false);
           setExpiredNotice(false);
+          setIpBlocked(false);
+          setForceLoginScreen(false);
+          if (payload.publicConfig) {
+            setPublicConfig(payload.publicConfig);
+          }
+          if (typeof window !== 'undefined') {
+            const params = new URLSearchParams(window.location.search);
+            const wantedAdmin =
+              params.get('admin') === '1' || window.location.pathname === '/admin';
+            if (wantedAdmin) {
+              window.history.replaceState({}, '', '/');
+            }
+            if (payload.role === 'admin' && payload.user) {
+              setViewerRole('admin');
+              setUser(payload.user);
+              setClientSession(null);
+              setPublicAccessActive(false);
+              if (wantedAdmin) setActiveTab('admin');
+              return;
+            }
+          }
+          if (payload.role === 'admin' && payload.user) {
+            setViewerRole('admin');
+            setUser(payload.user);
+            setClientSession(null);
+            setPublicAccessActive(false);
+          } else if (payload.role === 'client' && payload.client) {
+            setViewerRole('client');
+            setClientSession(payload.client);
+            setUser(null);
+            setPublicAccessActive(false);
+            setActiveTab('tv');
+          }
         }}
       />
     );
   }
+
+  const isAdmin = viewerRole === 'admin' && Boolean(user);
+  const allowStreamExport = isAdmin
+    ? true
+    : viewerRole === 'client'
+    ? Boolean(clientSession?.allowM3u)
+    : Boolean(publicConfig?.allowPublicM3uDownload);
 
   return (
     <div className="h-[100dvh] flex flex-col nexus-grid-bg overflow-hidden">
@@ -423,12 +777,18 @@ export const App: React.FC = () => {
       {/* Top Navigation Bar (hidden when Smart TV Full-Bleed Mode is active) */}
       {!isTvMode && (
         <TopNav
-          activeTab={activeTab}
-          setActiveTab={setActiveTab}
+          viewerRole={viewerRole}
+          activeTab={isAdmin ? activeTab : 'tv'}
+          setActiveTab={(tab) => {
+            if (!isAdmin && tab !== 'tv') return;
+            setActiveTab(tab);
+          }}
           portals={portalsState.portals}
           activePortal={activePortal}
           onSelectPortal={handleSelectPortal}
-          user={user}
+          user={effectiveUser}
+          clientSession={clientSession}
+          publicConfig={effectivePublicConfig}
           adultBlockedCount={channelStore?.adultBlockedCount || 0}
           onClickAdultFilter={handleClickAdultFilter}
           onToggleProxy={handleToggleProxyQuick}
@@ -436,16 +796,38 @@ export const App: React.FC = () => {
           onToggleRemote={() => setShowRemote((r) => !r)}
           onEnterSmartTvMode={handleEnterSmartTvMode}
           onLogout={handleLogout}
+          onOpenLoginModal={() => setForceLoginScreen(true)}
         />
       )}
 
-      {/* Persistent Live TV Workspace (stays mounted as Mini-Player when visiting Portals/M3U!) */}
+      {/* Live Broadcast Announcement Banner */}
+      {!isTvMode &&
+        !announcementDismissed &&
+        effectivePublicConfig?.announcementEnabled &&
+        effectivePublicConfig?.announcementText && (
+          <div className="shrink-0 bg-gradient-to-r from-amber-500/15 via-sky-500/15 to-indigo-500/15 border-b border-amber-400/25 px-3 sm:px-5 py-1.5 flex items-center justify-between gap-3 z-20">
+            <div className="flex items-center gap-2 min-w-0 text-xs text-amber-200 font-medium">
+              <Megaphone className="w-3.5 h-3.5 text-amber-400 shrink-0 animate-pulse" />
+              <span className="truncate">{effectivePublicConfig.announcementText}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setAnnouncementDismissed(true)}
+              className="text-slate-400 hover:text-white p-0.5 cursor-pointer shrink-0"
+              title="Dismiss notice"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
+
+      {/* Persistent Live TV Workspace (stays mounted as Mini-Player when Admin visits Admin/Portals/M3U!) */}
       <StbWorkspace
         activePortal={activePortal}
         channelStore={channelStore}
         loadingChannels={loadingChannels}
-        user={user}
-        isBackgroundTab={activeTab !== 'tv'}
+        user={effectiveUser}
+        isBackgroundTab={isAdmin && activeTab !== 'tv'}
         onReturnToTvTab={() => setActiveTab('tv')}
         isTvMode={isTvMode}
         setIsTvMode={setIsTvMode}
@@ -457,10 +839,31 @@ export const App: React.FC = () => {
         remoteActionsRef={remoteActionsRef}
         isMuted={isMuted}
         setIsMuted={setIsMuted}
+        isViewerMode={!isAdmin}
+        clientToken={viewerRole === 'client' ? clientSession?.playlistToken : undefined}
+        allowStreamExport={allowStreamExport}
+        serverBrandTitle={effectivePublicConfig?.serverTitle}
+        onOpenAdminLogin={!isAdmin ? () => setForceLoginScreen(true) : undefined}
       />
 
-      {/* Portals View */}
-      {activeTab === 'portals' && (
+      {/* Main / Admin Pro Control Panel View */}
+      {isAdmin && user && activeTab === 'admin' && (
+        <AdminControlPanel
+          portalsState={portalsState}
+          user={user}
+          onUserUpdated={(nextUser) => {
+            setUser(nextUser);
+            if (nextUser.publicServer) {
+              setPublicConfig(nextUser.publicServer);
+            }
+          }}
+          onNotify={notifyAdapter}
+          onGoToPortals={() => setActiveTab('portals')}
+        />
+      )}
+
+      {/* Portals View (Admin Only) */}
+      {isAdmin && user && activeTab === 'portals' && (
         <PortalManager
           portalsState={portalsState}
           activePortal={activePortal}
@@ -473,8 +876,8 @@ export const App: React.FC = () => {
         />
       )}
 
-      {/* M3U & Proxy Studio View */}
-      {activeTab === 'playlist' && (
+      {/* M3U & Proxy Studio View (Admin Only) */}
+      {isAdmin && user && activeTab === 'playlist' && (
         <PlaylistStudio
           portalsState={portalsState}
           activePortal={activePortal}
@@ -487,24 +890,32 @@ export const App: React.FC = () => {
         />
       )}
 
-      {/* Parental Control Password Unlock Modal */}
-      <ParentalUnlockModal
-        open={showParentalModal}
-        activePortal={activePortal}
-        blockedCount={channelStore?.adultBlockedCount || 0}
-        onClose={() => setShowParentalModal(false)}
-        onSubmitPassword={handleUnlockAdultFilter}
-      />
+      {/* Parental Control Password Unlock Modal (Admin Only) */}
+      {isAdmin && (
+        <ParentalUnlockModal
+          open={showParentalModal}
+          activePortal={activePortal}
+          blockedCount={channelStore?.adultBlockedCount || 0}
+          onClose={() => setShowParentalModal(false)}
+          onSubmitPassword={handleUnlockAdultFilter}
+        />
+      )}
 
       {/* Mobile Thumb-Friendly Bottom Tab Bar */}
       {!isTvMode && (
         <MobileBottomNav
-          activeTab={activeTab}
-          setActiveTab={setActiveTab}
+          viewerRole={viewerRole}
+          activeTab={isAdmin ? activeTab : 'tv'}
+          setActiveTab={(tab) => {
+            if (!isAdmin && tab !== 'tv') return;
+            setActiveTab(tab);
+          }}
           hasActivePortal={Boolean(activePortal)}
           onEnterSmartTvMode={handleEnterSmartTvMode}
           showRemote={showRemote}
           onToggleRemote={() => setShowRemote((r) => !r)}
+          onOpenLoginModal={() => setForceLoginScreen(true)}
+          onLogout={handleLogout}
         />
       )}
 

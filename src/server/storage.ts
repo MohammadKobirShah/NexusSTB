@@ -29,12 +29,78 @@ import {
   type PortalProxyMode,
 } from './proxyAgent.js';
 
+export type ServerAccessMode = 'private' | 'client_accounts' | 'public';
+
+export interface PublicServerSettings {
+  serverMode: ServerAccessMode;
+  serverTitle: string;
+  serverSubtitle: string;
+  logoUrl: string;
+  announcementEnabled: boolean;
+  announcementText: string;
+  supportUrl: string;
+  supportLabel: string;
+  allowedPortalIds: string[];
+  defaultPortalId: string | null;
+  allowPublicPortalSwitch: boolean;
+  allowPublicM3uDownload: boolean;
+  enforceAdultFilterOnPublic: boolean;
+  hideUpstreamUrlsFromClients: boolean;
+  maxPublicViewers: number;
+  maintenanceMode: boolean;
+  maintenanceMessage: string;
+  blockedIps: string[];
+}
+
+export interface ClientAccount {
+  id: string;
+  username: string;
+  passwordHash: string;
+  displayName: string;
+  note: string;
+  enabled: boolean;
+  expiresAt: string | null;
+  maxConnections: number;
+  allowedPortalIds: string[];
+  allowM3u: boolean;
+  allowAdult: boolean;
+  playlistToken: string;
+  sessionEpoch: number;
+  createdAt: string;
+  lastSeenAt: string | null;
+  lastIp: string | null;
+}
+
+export const DEFAULT_PUBLIC_SERVER_SETTINGS: PublicServerSettings = {
+  serverMode: 'private',
+  serverTitle: 'NexusSTB',
+  serverSubtitle: 'Live TV, Sports & Smart STB Streaming Platform',
+  logoUrl: '',
+  announcementEnabled: false,
+  announcementText: '',
+  supportUrl: '',
+  supportLabel: 'Community',
+  allowedPortalIds: [],
+  defaultPortalId: null,
+  allowPublicPortalSwitch: true,
+  allowPublicM3uDownload: false,
+  enforceAdultFilterOnPublic: true,
+  hideUpstreamUrlsFromClients: false,
+  maxPublicViewers: 0,
+  maintenanceMode: false,
+  maintenanceMessage:
+    'Server is currently undergoing scheduled maintenance. Please check back shortly.',
+  blockedIps: [],
+};
+
 export interface UserAccount {
   username: string;
   passwordHash: string;
   stream_proxy: 'active' | 'inactive';
   useClientIpLowLatency: boolean;
   outboundProxy: OutboundProxySettings;
+  publicServer: PublicServerSettings;
+  clientAccounts: ClientAccount[];
   xor_key: string;
   playlistTokenEnabled: boolean;
   playlistToken: string;
@@ -201,6 +267,113 @@ export function loadUserAccount(): UserAccount | null {
         scope: 'all',
       };
 
+  const rawPub =
+    raw.publicServer && typeof raw.publicServer === 'object'
+      ? (raw.publicServer as Record<string, unknown>)
+      : {};
+  const validServerMode = (v: unknown): ServerAccessMode =>
+    v === 'public' || v === 'client_accounts' || v === 'private' ? v : 'private';
+
+  const publicServer: PublicServerSettings = {
+    serverMode: validServerMode(rawPub.serverMode),
+    serverTitle:
+      typeof rawPub.serverTitle === 'string' && rawPub.serverTitle.trim()
+        ? rawPub.serverTitle.trim().slice(0, 64)
+        : DEFAULT_PUBLIC_SERVER_SETTINGS.serverTitle,
+    serverSubtitle:
+      typeof rawPub.serverSubtitle === 'string'
+        ? rawPub.serverSubtitle.trim().slice(0, 140)
+        : DEFAULT_PUBLIC_SERVER_SETTINGS.serverSubtitle,
+    logoUrl:
+      typeof rawPub.logoUrl === 'string' ? rawPub.logoUrl.trim().slice(0, 500) : '',
+    announcementEnabled: Boolean(rawPub.announcementEnabled),
+    announcementText:
+      typeof rawPub.announcementText === 'string'
+        ? rawPub.announcementText.trim().slice(0, 300)
+        : '',
+    supportUrl:
+      typeof rawPub.supportUrl === 'string' ? rawPub.supportUrl.trim().slice(0, 500) : '',
+    supportLabel:
+      typeof rawPub.supportLabel === 'string' && rawPub.supportLabel.trim()
+        ? rawPub.supportLabel.trim().slice(0, 40)
+        : DEFAULT_PUBLIC_SERVER_SETTINGS.supportLabel,
+    allowedPortalIds: Array.isArray(rawPub.allowedPortalIds)
+      ? (rawPub.allowedPortalIds as unknown[])
+          .map((x) => String(x || '').trim())
+          .filter(Boolean)
+      : [],
+    defaultPortalId:
+      typeof rawPub.defaultPortalId === 'string' && rawPub.defaultPortalId.trim()
+        ? rawPub.defaultPortalId.trim()
+        : null,
+    allowPublicPortalSwitch:
+      typeof rawPub.allowPublicPortalSwitch === 'boolean'
+        ? rawPub.allowPublicPortalSwitch
+        : true,
+    allowPublicM3uDownload: Boolean(rawPub.allowPublicM3uDownload),
+    enforceAdultFilterOnPublic:
+      typeof rawPub.enforceAdultFilterOnPublic === 'boolean'
+        ? rawPub.enforceAdultFilterOnPublic
+        : true,
+    hideUpstreamUrlsFromClients: Boolean(rawPub.hideUpstreamUrlsFromClients),
+    maxPublicViewers:
+      typeof rawPub.maxPublicViewers === 'number' && rawPub.maxPublicViewers >= 0
+        ? Math.floor(rawPub.maxPublicViewers)
+        : 0,
+    maintenanceMode: Boolean(rawPub.maintenanceMode),
+    maintenanceMessage:
+      typeof rawPub.maintenanceMessage === 'string' && rawPub.maintenanceMessage.trim()
+        ? rawPub.maintenanceMessage.trim().slice(0, 300)
+        : DEFAULT_PUBLIC_SERVER_SETTINGS.maintenanceMessage,
+    blockedIps: Array.isArray(rawPub.blockedIps)
+      ? (rawPub.blockedIps as unknown[])
+          .map((x) => String(x || '').trim())
+          .filter(Boolean)
+          .slice(0, 500)
+      : [],
+  };
+
+  const clientAccounts: ClientAccount[] = Array.isArray(raw.clientAccounts)
+    ? (raw.clientAccounts as Array<Record<string, unknown>>)
+        .filter(
+          (c) =>
+            c &&
+            typeof c === 'object' &&
+            typeof c.id === 'string' &&
+            typeof c.username === 'string' &&
+            Boolean(c.username.trim())
+        )
+        .map((c) => ({
+          id: String(c.id),
+          username: String(c.username).trim(),
+          passwordHash: String(c.passwordHash || ''),
+          displayName: String(c.displayName || c.username || '').trim(),
+          note: String(c.note || '').trim(),
+          enabled: typeof c.enabled === 'boolean' ? c.enabled : true,
+          expiresAt:
+            typeof c.expiresAt === 'string' && c.expiresAt.trim() ? c.expiresAt : null,
+          maxConnections:
+            typeof c.maxConnections === 'number' && c.maxConnections >= 0
+              ? Math.floor(c.maxConnections)
+              : 2,
+          allowedPortalIds: Array.isArray(c.allowedPortalIds)
+            ? (c.allowedPortalIds as unknown[])
+                .map((x) => String(x || '').trim())
+                .filter(Boolean)
+            : [],
+          allowM3u: typeof c.allowM3u === 'boolean' ? c.allowM3u : true,
+          allowAdult: Boolean(c.allowAdult),
+          playlistToken:
+            typeof c.playlistToken === 'string' && c.playlistToken.length >= 8
+              ? c.playlistToken
+              : ((mutated = true), generateRandomToken(20)),
+          sessionEpoch: typeof c.sessionEpoch === 'number' ? c.sessionEpoch : 1,
+          createdAt: String(c.createdAt || new Date().toISOString()),
+          lastSeenAt: typeof c.lastSeenAt === 'string' ? c.lastSeenAt : null,
+          lastIp: typeof c.lastIp === 'string' ? c.lastIp : null,
+        }))
+    : [];
+
   const account: UserAccount = {
     username: raw.username.trim(),
     passwordHash: (raw.passwordHash as string) || (raw.password as string) || '',
@@ -208,6 +381,8 @@ export function loadUserAccount(): UserAccount | null {
     useClientIpLowLatency:
       typeof raw.useClientIpLowLatency === 'boolean' ? raw.useClientIpLowLatency : true,
     outboundProxy,
+    publicServer,
+    clientAccounts,
     xor_key: xorKey,
     playlistTokenEnabled: Boolean(raw.playlistTokenEnabled),
     playlistToken,
@@ -252,6 +427,8 @@ export function createInitialUserAccount(username: string, password: string): Us
       url: envProxyUrl,
       scope: 'all',
     },
+    publicServer: { ...DEFAULT_PUBLIC_SERVER_SETTINGS },
+    clientAccounts: [],
     xor_key: generateXorKey(64),
     playlistTokenEnabled: false,
     playlistToken: generateRandomToken(18),
@@ -319,6 +496,94 @@ export function resolveEffectiveViewerIp(
   const user = loadUserAccount();
   if (user && user.useClientIpLowLatency === false) return '';
   return extractViewerPublicIp(req);
+}
+
+export function isClientAccountExpired(client: Pick<ClientAccount, 'expiresAt'>): boolean {
+  if (!client.expiresAt) return false;
+  const ts = Date.parse(client.expiresAt);
+  if (!Number.isFinite(ts)) return false;
+  return Date.now() > ts;
+}
+
+export function getAllowedPortalIdsForViewer(
+  user: UserAccount,
+  state: PortalsState,
+  client?: ClientAccount | null
+): string[] {
+  const allIds = state.portals.map((p) => p.id);
+  if (client && client.allowedPortalIds.length > 0) {
+    const allowedSet = new Set(client.allowedPortalIds);
+    return allIds.filter((id) => allowedSet.has(id));
+  }
+  if (user.publicServer.allowedPortalIds.length > 0) {
+    const pubSet = new Set(user.publicServer.allowedPortalIds);
+    return allIds.filter((id) => pubSet.has(id));
+  }
+  return allIds;
+}
+
+/**
+ * Strips all sensitive provider secrets (MAC, Stalker URLs, tokens, proxy URLs, device IDs)
+ * when serving portal metadata to Public or Client viewers.
+ */
+export function sanitizePortalsStateForViewer(
+  state: PortalsState,
+  user: UserAccount,
+  client?: ClientAccount | null
+): PortalsState {
+  const allowedIds = getAllowedPortalIdsForViewer(user, state, client);
+  const allowedSet = new Set(allowedIds);
+  let visiblePortals = state.portals.filter((p) => allowedSet.has(p.id));
+
+  const preferredId =
+    (user.publicServer.defaultPortalId &&
+    allowedSet.has(user.publicServer.defaultPortalId)
+      ? user.publicServer.defaultPortalId
+      : null) ||
+    (state.activePortalId && allowedSet.has(state.activePortalId)
+      ? state.activePortalId
+      : visiblePortals[0]?.id || null);
+
+  if (!user.publicServer.allowPublicPortalSwitch && preferredId) {
+    visiblePortals = visiblePortals.filter((p) => p.id === preferredId);
+  }
+
+  return {
+    activePortalId: preferredId,
+    portals: visiblePortals.map((p) => ({
+      id: p.id,
+      type: p.type,
+      isDemo: Boolean(p.isDemo),
+      name: p.name,
+      url: '',
+      mac: 'PROTECTED',
+      model: p.type === 'm3u' ? 'M3U8' : 'STB',
+      token: '',
+      random: '',
+      server_url: '',
+      portal_base: '',
+      device: {
+        mac: 'PROTECTED',
+        sn: '',
+        snCut: '',
+        deviceId: '',
+        deviceId2: '',
+        signature: '',
+        model: p.type === 'm3u' ? 'M3U8' : 'STB',
+      },
+      profile: {
+        id: p.id,
+        login: 'viewer',
+        name: p.name,
+        expiry: null,
+        tariff: 'Live Bouquet',
+        status: 'Active',
+      },
+      channelCount: p.channelCount,
+      lastSyncedAt: p.lastSyncedAt,
+      saved_at: p.saved_at,
+    })),
+  };
 }
 
 export function sanitizePortalsStateForClient(state: PortalsState): PortalsState {
@@ -646,4 +911,111 @@ export function destroySession(sid: string | undefined): void {
     revokedSessionTokens.add(sid);
     sessionLastActivity.delete(sid);
   }
+}
+
+// ─── Stateless Signed Client Subscriber Sessions ─────────────────────────────
+
+export const CLIENT_SESSION_COOKIE_NAME = 'nexus_client_sid';
+const revokedClientIdsEpochs = new Map<string, number>();
+
+function computeClientHmac(
+  payloadB64: string,
+  user: UserAccount,
+  client: ClientAccount
+): string {
+  const secret = `client:${user.xor_key}:${client.id}:${client.passwordHash}:${client.sessionEpoch || 1}`;
+  return crypto.createHmac('sha256', secret).update(payloadB64).digest('base64url');
+}
+
+export function createClientSession(client: ClientAccount): string {
+  const user = loadUserAccount();
+  const nonce = generateRandomToken(10);
+  const now = Date.now();
+  if (!user) return '';
+
+  const payloadB64 = Buffer.from(
+    JSON.stringify({
+      cid: client.id,
+      iat: now,
+      ep: client.sessionEpoch || 1,
+      n: nonce,
+    }),
+    'utf8'
+  ).toString('base64url');
+
+  const sig = computeClientHmac(payloadB64, user, client);
+  const token = `c1.${payloadB64}.${sig}`;
+  sessionLastActivity.set(token, now);
+  return token;
+}
+
+export function validateClientSession(
+  csid: string | undefined,
+  touchActivity = true
+): {
+  valid: boolean;
+  expired?: boolean;
+  reason?: string;
+  client?: ClientAccount;
+} {
+  if (!csid || revokedSessionTokens.has(csid) || !csid.startsWith('c1.')) {
+    return { valid: false };
+  }
+
+  const user = loadUserAccount();
+  if (!user) return { valid: false };
+
+  const parts = csid.split('.');
+  if (parts.length !== 3) return { valid: false };
+  const [, payloadB64, providedSig] = parts;
+
+  let parsed: { cid?: string; iat?: number; ep?: number };
+  try {
+    parsed = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8'));
+  } catch {
+    return { valid: false };
+  }
+  if (!parsed.cid) return { valid: false };
+
+  const client = user.clientAccounts.find((c) => c.id === parsed.cid);
+  if (!client) {
+    return { valid: false, reason: 'Client account no longer exists.' };
+  }
+
+  const minEpoch = Math.max(
+    client.sessionEpoch || 1,
+    revokedClientIdsEpochs.get(client.id) || 1
+  );
+  if ((parsed.ep || 1) < minEpoch) {
+    return { valid: false, expired: true, reason: 'Session was revoked by administrator.' };
+  }
+
+  const expectedSig = computeClientHmac(payloadB64, user, client);
+  const bufA = Buffer.from(providedSig, 'utf8');
+  const bufB = Buffer.from(expectedSig, 'utf8');
+  if (bufA.length !== bufB.length || !crypto.timingSafeEqual(bufA, bufB)) {
+    return { valid: false };
+  }
+
+  if (!client.enabled) {
+    return { valid: false, reason: 'Your client account is currently suspended.' };
+  }
+
+  if (isClientAccountExpired(client)) {
+    return { valid: false, expired: true, reason: 'Your subscription has expired.' };
+  }
+
+  const now = Date.now();
+  if (parsed.iat && now - parsed.iat > SESSION_MAX_AGE_MS) {
+    return { valid: false, expired: true };
+  }
+
+  if (touchActivity) {
+    sessionLastActivity.set(csid, now);
+  }
+  return { valid: true, client };
+}
+
+export function revokeAllSessionsForClient(clientId: string, nextEpoch: number): void {
+  revokedClientIdsEpochs.set(clientId, nextEpoch);
 }

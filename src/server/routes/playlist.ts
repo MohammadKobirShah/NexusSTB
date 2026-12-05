@@ -3,15 +3,22 @@ import { URL } from 'node:url';
 import { getPublicBaseUrl, MAG_USER_AGENT } from '../config.js';
 import { extractViewerPublicIp } from '../clientIpHelper.js';
 import {
+  CLIENT_SESSION_COOKIE_NAME,
   SESSION_COOKIE_NAME,
+  getAllowedPortalIdsForViewer,
   getPortalById,
+  isClientAccountExpired,
   loadChannelsForPortal,
+  loadPortalsState,
   loadUserAccount,
   resolveEffectiveProxyUrl,
   resolveEffectiveViewerIp,
+  saveUserAccount,
   updatePortalToken,
+  validateClientSession,
   validateSession,
   type ChannelItem,
+  type ClientAccount,
   type PortalConfig,
 } from '../storage.js';
 import { StalkerClient } from '../stalkerClient.js';
@@ -27,7 +34,19 @@ import {
   proxySubManifest,
   smartProxyLiveStream,
 } from '../streamProxy.js';
-import { requireAuth } from './auth.js';
+import {
+  requireViewerAccess,
+  type ResolvedViewerAccess,
+} from './auth.js';
+import {
+  computeViewerKey,
+  countActiveConnectionsForClient,
+  countActivePublicViewers,
+  getCallerRawIp,
+  isCallerIpBlocked,
+  isViewerKeyKicked,
+  recordViewerActivity,
+} from '../viewerTracker.js';
 import { httpFetchBuffer } from '../httpHelper.js';
 import { asyncHandler } from '../asyncHandler.js';
 import {
@@ -183,6 +202,18 @@ export async function handlePlaylistAndProxy(req: Request, res: Response): Promi
   const scriptPath = req.path.endsWith('.php') ? '/playlist.php' : '/playlist.m3u';
   const selfEndpoint = `${baseUrl}${scriptPath}`;
 
+  const sid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
+  const hasAdminSession = validateSession(sid, false).valid;
+
+  const callerIp = getCallerRawIp(req);
+  if (!hasAdminSession && isCallerIpBlocked(callerIp, user.publicServer.blockedIps)) {
+    res
+      .status(403)
+      .type('text/plain; charset=utf-8')
+      .send('# ERROR: Access from your IP address is restricted.\n');
+    return;
+  }
+
   // 1. Proxy Segment (?segment=ENC) — protected by installation-unique 64-char XOR key
   if (typeof req.query.segment === 'string' && req.query.segment) {
     const desc = decodeProxyTarget(req.query.segment, user.xor_key);
@@ -243,19 +274,118 @@ export async function handlePlaylistAndProxy(req: Request, res: Response): Promi
     return;
   }
 
-  // Check optional Playlist Access Token (allow authenticated Web STB sessions automatically)
+  // Resolve Caller Role for /playlist.m3u (Admin vs Client Token/Cookie vs Public Server)
+  const providedAdminToken = typeof req.query.token === 'string' ? req.query.token : '';
+  const providedClientToken = typeof req.query.ctoken === 'string' ? req.query.ctoken.trim() : '';
+  const isAdminCaller =
+    hasAdminSession ||
+    Boolean(providedAdminToken && user.playlistToken && providedAdminToken === user.playlistToken);
+
+  let matchedClient: ClientAccount | undefined;
+  let clientSessionKey: string | undefined;
+
+  if (!isAdminCaller) {
+    if (user.publicServer.maintenanceMode) {
+      res
+        .status(503)
+        .type('text/plain; charset=utf-8')
+        .send(`# MAINTENANCE: ${user.publicServer.maintenanceMessage}\n`);
+      return;
+    }
+
+    if (providedClientToken) {
+      const found = user.clientAccounts.find((c) => c.playlistToken === providedClientToken);
+      if (!found || !found.enabled || isClientAccountExpired(found) || !found.allowM3u) {
+        res
+          .status(403)
+          .type('text/plain; charset=utf-8')
+          .send('# ERROR: Invalid, suspended, or expired client playlist token.\n');
+        return;
+      }
+      matchedClient = found;
+      clientSessionKey = `ctok:${found.id}`;
+    } else {
+      const csid = req.cookies?.[CLIENT_SESSION_COOKIE_NAME] as string | undefined;
+      const cCheck = validateClientSession(csid, false);
+      if (cCheck.valid && cCheck.client) {
+        matchedClient = cCheck.client;
+        clientSessionKey = csid;
+      }
+    }
+
+    if (matchedClient) {
+      const vKey = computeViewerKey(req, 'client', clientSessionKey, matchedClient.id);
+      if (isViewerKeyKicked(vKey)) {
+        res.status(403).type('text/plain; charset=utf-8').send('# ERROR: Session disconnected by administrator.\n');
+        return;
+      }
+      if (
+        matchedClient.maxConnections > 0 &&
+        countActiveConnectionsForClient(matchedClient.id, vKey) >= matchedClient.maxConnections
+      ) {
+        res
+          .status(429)
+          .type('text/plain; charset=utf-8')
+          .send(`# ERROR: Max concurrent connections (${matchedClient.maxConnections}) reached.\n`);
+        return;
+      }
+    }
+  }
+
+  const isSingleChannelPlayback = typeof req.query.id === 'string';
+  const isAuthorizedPublicViewer =
+    !isAdminCaller &&
+    !matchedClient &&
+    user.publicServer.serverMode === 'public' &&
+    (isSingleChannelPlayback || user.publicServer.allowPublicM3uDownload);
+
+  if (isAuthorizedPublicViewer) {
+    const pubKey = computeViewerKey(req, 'public');
+    if (isViewerKeyKicked(pubKey)) {
+      res.status(403).type('text/plain; charset=utf-8').send('# ERROR: Connection paused by administrator.\n');
+      return;
+    }
+    if (
+      user.publicServer.maxPublicViewers > 0 &&
+      countActivePublicViewers(pubKey) >= user.publicServer.maxPublicViewers
+    ) {
+      res.status(429).type('text/plain; charset=utf-8').send('# ERROR: Public server viewer limit reached.\n');
+      return;
+    }
+  }
+
+  // Enforce Playlist Access Token (allow Admin, authenticated Client, or authorized Public viewer)
   if (user.playlistTokenEnabled) {
-    const sid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
-    const hasValidSession = validateSession(sid, false).valid;
-    const providedToken = typeof req.query.token === 'string' ? req.query.token : '';
-    if (!hasValidSession && providedToken !== user.playlistToken) {
+    const clientPermittedForM3u = Boolean(
+      matchedClient && (isSingleChannelPlayback || matchedClient.allowM3u)
+    );
+    if (!isAdminCaller && !clientPermittedForM3u && !isAuthorizedPublicViewer) {
       res
         .status(403)
         .type('text/plain; charset=utf-8')
         .send('# ERROR: Invalid or missing playlist access token.\n');
       return;
     }
+  } else if (
+    !isAdminCaller &&
+    matchedClient &&
+    !isSingleChannelPlayback &&
+    !matchedClient.allowM3u
+  ) {
+    res
+      .status(403)
+      .type('text/plain; charset=utf-8')
+      .send('# ERROR: M3U download is disabled for this client account.\n');
+    return;
   }
+
+  const effectiveAdultFilter = isAdminCaller
+    ? user.adultFilterEnabled
+    : matchedClient
+    ? !matchedClient.allowAdult
+    : user.publicServer.enforceAdultFilterOnPublic;
+
+  const enforcePortalScope = !isAdminCaller && Boolean(matchedClient || isAuthorizedPublicViewer);
 
   // 5. Resolve & Stream Channel (?id=CHANNEL_ID)
   if (typeof req.query.id === 'string') {
@@ -272,13 +402,23 @@ export async function handlePlaylistAndProxy(req: Request, res: Response): Promi
       return;
     }
 
-    if (user.adultFilterEnabled) {
-      const chStore = loadChannelsForPortal(portal.id);
-      const chObj = chStore?.channels.find((c) => c.id === channelId);
-      if (chObj && isAdultChannel(chObj)) {
-        res.status(403).type('text/plain').send('Blocked by Parental Control / Adult Filter');
+    if (enforcePortalScope) {
+      const allowedIds = getAllowedPortalIdsForViewer(
+        user,
+        loadPortalsState(),
+        matchedClient
+      );
+      if (!allowedIds.includes(portal.id)) {
+        res.status(403).type('text/plain').send('Access to this portal is not permitted.');
         return;
       }
+    }
+
+    const chStore = loadChannelsForPortal(portal.id);
+    const chObj = chStore?.channels.find((c) => c.id === channelId);
+    if (effectiveAdultFilter && chObj && isAdultChannel(chObj)) {
+      res.status(403).type('text/plain').send('Blocked by Parental Control / Adult Filter');
+      return;
     }
 
     const resolved = await resolveChannelStreamUrl(portal, channelId, req);
@@ -287,12 +427,56 @@ export async function handlePlaylistAndProxy(req: Request, res: Response): Promi
       return;
     }
 
-    const forceProxy = req.query.force_proxy === '1';
+    const hideRawFromCaller =
+      !isAdminCaller && Boolean(user.publicServer.hideUpstreamUrlsFromClients);
+    const forceProxy = req.query.force_proxy === '1' || hideRawFromCaller;
     const forceDirect = req.query.direct === '1' && !forceProxy;
     const effectiveStreamProxy = resolveEffectiveProxyUrl(portal, 'stream');
     const proxyEnabled =
       !forceDirect &&
       (forceProxy || user.stream_proxy === 'active' || Boolean(effectiveStreamProxy));
+
+    // Record live playback telemetry in Admin Control Panel
+    if (matchedClient) {
+      matchedClient.lastSeenAt = new Date().toISOString();
+      matchedClient.lastIp = callerIp;
+      saveUserAccount(user);
+      recordViewerActivity({
+        req,
+        role: 'client',
+        clientId: matchedClient.id,
+        username: matchedClient.username,
+        sessionIdentifier: clientSessionKey,
+        portalId: portal.id,
+        portalName: portal.name,
+        channelId,
+        channelName: resolved.channel?.name || chObj?.name || channelId,
+        deliveryMode: proxyEnabled ? 'XOR Proxy' : '302 Direct',
+      });
+    } else if (isAdminCaller) {
+      recordViewerActivity({
+        req,
+        role: 'admin',
+        username: user.username,
+        sessionIdentifier: sid || 'm3u_admin',
+        portalId: portal.id,
+        portalName: portal.name,
+        channelId,
+        channelName: resolved.channel?.name || chObj?.name || channelId,
+        deliveryMode: proxyEnabled ? 'XOR Proxy' : '302 Direct',
+      });
+    } else {
+      recordViewerActivity({
+        req,
+        role: 'public',
+        username: 'Public Viewer',
+        portalId: portal.id,
+        portalName: portal.name,
+        channelId,
+        channelName: resolved.channel?.name || chObj?.name || channelId,
+        deliveryMode: proxyEnabled ? 'XOR Proxy' : '302 Direct',
+      });
+    }
 
     if (proxyEnabled) {
       const kind = inferStreamKind(
@@ -342,7 +526,26 @@ export async function handlePlaylistAndProxy(req: Request, res: Response): Promi
 
   // 6. Generate Universal or Kodi-Compatible M3U8 Playlist
   const portalIdParam = typeof req.query.portal === 'string' ? req.query.portal : undefined;
-  const portal = getPortalById(portalIdParam);
+  let portal = getPortalById(portalIdParam);
+  if (enforcePortalScope) {
+    const portalsState = loadPortalsState();
+    const allowedIds = getAllowedPortalIdsForViewer(user, portalsState, matchedClient);
+    if (portal && !allowedIds.includes(portal.id)) {
+      if (portalIdParam) {
+        res
+          .status(403)
+          .type('text/plain; charset=utf-8')
+          .send('# ERROR: Access to this portal is not permitted for your account.\n');
+        return;
+      }
+      portal =
+        portalsState.portals.find(
+          (p) => p.id === user.publicServer.defaultPortalId && allowedIds.includes(p.id)
+        ) ||
+        portalsState.portals.find((p) => allowedIds.includes(p.id)) ||
+        null;
+    }
+  }
   if (!portal) {
     res
       .status(503)
@@ -360,6 +563,22 @@ export async function handlePlaylistAndProxy(req: Request, res: Response): Promi
     return;
   }
 
+  if (matchedClient) {
+    matchedClient.lastSeenAt = new Date().toISOString();
+    matchedClient.lastIp = callerIp;
+    saveUserAccount(user);
+    recordViewerActivity({
+      req,
+      role: 'client',
+      clientId: matchedClient.id,
+      username: matchedClient.username,
+      sessionIdentifier: clientSessionKey,
+      portalId: portal.id,
+      portalName: portal.name,
+      deliveryMode: 'M3U Playlist',
+    });
+  }
+
   const filterGroup = typeof req.query.group === 'string' ? req.query.group.trim() : '';
   const onlyFavorites = req.query.fav === '1';
   const kodiMode =
@@ -369,7 +588,7 @@ export async function handlePlaylistAndProxy(req: Request, res: Response): Promi
 
   const baseFiltered = store.channels.filter((ch) => {
     if (!ch.cmd || !ch.id) return false;
-    if (user.adultFilterEnabled && isAdultChannel(ch)) return false;
+    if (effectiveAdultFilter && isAdultChannel(ch)) return false;
     if (onlyFavorites && !favSet.has(ch.id)) return false;
     if (filterGroup && ch.genre_name.toLowerCase() !== filterGroup.toLowerCase()) return false;
     return true;
@@ -396,8 +615,10 @@ export async function handlePlaylistAndProxy(req: Request, res: Response): Promi
   res.setHeader('Pragma', 'no-cache');
   res.setHeader('Access-Control-Allow-Origin', '*');
 
-  const directMode = req.query.direct === '1';
-  const proxyOn = !directMode && user.stream_proxy === 'active';
+  const hideRawFromCaller =
+    !isAdminCaller && Boolean(user.publicServer.hideUpstreamUrlsFromClients);
+  const directMode = req.query.direct === '1' && !hideRawFromCaller;
+  const proxyOn = !directMode && (user.stream_proxy === 'active' || hideRawFromCaller);
   const lines: string[] = [
     kodiMode ? '#EXTM3U catchup="default"' : '#EXTM3U',
     '#',
@@ -424,7 +645,9 @@ export async function handlePlaylistAndProxy(req: Request, res: Response): Promi
     if (directMode) {
       params.set('direct', '1');
     }
-    if (user.playlistTokenEnabled && user.playlistToken) {
+    if (matchedClient && matchedClient.playlistToken) {
+      params.set('ctoken', matchedClient.playlistToken);
+    } else if (isAdminCaller && user.playlistTokenEnabled && user.playlistToken) {
       params.set('token', user.playlistToken);
     }
     const streamLink = `${selfEndpoint}?${params.toString()}`;
@@ -668,8 +891,9 @@ export function createPlayerApiRouter(): Router {
   // Protected Web STB Player Stream Resolver (returns stream + DRM + header proxy hints)
   router.get(
     '/player/resolve/:portalId/:channelId',
-    requireAuth,
+    requireViewerAccess,
     asyncHandler(async (req, res) => {
+      const access = (req as Request & { viewerAccess?: ResolvedViewerAccess }).viewerAccess;
       const portal = getPortalById(req.params.portalId);
       if (!portal) {
         res.status(404).json({ error: 'Portal not found.' });
@@ -677,18 +901,38 @@ export function createPlayerApiRouter(): Router {
       }
 
       const channelId = String(req.params.channelId || '');
-      const user = loadUserAccount();
+      const user = access?.user || loadUserAccount();
+      const isAdminViewer = access?.role === 'admin';
 
-      if (user?.adultFilterEnabled) {
-        const chStore = loadChannelsForPortal(portal.id);
-        const chObj = chStore?.channels.find((c) => c.id === channelId);
-        if (chObj && isAdultChannel(chObj)) {
+      if (!isAdminViewer && user) {
+        const allowedIds = getAllowedPortalIdsForViewer(
+          user,
+          loadPortalsState(),
+          access?.client
+        );
+        if (!allowedIds.includes(portal.id)) {
           res.status(403).json({
             success: false,
-            error: 'Blocked by Parental Control (18+ Adult Filter is active).',
+            error: 'Access to this portal is not permitted.',
           });
           return;
         }
+      }
+
+      const effectiveAdultFilter = isAdminViewer
+        ? Boolean(user?.adultFilterEnabled)
+        : access?.role === 'client'
+        ? !access.client?.allowAdult
+        : Boolean(user?.publicServer.enforceAdultFilterOnPublic);
+
+      const chStore = loadChannelsForPortal(portal.id);
+      const chObj = chStore?.channels.find((c) => c.id === channelId);
+      if (effectiveAdultFilter && chObj && isAdultChannel(chObj)) {
+        res.status(403).json({
+          success: false,
+          error: 'Blocked by Parental Control (18+ Adult Filter is active).',
+        });
+        return;
       }
 
       const resolved = await resolveChannelStreamUrl(portal, channelId, req);
@@ -700,10 +944,15 @@ export function createPlayerApiRouter(): Router {
         return;
       }
 
+      const hideRawUrls =
+        !isAdminViewer && Boolean(user?.publicServer.hideUpstreamUrlsFromClients);
+
       const drm = resolved.channel?.drm;
       const effectiveStreamProxy = resolveEffectiveProxyUrl(portal, 'stream');
       const proxyEnabled =
-        user?.stream_proxy === 'active' || Boolean(effectiveStreamProxy);
+        hideRawUrls ||
+        user?.stream_proxy === 'active' ||
+        Boolean(effectiveStreamProxy);
       const isDirectHttps = /^https:\/\//i.test(resolved.url);
       const streamKind = inferStreamKind(
         resolved.url,
@@ -711,10 +960,12 @@ export function createPlayerApiRouter(): Router {
         resolved.channel?.manifestType
       );
       const requiresHeaderProxy =
+        hideRawUrls ||
         Boolean(
           resolved.streamHeaders && Object.keys(resolved.streamHeaders).length > 0
-        ) || Boolean(effectiveStreamProxy);
-      const useClientIpLowLatency = user?.useClientIpLowLatency !== false;
+        ) ||
+        Boolean(effectiveStreamProxy);
+      const useClientIpLowLatency = !hideRawUrls && user?.useClientIpLowLatency !== false;
       const preferDirectUserIp = Boolean(
         useClientIpLowLatency && !portal.isDemo && !requiresHeaderProxy
       );
@@ -739,12 +990,48 @@ export function createPlayerApiRouter(): Router {
         }
         clientDrm = {
           ...drm,
+          ...(hideRawUrls ? { licenseUrl: '' } : {}),
           proxiedLicenseUrl,
         };
       }
 
+      const proxyQuery = new URLSearchParams({
+        id: channelId,
+        portal: portal.id,
+        force_proxy: '1',
+      });
+      if (access?.role === 'client' && access.client?.playlistToken) {
+        proxyQuery.set('ctoken', access.client.playlistToken);
+      }
+
       // Relative URL so browser always uses its current origin/preview host
-      const proxyStreamUrl = `/playlist.m3u?id=${encodeURIComponent(channelId)}&portal=${encodeURIComponent(portal.id)}&force_proxy=1`;
+      const proxyStreamUrl = `/playlist.m3u?${proxyQuery.toString()}`;
+
+      // Track live playback in Admin Control Panel
+      if (access) {
+        if (access.role === 'client' && access.client && user) {
+          access.client.lastSeenAt = new Date().toISOString();
+          access.client.lastIp = getCallerRawIp(req);
+          saveUserAccount(user);
+        }
+        recordViewerActivity({
+          req,
+          role: access.role || 'public',
+          clientId: access.client?.id,
+          username:
+            access.role === 'admin'
+              ? user?.username || 'admin'
+              : access.role === 'client'
+              ? access.client?.username || 'client'
+              : 'Public Guest',
+          sessionIdentifier: access.sessionId,
+          portalId: portal.id,
+          portalName: portal.name,
+          channelId,
+          channelName: resolved.channel?.name || chObj?.name || channelId,
+          deliveryMode: preferDirectUserIp ? 'Direct User-IP' : 'XOR Proxy',
+        });
+      }
 
       res.json({
         success: true,
@@ -757,8 +1044,8 @@ export function createPlayerApiRouter(): Router {
         detectedClientIp,
         requiresHeaderProxy,
         proxyStreamUrl,
-        directStreamUrl: resolved.url,
-        isDirectHttps,
+        directStreamUrl: hideRawUrls ? proxyStreamUrl : resolved.url,
+        isDirectHttps: hideRawUrls ? true : isDirectHttps,
         streamKind,
         drm: clientDrm,
       });

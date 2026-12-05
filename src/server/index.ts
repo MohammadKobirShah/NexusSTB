@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import { HOST, IS_PROD, PORT } from './config.js';
 import { createDemoPortalRouter } from './demoPortal.js';
 import { createAuthRouter, requireAuth } from './routes/auth.js';
+import { createAdminRouter } from './routes/admin.js';
 import { createPortalsRouter } from './routes/portals.js';
 import { createPlayerApiRouter, handlePlaylistAndProxy } from './routes/playlist.js';
 import { asyncHandler } from './asyncHandler.js';
@@ -98,6 +99,7 @@ export async function createApp() {
 
   // Core API Routes
   app.use('/api/auth', createAuthRouter());
+  app.use('/api/admin', createAdminRouter());
   app.use('/api/portals', createPortalsRouter());
   app.use('/api', createPlayerApiRouter());
 

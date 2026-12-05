@@ -10,19 +10,34 @@ import {
   LogIn,
   Radio,
   AlertCircle,
+  ArrowLeft,
+  Globe,
 } from 'lucide-react';
 import { api } from '../api';
-import type { UserState } from '../types';
+import type {
+  ClientSessionState,
+  PublicServerInfo,
+  UserState,
+} from '../types';
 
 interface AuthScreenProps {
   isSetup: boolean;
   expiredNotice?: boolean;
-  onAuthenticated: (user: UserState) => void;
+  publicConfig?: PublicServerInfo | null;
+  onBackToPublicTv?: () => void;
+  onAuthenticated: (payload: {
+    role: 'admin' | 'client';
+    user?: UserState;
+    client?: ClientSessionState;
+    publicConfig?: PublicServerInfo;
+  }) => void;
 }
 
 export const AuthScreen: React.FC<AuthScreenProps> = ({
   isSetup,
   expiredNotice,
+  publicConfig,
+  onBackToPublicTv,
   onAuthenticated,
 }) => {
   const [username, setUsername] = useState('');
@@ -33,15 +48,32 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
     expiredNotice ? 'Session expired due to inactivity. Please sign in again.' : null
   );
 
+  const brandTitle =
+    !isSetup && publicConfig?.serverTitle ? publicConfig.serverTitle : 'NexusSTB';
+  const brandSubtitle =
+    !isSetup && publicConfig?.serverSubtitle
+      ? publicConfig.serverSubtitle
+      : 'Stalker Portal Manager & Web Set-Top Box';
+  const brandLogo =
+    !isSetup && publicConfig?.logoUrl ? publicConfig.logoUrl : '/logo.png';
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
     setLoading(true);
     try {
-      const res = isSetup
-        ? await api.setupAccount(username, password)
-        : await api.login(username, password);
-      onAuthenticated(res.user);
+      if (isSetup) {
+        const res = await api.setupAccount(username, password);
+        onAuthenticated({ role: 'admin', user: res.user });
+      } else {
+        const res = await api.login(username, password);
+        onAuthenticated({
+          role: res.role,
+          user: res.user,
+          client: res.client,
+          publicConfig: res.publicConfig,
+        });
+      }
     } catch (err) {
       setError((err as Error).message || 'Authentication failed');
     } finally {
@@ -56,25 +88,29 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
         <div className="relative overflow-hidden rounded-3xl bg-gradient-to-r from-sky-600 via-blue-600 to-indigo-600 p-5 shadow-[0_24px_60px_-12px_rgba(14,165,233,0.35)] border border-white/20">
           <div className="flex items-center gap-4">
             <img
-              src="/logo.png"
-              alt="NexusSTB"
+              src={brandLogo}
+              alt={brandTitle}
               className="w-12 h-12 rounded-2xl shadow-lg ring-1 ring-white/25 object-cover bg-slate-950"
             />
             <div>
               <div className="flex items-center gap-2">
-                <h1 className="text-xl font-extrabold tracking-tight text-white">NexusSTB</h1>
+                <h1 className="text-xl font-extrabold tracking-tight text-white">
+                  {brandTitle}
+                </h1>
                 <span className="text-[10px] font-mono uppercase tracking-wider px-2 py-0.5 rounded-full bg-white/15 text-sky-100 border border-white/20">
                   v2.1
                 </span>
               </div>
-              <p className="text-xs text-sky-100/85 mt-0.5">
-                Stalker Portal Manager &amp; Web Set-Top Box
-              </p>
+              <p className="text-xs text-sky-100/85 mt-0.5 line-clamp-1">{brandSubtitle}</p>
             </div>
             <div className="ml-auto">
               <span className="inline-flex items-center gap-1.5 text-xs font-semibold px-3 py-1 rounded-full bg-slate-950/35 text-white border border-white/15">
                 <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
-                {isSetup ? 'First-Run Setup' : 'Locked'}
+                {isSetup
+                  ? 'First-Run Setup'
+                  : publicConfig?.serverMode === 'client_accounts'
+                  ? 'Client Portal'
+                  : 'Sign In'}
               </span>
             </div>
           </div>
@@ -94,12 +130,14 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
             </div>
             <div>
               <h2 className="text-sm font-semibold text-slate-100">
-                {isSetup ? 'Create Administrator Account' : 'Sign In to NexusSTB'}
+                {isSetup
+                  ? 'Create Administrator Account'
+                  : `Sign In to ${brandTitle}`}
               </h2>
               <p className="text-xs text-slate-400">
                 {isSetup
                   ? 'One-time setup generates your unique 64-char XOR stream encryption key'
-                  : 'Enter your credentials to unlock portals & Live TV'}
+                  : 'Sign in with Administrator or Client Subscriber credentials'}
               </p>
             </div>
           </div>
@@ -177,6 +215,18 @@ export const AuthScreen: React.FC<AuthScreenProps> = ({
                 </>
               )}
             </button>
+
+            {onBackToPublicTv && (
+              <button
+                type="button"
+                onClick={onBackToPublicTv}
+                className="w-full py-2.5 px-4 rounded-xl bg-slate-900/90 hover:bg-slate-800 text-emerald-300 border border-emerald-500/30 font-semibold text-xs flex items-center justify-center gap-2 transition cursor-pointer"
+              >
+                <ArrowLeft className="w-3.5 h-3.5" />
+                <Globe className="w-3.5 h-3.5" />
+                <span>Return to Public Live TV (No Login Needed)</span>
+              </button>
+            )}
           </form>
 
           <div className="px-6 py-3.5 bg-slate-950/60 border-t border-slate-800/80 grid grid-cols-3 gap-2 text-[11px] text-slate-400">
