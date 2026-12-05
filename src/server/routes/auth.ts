@@ -1,12 +1,17 @@
 import crypto from 'node:crypto';
 import { Router, type Request, type Response, type NextFunction } from 'express';
 import {
+  CLIENT_SESSION_COOKIE_NAME,
   SESSION_COOKIE_NAME,
   SESSION_MAX_AGE_MS,
+  type ClientAccount,
+  type UserAccount,
+  createClientSession,
   createInitialUserAccount,
   createSession,
   destroySession,
   getPortalById,
+  isClientAccountExpired,
   loadChannelsForPortal,
   loadPortalsState,
   loadUserAccount,
@@ -16,8 +21,19 @@ import {
   saveChannelsForPortal,
   savePortalsState,
   saveUserAccount,
+  validateClientSession,
   validateSession,
 } from '../storage.js';
+import {
+  computeViewerKey,
+  countActiveConnectionsForClient,
+  countActivePublicViewers,
+  getCallerRawIp,
+  isCallerIpBlocked,
+  isViewerKeyKicked,
+  recordViewerActivity,
+  type ViewerRole,
+} from '../viewerTracker.js';
 import {
   generateRandomToken,
   generateXorKey,
@@ -54,6 +70,208 @@ function timingSafeStringMatch(a: string, b: string): boolean {
   return crypto.timingSafeEqual(ha, hb);
 }
 
+export interface ResolvedViewerAccess {
+  ok: boolean;
+  status?: number;
+  error?: string;
+  maintenance?: boolean;
+  role?: ViewerRole;
+  user?: UserAccount;
+  client?: ClientAccount;
+  sessionId?: string;
+  viewerKey?: string;
+}
+
+export function formatPublicServerInfo(user: UserAccount) {
+  const ps = user.publicServer;
+  return {
+    serverMode: ps.serverMode,
+    serverTitle: ps.serverTitle,
+    serverSubtitle: ps.serverSubtitle,
+    logoUrl: ps.logoUrl,
+    announcementEnabled: ps.announcementEnabled,
+    announcementText: ps.announcementText,
+    supportUrl: ps.supportUrl,
+    supportLabel: ps.supportLabel,
+    allowPublicPortalSwitch: ps.allowPublicPortalSwitch,
+    allowPublicM3uDownload: ps.allowPublicM3uDownload,
+    enforceAdultFilterOnPublic: ps.enforceAdultFilterOnPublic,
+    hideUpstreamUrlsFromClients: ps.hideUpstreamUrlsFromClients,
+    maintenanceMode: ps.maintenanceMode,
+    maintenanceMessage: ps.maintenanceMessage,
+  };
+}
+
+export function formatSafeClientSession(client: ClientAccount, user: UserAccount) {
+  return {
+    id: client.id,
+    username: client.username,
+    displayName: client.displayName || client.username,
+    expiresAt: client.expiresAt,
+    maxConnections: client.maxConnections,
+    allowM3u: client.allowM3u,
+    allowAdult: client.allowAdult,
+    playlistToken: client.allowM3u ? client.playlistToken : '',
+    primaryLanguage: user.primaryLanguage,
+    secondaryLanguage: user.secondaryLanguage,
+  };
+}
+
+export function resolveViewerAccess(
+  req: Request,
+  touchActivity = true
+): ResolvedViewerAccess {
+  const user = loadUserAccount();
+  if (!user) {
+    return { ok: false, status: 401, error: 'Server is not initialized.' };
+  }
+
+  // 1. Administrator / Host Session always has full priority
+  const sid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
+  const adminCheck = validateSession(sid, touchActivity);
+  if (adminCheck.valid) {
+    const viewerKey = computeViewerKey(req, 'admin', sid);
+    if (touchActivity) {
+      recordViewerActivity({
+        req,
+        role: 'admin',
+        username: user.username,
+        sessionIdentifier: sid,
+      });
+    }
+    return {
+      ok: true,
+      role: 'admin',
+      user,
+      sessionId: sid,
+      viewerKey,
+    };
+  }
+
+  // 2. IP Firewall Check for Non-Admin Traffic
+  const callerIp = getCallerRawIp(req);
+  if (isCallerIpBlocked(callerIp, user.publicServer.blockedIps)) {
+    return {
+      ok: false,
+      status: 403,
+      error: 'Access from your IP address has been restricted by the server administrator.',
+    };
+  }
+
+  // 3. Maintenance Mode Gate for Public & Client Viewers
+  if (user.publicServer.maintenanceMode) {
+    return {
+      ok: false,
+      status: 503,
+      maintenance: true,
+      error: user.publicServer.maintenanceMessage,
+    };
+  }
+
+  // 4. Authenticated Client Subscriber Session
+  const csid = req.cookies?.[CLIENT_SESSION_COOKIE_NAME] as string | undefined;
+  if (csid) {
+    const clientCheck = validateClientSession(csid, touchActivity);
+    if (clientCheck.valid && clientCheck.client) {
+      const client = clientCheck.client;
+      const viewerKey = computeViewerKey(req, 'client', csid, client.id);
+      if (isViewerKeyKicked(viewerKey)) {
+        return {
+          ok: false,
+          status: 403,
+          error: 'Your viewing session was disconnected by the administrator.',
+        };
+      }
+      if (
+        client.maxConnections > 0 &&
+        countActiveConnectionsForClient(client.id, viewerKey) >= client.maxConnections
+      ) {
+        return {
+          ok: false,
+          status: 429,
+          error: `Maximum concurrent device limit (${client.maxConnections}) reached for your account.`,
+        };
+      }
+      if (touchActivity) {
+        recordViewerActivity({
+          req,
+          role: 'client',
+          clientId: client.id,
+          username: client.username,
+          sessionIdentifier: csid,
+        });
+      }
+      return {
+        ok: true,
+        role: 'client',
+        user,
+        client,
+        sessionId: csid,
+        viewerKey,
+      };
+    }
+  }
+
+  // 5. Public Live TV Server Mode (Zero-Login Guest Access)
+  if (user.publicServer.serverMode === 'public') {
+    const viewerKey = computeViewerKey(req, 'public');
+    if (isViewerKeyKicked(viewerKey)) {
+      return {
+        ok: false,
+        status: 403,
+        error: 'Your connection was temporarily paused by the administrator.',
+      };
+    }
+    if (
+      user.publicServer.maxPublicViewers > 0 &&
+      countActivePublicViewers(viewerKey) >= user.publicServer.maxPublicViewers
+    ) {
+      return {
+        ok: false,
+        status: 429,
+        error: `Public server capacity (${user.publicServer.maxPublicViewers} viewers) is currently full.`,
+      };
+    }
+    if (touchActivity) {
+      recordViewerActivity({
+        req,
+        role: 'public',
+        username: 'Public Guest',
+      });
+    }
+    return {
+      ok: true,
+      role: 'public',
+      user,
+      viewerKey,
+    };
+  }
+
+  return {
+    ok: false,
+    status: 401,
+    error: 'Authentication required.',
+  };
+}
+
+export function requireViewerAccess(
+  req: Request,
+  res: Response,
+  next: NextFunction
+): void {
+  const access = resolveViewerAccess(req, true);
+  if (!access.ok) {
+    res.status(access.status || 401).json({
+      authenticated: false,
+      maintenance: Boolean(access.maintenance),
+      error: access.error || 'Authentication required.',
+    });
+    return;
+  }
+  (req as Request & { viewerAccess?: ResolvedViewerAccess }).viewerAccess = access;
+  next();
+}
+
 export function requireAuth(req: Request, res: Response, next: NextFunction): void {
   const sid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
   const check = validateSession(sid, true);
@@ -77,6 +295,7 @@ export function formatSafeUser(
   const detectedClientIp = extractViewerPublicIp(req);
   return {
     username: user.username,
+    role: 'admin' as const,
     streamProxy: user.stream_proxy === 'active',
     useClientIpLowLatency: user.useClientIpLowLatency !== false,
     detectedClientIp: detectedClientIp || null,
@@ -87,6 +306,8 @@ export function formatSafeUser(
       scope: user.outboundProxy?.scope || 'all',
       fallbacks: user.outboundProxy?.fallbacks || [],
     },
+    publicServer: formatPublicServerInfo(user),
+    clientAccountsCount: user.clientAccounts.length,
     xorKeyPreview: `${user.xor_key.slice(0, 8)}••••••••••••••••${user.xor_key.slice(-6)}`,
     playlistTokenEnabled: user.playlistTokenEnabled,
     playlistToken: user.playlistToken,
@@ -115,24 +336,85 @@ export function createAuthRouter(): Router {
       return;
     }
 
+    const publicConfig = formatPublicServerInfo(user);
+
+    // 1. Check Admin session
     const sid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
     const check = validateSession(sid, true);
-    if (!check.valid) {
-      if (sid) {
-        res.clearCookie(SESSION_COOKIE_NAME, { path: '/' });
-      }
+    if (check.valid) {
+      recordViewerActivity({
+        req,
+        role: 'admin',
+        username: user.username,
+        sessionIdentifier: sid,
+      });
+      res.json({
+        isSetupRequired: false,
+        authenticated: true,
+        role: 'admin',
+        user: formatSafeUser(user, req),
+        publicConfig,
+      });
+      return;
+    }
+    if (sid) {
+      res.clearCookie(SESSION_COOKIE_NAME, { path: '/' });
+    }
+
+    // 2. Check IP Firewall for non-admin
+    const callerIp = getCallerRawIp(req);
+    if (isCallerIpBlocked(callerIp, user.publicServer.blockedIps)) {
       res.json({
         isSetupRequired: false,
         authenticated: false,
+        ipBlocked: true,
+        publicConfig,
+      });
+      return;
+    }
+
+    // 3. Check Client Subscriber session
+    const csid = req.cookies?.[CLIENT_SESSION_COOKIE_NAME] as string | undefined;
+    if (csid) {
+      const clientCheck = validateClientSession(csid, true);
+      if (clientCheck.valid && clientCheck.client && !user.publicServer.maintenanceMode) {
+        recordViewerActivity({
+          req,
+          role: 'client',
+          clientId: clientCheck.client.id,
+          username: clientCheck.client.username,
+          sessionIdentifier: csid,
+        });
+        res.json({
+          isSetupRequired: false,
+          authenticated: true,
+          role: 'client',
+          client: formatSafeClientSession(clientCheck.client, user),
+          publicConfig,
+        });
+        return;
+      }
+      res.clearCookie(CLIENT_SESSION_COOKIE_NAME, { path: '/' });
+    }
+
+    // 4. Public Live TV Server mode (open access unless maintenance mode is active)
+    if (user.publicServer.serverMode === 'public') {
+      res.json({
+        isSetupRequired: false,
+        authenticated: false,
+        publicAccess: !user.publicServer.maintenanceMode,
+        role: 'public',
         expired: Boolean(check.expired),
+        publicConfig,
       });
       return;
     }
 
     res.json({
       isSetupRequired: false,
-      authenticated: true,
-      user: formatSafeUser(user, req),
+      authenticated: false,
+      expired: Boolean(check.expired),
+      publicConfig,
     });
   });
 
@@ -187,34 +469,124 @@ export function createAuthRouter(): Router {
       return;
     }
 
-    if (user.username !== username || !verifyPassword(password, user.passwordHash)) {
+    // 1. Administrator Login
+    if (user.username === username) {
+      if (!verifyPassword(password, user.passwordHash)) {
+        res.status(401).json({ error: 'Invalid username or password.' });
+        return;
+      }
+
+      const sid = createSession(user.username);
+      res.cookie(SESSION_COOKIE_NAME, sid, {
+        httpOnly: true,
+        sameSite: 'lax',
+        maxAge: SESSION_MAX_AGE_MS,
+        path: '/',
+      });
+      res.clearCookie(CLIENT_SESSION_COOKIE_NAME, { path: '/' });
+      recordViewerActivity({
+        req,
+        role: 'admin',
+        username: user.username,
+        sessionIdentifier: sid,
+      });
+
+      res.json({
+        success: true,
+        authenticated: true,
+        role: 'admin',
+        user: formatSafeUser(user, req),
+        publicConfig: formatPublicServerInfo(user),
+      });
+      return;
+    }
+
+    // 2. Client Subscriber Account Login
+    const callerIp = getCallerRawIp(req);
+    if (isCallerIpBlocked(callerIp, user.publicServer.blockedIps)) {
+      res.status(403).json({
+        error: 'Access from your IP address has been restricted by the administrator.',
+      });
+      return;
+    }
+
+    const client = user.clientAccounts.find(
+      (c) => c.username.toLowerCase() === username.toLowerCase()
+    );
+    if (!client || !verifyPassword(password, client.passwordHash)) {
       res.status(401).json({ error: 'Invalid username or password.' });
       return;
     }
 
-    const sid = createSession(user.username);
-    res.cookie(SESSION_COOKIE_NAME, sid, {
+    if (!client.enabled) {
+      res.status(403).json({
+        error: 'Your client account is currently suspended. Please contact the administrator.',
+      });
+      return;
+    }
+
+    if (isClientAccountExpired(client)) {
+      res.status(403).json({
+        error: 'Your subscription has expired. Please contact the administrator to renew.',
+      });
+      return;
+    }
+
+    if (user.publicServer.maintenanceMode) {
+      res.status(503).json({ error: user.publicServer.maintenanceMessage });
+      return;
+    }
+
+    const csid = createClientSession(client);
+    const viewerKey = computeViewerKey(req, 'client', csid, client.id);
+    if (
+      client.maxConnections > 0 &&
+      countActiveConnectionsForClient(client.id, viewerKey) >= client.maxConnections
+    ) {
+      res.status(429).json({
+        error: `Maximum concurrent device limit (${client.maxConnections}) reached for your account.`,
+      });
+      return;
+    }
+
+    client.lastSeenAt = new Date().toISOString();
+    client.lastIp = callerIp;
+    saveUserAccount(user);
+
+    res.cookie(CLIENT_SESSION_COOKIE_NAME, csid, {
       httpOnly: true,
       sameSite: 'lax',
       maxAge: SESSION_MAX_AGE_MS,
       path: '/',
     });
+    recordViewerActivity({
+      req,
+      role: 'client',
+      clientId: client.id,
+      username: client.username,
+      sessionIdentifier: csid,
+    });
 
     res.json({
       success: true,
       authenticated: true,
-      user: formatSafeUser(user, req),
+      role: 'client',
+      client: formatSafeClientSession(client, user),
+      publicConfig: formatPublicServerInfo(user),
     });
   });
 
   router.post('/logout', (req, res) => {
     const sid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
+    const csid = req.cookies?.[CLIENT_SESSION_COOKIE_NAME] as string | undefined;
     destroySession(sid);
+    destroySession(csid);
     res.clearCookie(SESSION_COOKIE_NAME, { path: '/' });
+    res.clearCookie(CLIENT_SESSION_COOKIE_NAME, { path: '/' });
     res.json({ success: true });
   });
 
-  router.post('/heartbeat', requireAuth, (_req, res) => {
+  router.post('/heartbeat', requireViewerAccess, (_req, res) => {
     res.json({ ok: true, ts: Date.now() });
   });
 

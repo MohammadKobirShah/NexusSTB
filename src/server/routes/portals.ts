@@ -1,10 +1,15 @@
-import { Router } from 'express';
+import { Router, type Request } from 'express';
 import crypto from 'node:crypto';
-import { requireAuth } from './auth.js';
+import {
+  requireAuth,
+  requireViewerAccess,
+  type ResolvedViewerAccess,
+} from './auth.js';
 import {
   type PortalConfig,
   clearAllPortals,
   deletePortal,
+  getAllowedPortalIdsForViewer,
   getPortalById,
   loadChannelsForPortal,
   loadPortalsState,
@@ -12,6 +17,7 @@ import {
   resolveEffectiveProxyUrl,
   resolveEffectiveViewerIp,
   sanitizePortalsStateForClient,
+  sanitizePortalsStateForViewer,
   saveChannelsForPortal,
   savePortalsState,
   updatePortalToken,
@@ -49,14 +55,18 @@ const epgCache = new Map<string, { expiresAt: number; data: EpgEntry[] }>();
 
 export function createPortalsRouter(): Router {
   const router = Router();
-  router.use(requireAuth);
 
-  router.get('/', (_req, res) => {
+  router.get('/', requireViewerAccess, (req, res) => {
+    const access = (req as Request & { viewerAccess?: ResolvedViewerAccess }).viewerAccess;
     const state = loadPortalsState();
-    res.json(sanitizePortalsStateForClient(state));
+    if (access?.role === 'admin') {
+      res.json(sanitizePortalsStateForClient(state));
+      return;
+    }
+    res.json(sanitizePortalsStateForViewer(state, access!.user!, access?.client));
   });
 
-  router.post('/compute-device', (req, res) => {
+  router.post('/compute-device', requireAuth, (req, res) => {
     const mac = sanitizeMacAddress(String(req.body?.mac || ''));
     const model = String(req.body?.model || 'MAG250').trim();
     const extras: DeviceExtras = req.body?.extras || {};
@@ -72,6 +82,7 @@ export function createPortalsRouter(): Router {
   // Connect & Auto-Sync Stalker Portal
   router.post(
     '/connect',
+    requireAuth,
     asyncHandler(async (req, res) => {
       const existingId = String(req.body?.id || '').trim();
       const rawName = String(req.body?.name || '').trim();
@@ -214,6 +225,7 @@ export function createPortalsRouter(): Router {
   // 1-Click Connect Built-in Demo STB Portal
   router.post(
     '/demo',
+    requireAuth,
     asyncHandler(async (_req, res) => {
       const state = loadPortalsState();
       const existingDemo = state.portals.find((p) => p.isDemo);
@@ -265,6 +277,7 @@ export function createPortalsRouter(): Router {
   // Import External M3U Playlist (URL or raw text)
   router.post(
     '/import-m3u',
+    requireAuth,
     asyncHandler(async (req, res) => {
       const name = String(req.body?.name || '').trim();
       const m3uUrl = String(req.body?.url || '').trim();
@@ -368,7 +381,7 @@ export function createPortalsRouter(): Router {
   );
 
   // Activate Portal
-  router.post('/:portalId/activate', (req, res) => {
+  router.post('/:portalId/activate', requireAuth, (req, res) => {
     const portalId = String(req.params.portalId || '');
     const state = loadPortalsState();
     const found = state.portals.find((p) => p.id === portalId);
@@ -385,6 +398,7 @@ export function createPortalsRouter(): Router {
   // Resync Channels for Portal
   router.post(
     '/:portalId/sync',
+    requireAuth,
     asyncHandler(async (req, res) => {
       const portal = getPortalById(req.params.portalId);
       if (!portal) {
@@ -477,18 +491,41 @@ export function createPortalsRouter(): Router {
   // Get Channels for Portal (Enforces Adult Filter, Bangla -> Hindi Priority & Lazy Wake-Up Sync!)
   router.get(
     '/:portalId/channels',
+    requireViewerAccess,
     asyncHandler(async (req, res) => {
       res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
       res.setHeader('Pragma', 'no-cache');
 
+      const access = (req as Request & { viewerAccess?: ResolvedViewerAccess }).viewerAccess;
       const portal = getPortalById(req.params.portalId);
       if (!portal) {
         res.status(404).json({ error: 'Portal not found.' });
         return;
       }
 
-      const user = loadUserAccount();
-      const adultFilterOn = user ? user.adultFilterEnabled : true;
+      const user = access?.user || loadUserAccount();
+      if (access && access.role !== 'admin' && user) {
+        const allowedIds = getAllowedPortalIdsForViewer(
+          user,
+          loadPortalsState(),
+          access.client
+        );
+        if (!allowedIds.includes(portal.id)) {
+          res.status(403).json({ error: 'Access to this portal is not permitted.' });
+          return;
+        }
+      }
+
+      const isAdminViewer = access?.role === 'admin';
+      const adultFilterOn = isAdminViewer
+        ? Boolean(user ? user.adultFilterEnabled : true)
+        : access?.role === 'client'
+        ? !access.client?.allowAdult
+        : Boolean(user ? user.publicServer.enforceAdultFilterOnPublic : true);
+
+      const hideRawUrls =
+        !isAdminViewer && Boolean(user?.publicServer.hideUpstreamUrlsFromClients);
+
       const primaryLang = user?.primaryLanguage || 'bangla';
       const secondaryLang = user?.secondaryLanguage || 'hindi';
 
@@ -537,11 +574,13 @@ export function createPortalsRouter(): Router {
           );
           clientDrm = {
             ...clientDrm,
+            ...(hideRawUrls ? { licenseUrl: '' } : {}),
             proxiedLicenseUrl: `/api/drm/license?lic=${encLic}`,
           };
         }
         enriched.push({
           ...ch,
+          ...(hideRawUrls ? { cmd: 'protected://stream' } : {}),
           ...(clientDrm ? { drm: clientDrm } : {}),
           censored: adult,
           lang: ch.lang && ch.lang !== 'other' ? ch.lang : detectChannelLanguage(ch),
@@ -576,11 +615,24 @@ export function createPortalsRouter(): Router {
   // Get Short EPG for Channel (supports ?tz=Asia/Dhaka to localize time/timeTo to user's timezone)
   router.get(
     '/:portalId/epg/:channelId',
+    requireViewerAccess,
     asyncHandler(async (req, res) => {
+      const access = (req as Request & { viewerAccess?: ResolvedViewerAccess }).viewerAccess;
       const portal = getPortalById(req.params.portalId);
       if (!portal || portal.type !== 'stalker') {
         res.json({ epg: [] });
         return;
+      }
+      if (access && access.role !== 'admin' && access.user) {
+        const allowedIds = getAllowedPortalIdsForViewer(
+          access.user,
+          loadPortalsState(),
+          access.client
+        );
+        if (!allowedIds.includes(portal.id)) {
+          res.status(403).json({ error: 'Access to this portal is not permitted.' });
+          return;
+        }
       }
 
       const rawTz = String(req.query.tz || req.headers['x-client-timezone'] || '').trim();
@@ -649,14 +701,14 @@ export function createPortalsRouter(): Router {
   );
 
   // Delete single portal
-  router.delete('/:portalId', (req, res) => {
+  router.delete('/:portalId', requireAuth, (req, res) => {
     const state = deletePortal(req.params.portalId);
     scheduleCloudVaultSync();
     res.json({ success: true, state: sanitizePortalsStateForClient(state) });
   });
 
   // Clear all portals
-  router.delete('/', (_req, res) => {
+  router.delete('/', requireAuth, (_req, res) => {
     clearAllPortals();
     scheduleCloudVaultSync();
     res.json({

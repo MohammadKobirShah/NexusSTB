@@ -63,6 +63,11 @@ interface StbWorkspaceProps {
   } | null>;
   isMuted: boolean;
   setIsMuted: React.Dispatch<React.SetStateAction<boolean>>;
+  isViewerMode?: boolean;
+  clientToken?: string;
+  allowStreamExport?: boolean;
+  serverBrandTitle?: string;
+  onOpenAdminLogin?: () => void;
 }
 
 export const StbWorkspace: React.FC<StbWorkspaceProps> = ({
@@ -82,6 +87,11 @@ export const StbWorkspace: React.FC<StbWorkspaceProps> = ({
   remoteActionsRef,
   isMuted,
   setIsMuted,
+  isViewerMode = false,
+  clientToken,
+  allowStreamExport = true,
+  serverBrandTitle,
+  onOpenAdminLogin,
 }) => {
   const [selectedCategory, setSelectedCategory] = useState<string>('__ALL__');
   const [searchQuery, setSearchQuery] = useState('');
@@ -669,52 +679,80 @@ export const StbWorkspace: React.FC<StbWorkspaceProps> = ({
             </div>
           </div>
           <h2 className="text-lg sm:text-xl font-extrabold tracking-tight text-white mb-2">
-            Welcome to NexusSTB Live TV
+            Welcome to {serverBrandTitle || 'NexusSTB'} Live TV
           </h2>
-          <p className="text-xs sm:text-sm text-slate-400 leading-relaxed mb-6">
-            Adaptive Live TV Player crafted for <strong>Mobile Touch</strong>,{' '}
-            <strong>Smart TV D-Pad</strong>, and <strong>PC Workstation</strong>. Connect
-            your Stalker Portal or launch the built-in Demo STB Bouquet instantly.
-          </p>
-
-          <div className="flex flex-col sm:flex-row items-center justify-center gap-3">
-            <button
-              type="button"
-              disabled={demoLoading}
-              onClick={async () => {
-                setDemoLoading(true);
-                try {
-                  await onLaunchDemo();
-                } finally {
-                  setDemoLoading(false);
-                }
-              }}
-              className="nexus-press w-full sm:w-auto px-5 py-3 rounded-xl bg-gradient-to-r from-sky-500 via-blue-500 to-indigo-600 hover:from-sky-400 hover:to-indigo-500 text-white font-bold text-sm shadow-[0_8px_28px_-6px_rgba(56,189,248,0.5)] flex items-center justify-center gap-2 cursor-pointer"
-            >
-              {demoLoading ? (
-                <span className="w-4 h-4 border-2 border-white/30 border-t-white rounded-full animate-spin" />
-              ) : (
-                <Sparkles className="w-4 h-4" />
+          {isViewerMode ? (
+            <>
+              <p className="text-xs sm:text-sm text-slate-400 leading-relaxed mb-6">
+                No Live TV bouquets have been published on this server yet. Please check
+                back shortly, or sign in as Administrator to connect a playlist.
+              </p>
+              {onOpenAdminLogin && (
+                <div className="flex items-center justify-center">
+                  <button
+                    type="button"
+                    onClick={onOpenAdminLogin}
+                    className="nexus-press px-5 py-3 rounded-xl bg-slate-900/90 hover:bg-slate-800 text-slate-100 border border-white/15 hover:border-sky-400/40 font-semibold text-sm flex items-center justify-center gap-2 cursor-pointer"
+                  >
+                    <Plug className="w-4 h-4 text-sky-400" />
+                    <span>Administrator Sign In</span>
+                  </button>
+                </div>
               )}
-              <span>Launch Demo STB Bouquet</span>
-            </button>
+            </>
+          ) : (
+            <>
+              <p className="text-xs sm:text-sm text-slate-400 leading-relaxed mb-6">
+                Adaptive Live TV Player crafted for <strong>Mobile Touch</strong>,{' '}
+                <strong>Smart TV D-Pad</strong>, and <strong>PC Workstation</strong>.
+                Connect your Stalker Portal or launch the built-in Demo STB Bouquet
+                instantly.
+              </p>
 
-            <button
-              type="button"
-              onClick={onGoToPortals}
-              className="nexus-press w-full sm:w-auto px-5 py-3 rounded-xl bg-slate-900/90 hover:bg-slate-800 text-slate-100 border border-white/10 hover:border-sky-400/35 font-semibold text-sm flex items-center justify-center gap-2 cursor-pointer"
-            >
-              <Plug className="w-4 h-4 text-sky-400" />
-              <span>Connect Stalker Portal</span>
-            </button>
-          </div>
+              <div className="flex flex-col sm:flex-row items-center justify-center gap-3">
+                <button
+                  type="button"
+                  disabled={demoLoading}
+                  onClick={async () => {
+                    setDemoLoading(true);
+                    try {
+                      await onLaunchDemo();
+                    } finally {
+                      setDemoLoading(false);
+                    }
+                  }}
+                  className="nexus-press w-full sm:w-auto px-5 py-3 rounded-xl bg-gradient-to-r from-sky-500 via-blue-500 to-indigo-600 hover:from-sky-400 hover:to-indigo-500 text-white font-bold text-sm shadow-[0_8px_28px_-6px_rgba(56,189,248,0.5)] flex items-center justify-center gap-2 cursor-pointer"
+                >
+                  {demoLoading ? (
+                    <span className="w-4 h-4 border-2 border-white/30 border-t-white rounded-full animate-spin" />
+                  ) : (
+                    <Sparkles className="w-4 h-4" />
+                  )}
+                  <span>Launch Demo STB Bouquet</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={onGoToPortals}
+                  className="nexus-press w-full sm:w-auto px-5 py-3 rounded-xl bg-slate-900/90 hover:bg-slate-800 text-slate-100 border border-white/10 hover:border-sky-400/35 font-semibold text-sm flex items-center justify-center gap-2 cursor-pointer"
+                >
+                  <Plug className="w-4 h-4 text-sky-400" />
+                  <span>Connect Stalker Portal</span>
+                </button>
+              </div>
+            </>
+          )}
         </div>
       </div>
     );
   }
 
   const m3uStreamDirectLink = activeChannel
-    ? `${window.location.origin}/playlist.m3u?id=${encodeURIComponent(activeChannel.id)}&portal=${encodeURIComponent(activePortal.id)}`
+    ? `${window.location.origin}/playlist.m3u?id=${encodeURIComponent(
+        activeChannel.id
+      )}&portal=${encodeURIComponent(activePortal.id)}${
+        clientToken ? `&ctoken=${encodeURIComponent(clientToken)}` : ''
+      }`
     : '';
 
   const mobileCategoryPills = [
@@ -874,38 +912,40 @@ export const StbWorkspace: React.FC<StbWorkspaceProps> = ({
                 </button>
               </div>
 
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => {
-                    navigator.clipboard?.writeText(m3uStreamDirectLink);
-                    setCopiedStream(true);
-                    setTimeout(() => setCopiedStream(false), 1800);
-                  }}
-                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700/80 text-[11px] font-medium text-slate-300 cursor-pointer"
-                >
-                  {copiedStream ? (
-                    <>
-                      <Check className="w-3 h-3 text-emerald-400" />
-                      <span className="text-emerald-300">Copied</span>
-                    </>
-                  ) : (
-                    <>
-                      <Copy className="w-3 h-3 text-sky-400" />
-                      <span>Copy Stream URL</span>
-                    </>
-                  )}
-                </button>
+              {allowStreamExport && (
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      navigator.clipboard?.writeText(m3uStreamDirectLink);
+                      setCopiedStream(true);
+                      setTimeout(() => setCopiedStream(false), 1800);
+                    }}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700/80 text-[11px] font-medium text-slate-300 cursor-pointer"
+                  >
+                    {copiedStream ? (
+                      <>
+                        <Check className="w-3 h-3 text-emerald-400" />
+                        <span className="text-emerald-300">Copied</span>
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="w-3 h-3 text-sky-400" />
+                        <span>Copy Stream URL</span>
+                      </>
+                    )}
+                  </button>
 
-                <a
-                  href={`vlc://${m3uStreamDirectLink}`}
-                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-500/10 hover:bg-amber-500/20 border border-amber-500/30 text-[11px] font-semibold text-amber-300"
-                  title="Open stream in VLC Media Player"
-                >
-                  <ExternalLink className="w-3 h-3" />
-                  <span>VLC</span>
-                </a>
-              </div>
+                  <a
+                    href={`vlc://${m3uStreamDirectLink}`}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-500/10 hover:bg-amber-500/20 border border-amber-500/30 text-[11px] font-semibold text-amber-300"
+                    title="Open stream in VLC Media Player"
+                  >
+                    <ExternalLink className="w-3 h-3" />
+                    <span>VLC</span>
+                  </a>
+                </div>
+              )}
             </div>
 
             {desktopBottomTab === 'epg' && (
@@ -1162,28 +1202,30 @@ export const StbWorkspace: React.FC<StbWorkspaceProps> = ({
                 </div>
               </div>
 
-              <div className="flex gap-2.5">
-                <button
-                  type="button"
-                  onClick={() => {
-                    navigator.clipboard?.writeText(m3uStreamDirectLink);
-                    setCopiedStream(true);
-                    setTimeout(() => setCopiedStream(false), 1800);
-                  }}
-                  className="flex-1 py-3 rounded-xl bg-sky-500 text-slate-950 font-bold text-xs flex items-center justify-center gap-2 cursor-pointer"
-                >
-                  {copiedStream ? <Check className="w-4 h-4" /> : <Copy className="w-4 h-4" />}
-                  <span>{copiedStream ? 'Copied Stream Link' : 'Copy Stream URL'}</span>
-                </button>
+              {allowStreamExport && (
+                <div className="flex gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      navigator.clipboard?.writeText(m3uStreamDirectLink);
+                      setCopiedStream(true);
+                      setTimeout(() => setCopiedStream(false), 1800);
+                    }}
+                    className="flex-1 py-3 rounded-xl bg-sky-500 text-slate-950 font-bold text-xs flex items-center justify-center gap-2 cursor-pointer"
+                  >
+                    {copiedStream ? <Check className="w-4 h-4" /> : <Copy className="w-4 h-4" />}
+                    <span>{copiedStream ? 'Copied Stream Link' : 'Copy Stream URL'}</span>
+                  </button>
 
-                <a
-                  href={`vlc://${m3uStreamDirectLink}`}
-                  className="px-4 py-3 rounded-xl bg-amber-500/15 border border-amber-500/35 text-amber-300 font-bold text-xs flex items-center justify-center gap-1.5"
-                >
-                  <ExternalLink className="w-4 h-4" />
-                  <span>Open in VLC</span>
-                </a>
-              </div>
+                  <a
+                    href={`vlc://${m3uStreamDirectLink}`}
+                    className="px-4 py-3 rounded-xl bg-amber-500/15 border border-amber-500/35 text-amber-300 font-bold text-xs flex items-center justify-center gap-1.5"
+                  >
+                    <ExternalLink className="w-4 h-4" />
+                    <span>Open in VLC</span>
+                  </a>
+                </div>
+              )}
 
               <p className="text-[11px] text-slate-400 text-center pt-1">
                 Tip: Swipe left/right on the video player to switch channels!
@@ -1431,7 +1473,7 @@ export const StbWorkspace: React.FC<StbWorkspaceProps> = ({
                       ? 'No channels synced for this portal yet.'
                       : 'No channels match your filter.'}
                   </p>
-                  {channels.length === 0 && (
+                  {channels.length === 0 && !isViewerMode && (
                     <button
                       type="button"
                       onClick={onResyncActive}
