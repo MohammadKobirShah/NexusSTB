@@ -2,6 +2,7 @@ import http from 'node:http';
 import https from 'node:https';
 import zlib from 'node:zlib';
 import { URL } from 'node:url';
+import { applyViewerIpHeaders } from './clientIpHelper.js';
 import {
   BROWSER_TLS_CIPHERS,
   buildProxyAuthHeader,
@@ -19,6 +20,7 @@ export interface HttpFetchOptions {
   timeoutMs?: number;
   maxRedirects?: number;
   proxyUrl?: string;
+  clientIp?: string;
 }
 
 export interface HttpFetchResult {
@@ -328,12 +330,15 @@ export function httpFetchBuffer(
           // keep original Referer
         }
       }
-      const reqHeaders = applyUpstreamCookies(currentUrl, {
+      let reqHeaders = applyUpstreamCookies(currentUrl, {
         Accept: '*/*',
         'Accept-Encoding': 'gzip, deflate',
         Connection: 'keep-alive',
         ...baseHeaders,
       });
+      if (!proxyConfig && options.clientIp) {
+        reqHeaders = applyViewerIpHeaders(reqHeaders, options.clientIp);
+      }
       if (payload && payload.length > 0 && !reqHeaders['Content-Length']) {
         reqHeaders['Content-Length'] = String(payload.length);
       }
@@ -465,7 +470,8 @@ export function openUpstreamStream(
   headers: Record<string, string> = {},
   connectTimeoutMs = 12_000,
   maxRedirects = 5,
-  proxyUrl?: string
+  proxyUrl?: string,
+  clientIp?: string
 ): Promise<UpstreamStreamHandle> {
   const proxyConfig = proxyUrl ? parseProxyConfig(proxyUrl) : null;
 
@@ -479,11 +485,14 @@ export function openUpstreamStream(
         return;
       }
 
-      const reqHeaders = applyUpstreamCookies(currentUrl, {
+      let reqHeaders = applyUpstreamCookies(currentUrl, {
         Accept: '*/*',
         Connection: 'keep-alive',
         ...headers,
       });
+      if (!proxyConfig && clientIp) {
+        reqHeaders = applyViewerIpHeaders(reqHeaders, clientIp);
+      }
 
       const { req, usingProxy } = createOutboundRequest(
         parsed,

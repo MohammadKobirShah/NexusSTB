@@ -23,10 +23,10 @@ async function runFinalTests() {
   const baseUrl = 'http://127.0.0.1:3498';
   let sessionCookie = '';
 
-  const pass = (step: number, label: string) => console.log(`  ✅ [${String(step).padStart(2, '0')}/30] ${label}`);
+  const pass = (step: number, label: string) => console.log(`  ✅ [${String(step).padStart(2, '0')}/31] ${label}`);
 
   try {
-    console.log('\n🔬 Running NexusSTB Final Verification Suite (30 Checks)...\n');
+    console.log('\n🔬 Running NexusSTB Final Verification Suite (31 Checks)...\n');
 
     // 01. /data HTTP Protection
     for (const p of ['/data', '/data/', '/data/users_account.json', '/data/portals.json']) {
@@ -1843,7 +1843,265 @@ ${baseUrl}/demo-stalker/jtv/live/mpd/458
       'Cloudflare / WAF HTTP 403 Mitigation (Browser TLS Ciphers/ALPN, Chrome-STB/TiviMate UA Rotation, /c/ __cf_bm Cookie Warmup, POST Fallback, False-403 Guard & Cloudflare Worker Relay) verified'
     );
 
-    console.log('\n🎉 ALL 30/30 FINAL TESTS PASSED SUCCESSFULLY!\n');
+    // 31. User-IP Ultra-Low-Latency Routing (Viewer Public IP Extraction, Upstream Edge Header Forwarding, Per-IP create_link Cache, Direct ?direct=1 M3U Redirect & Proxy IP Isolation)
+    const {
+      isPublicRoutableIp,
+      extractViewerPublicIp,
+      applyViewerIpHeaders,
+    } = await import('../src/server/clientIpHelper.js');
+    const { openUpstreamStream } = await import('../src/server/httpHelper.js');
+
+    assert.equal(isPublicRoutableIp('103.108.140.25'), true);
+    assert.equal(isPublicRoutableIp('2606:4700:4700::1111'), true);
+    assert.equal(isPublicRoutableIp('127.0.0.1'), false);
+    assert.equal(isPublicRoutableIp('10.0.0.4'), false);
+    assert.equal(isPublicRoutableIp('192.168.1.50'), false);
+    assert.equal(isPublicRoutableIp('100.64.12.9'), false);
+    assert.equal(
+      extractViewerPublicIp({
+        headers: { 'x-forwarded-for': '103.108.140.25, 10.0.0.4, 127.0.0.1' },
+      }),
+      '103.108.140.25'
+    );
+    assert.equal(
+      extractViewerPublicIp({
+        headers: { 'cf-connecting-ip': '[2400:cb00::1]:443' },
+      }),
+      '2400:cb00::1'
+    );
+    const hdrProbe = applyViewerIpHeaders({}, '103.108.140.25');
+    assert.equal(hdrProbe['X-Forwarded-For'], '103.108.140.25');
+    assert.equal(hdrProbe['True-Client-IP'], '103.108.140.25');
+    assert.equal(hdrProbe['Forwarded'], 'for=103.108.140.25');
+
+    const observedUpstreamIps: Array<{ action: string; xff: string; tci: string; fwd: string }> = [];
+    const edgeStalkerServer = http.createServer((req, res) => {
+      const u = new URL(req.url || '/', 'http://127.0.0.1');
+      const xff = String(req.headers['x-forwarded-for'] || '');
+      const tci = String(req.headers['true-client-ip'] || '');
+      const fwd = String(req.headers['forwarded'] || '');
+
+      if (u.pathname === '/edge.ts') {
+        res.writeHead(200, {
+          'Content-Type': 'video/mp2t',
+          'X-Echo-Client-Ip': xff,
+        });
+        res.end(Buffer.from('TS_OK'));
+        return;
+      }
+
+      if (u.pathname === '/stalker_portal/server/load.php') {
+        const action = u.searchParams.get('action') || '';
+        observedUpstreamIps.push({ action, xff, tci, fwd });
+        res.setHeader('Content-Type', 'application/json');
+
+        if (action === 'handshake') {
+          res.end(JSON.stringify({ js: { token: 'EDGE_TOK_1', random: 'ernd1' } }));
+          return;
+        }
+        if (action === 'get_profile') {
+          res.end(
+            JSON.stringify({
+              js: { id: 9101, fname: 'BDIX Edge Viewer', status: 1, tariff_plan_name: 'LowLatency' },
+            })
+          );
+          return;
+        }
+        if (action === 'get_genres') {
+          res.end(JSON.stringify({ js: [{ id: '1', title: 'Sports', censored: 0 }] }));
+          return;
+        }
+        if (action === 'get_all_channels') {
+          res.end(
+            JSON.stringify({
+              js: {
+                data: [
+                  {
+                    id: '999',
+                    name: 'T Sports HD BDIX',
+                    number: '999',
+                    tv_genre_id: '1',
+                    cmd: 'ffrt http://localhost/ch/999',
+                  },
+                ],
+              },
+            })
+          );
+          return;
+        }
+        if (action === 'create_link') {
+          const edgeSlug = (xff || 'cloud-default').replace(/[^a-zA-Z0-9]+/g, '-');
+          res.end(
+            JSON.stringify({
+              js: {
+                cmd: `https://bdix-edge-${edgeSlug}.cdn.example/live/999/index.m3u8`,
+              },
+            })
+          );
+          return;
+        }
+      }
+      res.writeHead(404).end();
+    });
+
+    await new Promise<void>((resolve) =>
+      edgeStalkerServer.listen(0, '127.0.0.1', () => resolve())
+    );
+    const edgePort = (edgeStalkerServer.address() as any).port;
+
+    try {
+      // 31a. Verify /api/auth/status detects viewer public IP & defaults useClientIpLowLatency=true
+      const authStatusWithIp = await fetch(`${baseUrl}/api/auth/status`, {
+        headers: {
+          Cookie: sessionCookie,
+          'X-Forwarded-For': '103.108.140.25, 10.0.0.4',
+        },
+      });
+      const authStatusJson = await authStatusWithIp.json();
+      assert.equal(authStatusJson.user.useClientIpLowLatency, true);
+      assert.equal(authStatusJson.user.detectedClientIp, '103.108.140.25');
+
+      // 31b. Connect Stalker portal from viewer IP 103.108.140.25 and verify upstream receives viewer IP headers!
+      const edgeConnRes = await fetch(`${baseUrl}/api/portals/connect`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Cookie: sessionCookie,
+          'X-Forwarded-For': '103.108.140.25, 10.0.0.4',
+        },
+        body: JSON.stringify({
+          name: 'BDIX Low-Latency Portal',
+          url: `http://127.0.0.1:${edgePort}/stalker_portal/c/`,
+          mac: '00:1A:79:55:66:77',
+          model: 'MAG250',
+        }),
+      });
+      const edgeConnJson = await edgeConnRes.json();
+      assert.equal(edgeConnRes.status, 200);
+      const edgePortalId = edgeConnJson.portalId;
+      assert.ok(
+        observedUpstreamIps.some(
+          (x) =>
+            x.action === 'handshake' &&
+            x.xff === '103.108.140.25' &&
+            x.tci === '103.108.140.25'
+        ),
+        'Expected Stalker handshake to forward viewer X-Forwarded-For & True-Client-IP'
+      );
+
+      // 31c. Resolve stream for viewer #1 (103.108.140.25) vs viewer #2 (114.130.55.12) — per-IP CDN edge routing!
+      const resViewer1 = await fetch(
+        `${baseUrl}/api/player/resolve/${edgePortalId}/999`,
+        {
+          headers: {
+            Cookie: sessionCookie,
+            'X-Forwarded-For': '103.108.140.25',
+          },
+        }
+      );
+      const jsonViewer1 = await resViewer1.json();
+      assert.equal(jsonViewer1.preferDirectUserIp, true);
+      assert.equal(jsonViewer1.useClientIpLowLatency, true);
+      assert.equal(jsonViewer1.detectedClientIp, '103.108.140.25');
+      assert.equal(
+        jsonViewer1.directStreamUrl,
+        'https://bdix-edge-103-108-140-25.cdn.example/live/999/index.m3u8'
+      );
+
+      const resViewer2 = await fetch(
+        `${baseUrl}/api/player/resolve/${edgePortalId}/999`,
+        {
+          headers: {
+            Cookie: sessionCookie,
+            'X-Forwarded-For': '114.130.55.12',
+          },
+        }
+      );
+      const jsonViewer2 = await resViewer2.json();
+      assert.equal(
+        jsonViewer2.directStreamUrl,
+        'https://bdix-edge-114-130-55-12.cdn.example/live/999/index.m3u8'
+      );
+
+      // 31d. Verify ?direct=1 M3U export & 302 Direct User-IP Redirect (bypasses server stream relay for external apps)
+      const directM3uRes = await fetch(
+        `${baseUrl}/playlist.m3u?portal=${edgePortalId}&direct=1`,
+        { headers: { Cookie: sessionCookie } }
+      );
+      const directM3uText = await directM3uRes.text();
+      assert.ok(directM3uText.includes('DIRECT USER-IP'));
+      assert.ok(directM3uText.includes('direct=1'));
+
+      const directTuneRes = await fetch(
+        `${baseUrl}/playlist.m3u?id=999&portal=${edgePortalId}&direct=1`,
+        {
+          redirect: 'manual',
+          headers: {
+            Cookie: sessionCookie,
+            'X-Forwarded-For': '103.108.140.25',
+          },
+        }
+      );
+      assert.equal(directTuneRes.status, 302);
+      assert.equal(
+        directTuneRes.headers.get('location'),
+        'https://bdix-edge-103-108-140-25.cdn.example/live/999/index.m3u8'
+      );
+
+      // 31e. Verify openUpstreamStream injects viewer IP headers on direct stream opens!
+      const streamOpened = await openUpstreamStream(
+        `http://127.0.0.1:${edgePort}/edge.ts`,
+        {},
+        5_000,
+        2,
+        undefined,
+        '103.108.140.25'
+      );
+      assert.equal(streamOpened.statusCode, 200);
+      assert.equal(streamOpened.headers['x-echo-client-ip'], '103.108.140.25');
+      streamOpened.stream.destroy();
+
+      // 31f. Verify toggling useClientIpLowLatency=false disables client-IP forwarding & preferDirectUserIp!
+      const toggleOffRes = await fetch(`${baseUrl}/api/auth/settings`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: sessionCookie },
+        body: JSON.stringify({ useClientIpLowLatency: false }),
+      });
+      const toggleOffJson = await toggleOffRes.json();
+      assert.equal(toggleOffJson.user.useClientIpLowLatency, false);
+
+      const resWhenDisabled = await fetch(
+        `${baseUrl}/api/player/resolve/${edgePortalId}/999`,
+        {
+          headers: {
+            Cookie: sessionCookie,
+            'X-Forwarded-For': '203.76.110.99',
+          },
+        }
+      );
+      const jsonWhenDisabled = await resWhenDisabled.json();
+      assert.equal(jsonWhenDisabled.useClientIpLowLatency, false);
+      assert.equal(jsonWhenDisabled.preferDirectUserIp, false);
+      assert.equal(
+        jsonWhenDisabled.directStreamUrl,
+        'https://bdix-edge-cloud-default.cdn.example/live/999/index.m3u8'
+      );
+
+      // Re-enable default useClientIpLowLatency=true
+      await fetch(`${baseUrl}/api/auth/settings`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: sessionCookie },
+        body: JSON.stringify({ useClientIpLowLatency: true }),
+      });
+    } finally {
+      edgeStalkerServer.close();
+    }
+    pass(
+      31,
+      'User-IP Ultra-Low-Latency Routing (Viewer Public IP Detection, Upstream Edge Header Forwarding, Per-Viewer create_link Geo-Cache, ?direct=1 302 M3U Redirect & Settings Toggle) verified'
+    );
+
+    console.log('\n🎉 ALL 31/31 FINAL TESTS PASSED SUCCESSFULLY!\n');
   } finally {
     server.close();
     fs.rmSync(tmpDataDir, { recursive: true, force: true });

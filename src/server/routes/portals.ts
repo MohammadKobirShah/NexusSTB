@@ -10,6 +10,7 @@ import {
   loadPortalsState,
   loadUserAccount,
   resolveEffectiveProxyUrl,
+  resolveEffectiveViewerIp,
   sanitizePortalsStateForClient,
   saveChannelsForPortal,
   savePortalsState,
@@ -129,6 +130,7 @@ export function createPortalsRouter(): Router {
         { isDemo, proxyMode, proxyUrl: normalizedProxyUrl },
         'portal'
       );
+      const viewerIp = resolveEffectiveViewerIp(req, effectivePortalProxy);
 
       const client = new StalkerClient(
         url,
@@ -139,7 +141,9 @@ export function createPortalsRouter(): Router {
         '',
         '',
         '',
-        effectivePortalProxy
+        effectivePortalProxy,
+        'mag',
+        viewerIp
       );
       const conn = await client.connect();
 
@@ -300,9 +304,11 @@ export function createPortalsRouter(): Router {
       let playlistText = rawContent;
       let effectiveBaseUrl = m3uUrl || undefined;
       if (!playlistText && m3uUrl) {
+        const viewerIp = resolveEffectiveViewerIp(req, effectiveM3uProxy);
         const fetched = await httpFetchBuffer(m3uUrl, {
           timeoutMs: 25_000,
           proxyUrl: effectiveM3uProxy || undefined,
+          clientIp: viewerIp || undefined,
         });
         if (fetched.statusCode !== 200 || !fetched.body) {
           res.status(400).json({
@@ -387,8 +393,27 @@ export function createPortalsRouter(): Router {
       }
 
       const effectivePortalProxy = resolveEffectiveProxyUrl(portal, 'portal');
+      const viewerIp = resolveEffectiveViewerIp(req, effectivePortalProxy);
 
       if (portal.type === 'm3u') {
+        const clientPrefetched = String(req.body?.content || '').trim();
+        if (clientPrefetched) {
+          const channels = parseM3uPlaylist(
+            clientPrefetched,
+            portal.url.startsWith('http') ? portal.url : undefined
+          );
+          if (channels.length === 0) {
+            res.status(400).json({ error: 'No valid stream entries found in playlist.' });
+            return;
+          }
+          saveChannelsForPortal(portal.id, channels);
+          res.json({
+            success: true,
+            count: channels.length,
+            state: sanitizePortalsStateForClient(loadPortalsState()),
+          });
+          return;
+        }
         if (!portal.url.startsWith('http')) {
           res.status(400).json({ error: 'Uploaded M3U file cannot be remotely resynced.' });
           return;
@@ -396,6 +421,7 @@ export function createPortalsRouter(): Router {
         const fetched = await httpFetchBuffer(portal.url, {
           timeoutMs: 25_000,
           proxyUrl: effectivePortalProxy || undefined,
+          clientIp: viewerIp || undefined,
         });
         if (fetched.statusCode !== 200 || !fetched.body) {
           res.status(400).json({ error: 'Failed to re-fetch M3U URL.' });
@@ -421,7 +447,8 @@ export function createPortalsRouter(): Router {
         portal.portal_base,
         portal.random,
         effectivePortalProxy,
-        portal.uaProfile || 'mag'
+        portal.uaProfile || 'mag',
+        viewerIp
       );
 
       const channels = await client.getChannels();
@@ -596,6 +623,7 @@ export function createPortalsRouter(): Router {
         return;
       }
 
+      const effectiveEpgProxy = resolveEffectiveProxyUrl(portal, 'portal');
       const client = new StalkerClient(
         portal.url,
         portal.mac,
@@ -605,8 +633,9 @@ export function createPortalsRouter(): Router {
         portal.server_url,
         portal.portal_base,
         portal.random,
-        resolveEffectiveProxyUrl(portal, 'portal'),
-        portal.uaProfile || 'mag'
+        effectiveEpgProxy,
+        portal.uaProfile || 'mag',
+        resolveEffectiveViewerIp(req, effectiveEpgProxy)
       );
       const epg = await client.getShortEpg(channelId, 8);
       const newToken = client.getToken();

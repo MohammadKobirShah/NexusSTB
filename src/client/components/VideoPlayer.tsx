@@ -56,7 +56,13 @@ import type {
 
 export interface PlayerTelemetry {
   engine: 'Shaka DRM/DASH' | 'HLS.js' | 'MPEGTS.js' | 'Native' | 'StudioSignal' | 'Idle';
-  deliveryMode: 'XOR Proxy' | 'Direct HTTPS' | 'Direct HTTP' | 'Loopback';
+  deliveryMode:
+    | 'User-IP Direct'
+    | 'XOR Proxy (User-IP)'
+    | 'XOR Proxy'
+    | 'Direct HTTPS'
+    | 'Direct HTTP'
+    | 'Loopback';
   resolution: string;
   streamUrl: string;
   status: 'loading' | 'playing' | 'paused' | 'error';
@@ -72,8 +78,9 @@ try {
   // ignore storage errors
 }
 
-// In-memory record of LAN/ISP hosts (e.g. `tv.home.*`) where server proxy failed AND direct HTTPS succeeded
+// In-memory record of LAN/ISP/CDN hosts where direct User-IP playback succeeded vs lacked CORS
 const directPreferredHosts = new Set<string>();
+const corsBlockedDirectHosts = new Set<string>();
 
 // Module-level singleton Shaka Player preloader so the 882KB Shaka bundle & EME polyfills
 // are already loaded & JIT-warmed before the user clicks any DASH/DRM channel!
@@ -506,34 +513,58 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
         }
       };
 
+      const proxyModeLabel: PlayerTelemetry['deliveryMode'] =
+        info.useClientIpLowLatency !== false && !info.isDemo
+          ? 'XOR Proxy (User-IP)'
+          : 'XOR Proxy';
+      const directModeLabel: PlayerTelemetry['deliveryMode'] =
+        info.useClientIpLowLatency !== false
+          ? 'User-IP Direct'
+          : info.isDirectHttps
+            ? 'Direct HTTPS'
+            : 'Direct HTTP';
+
       const tryPlayUrl = (
         urlToPlay: string,
         deliveryMode: PlayerTelemetry['deliveryMode'],
-        allowDirectFallback: boolean
+        fallbackDirection: 'to-proxy' | 'to-direct' | 'none'
       ) => {
         if (cancelled || !videoRef.current) return;
         const vid = videoRef.current;
         const pageHttps = window.location.protocol === 'https:';
-        const canFallbackDirect =
-          allowDirectFallback &&
+        const isProxyDelivery = deliveryMode.startsWith('XOR Proxy');
+        const directHost = extractUrlHost(info.directStreamUrl);
+
+        const canFallbackToDirect =
+          fallbackDirection === 'to-direct' &&
           !info.requiresHeaderProxy &&
           !info.isDemo &&
           Boolean(info.directStreamUrl) &&
           info.directStreamUrl !== urlToPlay &&
           (info.isDirectHttps || !pageHttps);
-        const directHost = extractUrlHost(info.directStreamUrl);
-        let fallbackTriggered = false;
 
-        const fallbackToDirectOnce = async (): Promise<boolean> => {
-          if (!canFallbackDirect || fallbackTriggered || cancelled) return false;
+        const canFallbackToProxy =
+          fallbackDirection === 'to-proxy' &&
+          Boolean(info.proxyStreamUrl) &&
+          info.proxyStreamUrl !== urlToPlay;
+
+        const hasAlternateFallback = canFallbackToDirect || canFallbackToProxy;
+        let fallbackTriggered = false;
+        let playbackConfirmed = false;
+
+        const fallbackToAlternateOnce = async (): Promise<boolean> => {
+          if (!hasAlternateFallback || fallbackTriggered || cancelled) return false;
           fallbackTriggered = true;
+          if (canFallbackToProxy && !playbackConfirmed && directHost) {
+            corsBlockedDirectHosts.add(directHost);
+          }
           await destroyEnginesAsync();
           if (cancelled) return true;
-          tryPlayUrl(
-            info.directStreamUrl,
-            info.isDirectHttps ? 'Direct HTTPS' : 'Direct HTTP',
-            false
-          );
+          if (canFallbackToProxy) {
+            tryPlayUrl(info.proxyStreamUrl, proxyModeLabel, 'none');
+          } else {
+            tryPlayUrl(info.directStreamUrl, directModeLabel, 'none');
+          }
           return true;
         };
 
@@ -560,7 +591,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                 ? { ...activeDrm.clearKeys }
                 : undefined;
 
-              const useProxyLicense = deliveryMode === 'XOR Proxy';
+              const useProxyLicense = isProxyDelivery;
               const licTarget = useProxyLicense
                 ? activeDrm?.proxiedLicenseUrl || activeDrm?.licenseUrl
                 : activeDrm?.licenseUrl || activeDrm?.proxiedLicenseUrl;
@@ -638,11 +669,11 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
               sp.configure({
                 manifest: {
                   retryParameters: {
-                    maxAttempts: canFallbackDirect ? 1 : 3,
+                    maxAttempts: hasAlternateFallback ? 1 : 3,
                     baseDelay: 250,
                     backoffFactor: 1.5,
                     fuzzFactor: 0.2,
-                    timeout: canFallbackDirect ? 6500 : 14000,
+                    timeout: hasAlternateFallback ? 6500 : 14000,
                   },
                 },
                 streaming: {
@@ -655,7 +686,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                   stallThreshold: 1.5,
                   stallSkip: 0.25,
                   retryParameters: {
-                    maxAttempts: canFallbackDirect ? 2 : 4,
+                    maxAttempts: hasAlternateFallback ? 2 : 4,
                     baseDelay: 300,
                     backoffFactor: 1.5,
                     fuzzFactor: 0.2,
@@ -670,7 +701,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                   defaultAudioRobustnessForWidevine: 'SW_SECURE_CRYPTO',
                   defaultVideoRobustnessForWidevine: 'SW_SECURE_CRYPTO',
                   retryParameters: {
-                    maxAttempts: canFallbackDirect ? 1 : 3,
+                    maxAttempts: hasAlternateFallback ? 1 : 3,
                     baseDelay: 300,
                     backoffFactor: 1.5,
                     fuzzFactor: 0.2,
@@ -717,8 +748,8 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                 if (cancelled || !loadCompleted) return;
                 const detail = (evt as CustomEvent).detail;
                 if (detail?.severity === 2) {
-                  if (detail?.code !== 6001 && canFallbackDirect) {
-                    void fallbackToDirectOnce();
+                  if (detail?.code !== 6001 && hasAlternateFallback) {
+                    void fallbackToAlternateOnce();
                     return;
                   }
                   setLoading(false);
@@ -736,9 +767,11 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
               await sp.load(urlToPlay, null, mimeHint);
               if (cancelled) return;
               loadCompleted = true;
+              playbackConfirmed = true;
 
-              if (deliveryMode !== 'XOR Proxy' && directHost) {
+              if (!isProxyDelivery && directHost) {
                 directPreferredHosts.add(directHost);
+                corsBlockedDirectHosts.delete(directHost);
               }
 
               // Populate quality variants (deduplicated by height, descending)
@@ -810,8 +843,8 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
             } catch (err) {
               if (cancelled) return;
               const shakaErr = err as { code?: number; message?: string };
-              if (shakaErr?.code !== 6001 && canFallbackDirect) {
-                const didFallback = await fallbackToDirectOnce();
+              if (shakaErr?.code !== 6001 && hasAlternateFallback) {
+                const didFallback = await fallbackToAlternateOnce();
                 if (didFallback) return;
               }
               setLoading(false);
@@ -831,7 +864,7 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
           return;
         }
 
-        // 1. Water-Smooth Tuned HLS Playback
+        // 1. Water-Smooth Tuned HLS Playback (Low-Latency Direct User-IP + Instant Proxy Failover)
         if (info.streamKind === 'hls') {
           if (Hls.isSupported()) {
             let networkRetries = 0;
@@ -841,17 +874,17 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
               startFragPrefetch: true,
               capLevelToPlayerSize: true,
               backBufferLength: 30,
-              maxBufferLength: 30,
+              maxBufferLength: isProxyDelivery ? 30 : 24,
               maxMaxBufferLength: 60,
               maxBufferHole: 0.5,
               highBufferWatchdogPeriod: 2,
               nudgeOffset: 0.2,
               nudgeMaxRetry: 10,
-              liveSyncDurationCount: 3,
-              liveMaxLatencyDurationCount: 8,
-              manifestLoadingMaxRetry: canFallbackDirect ? 1 : 4,
-              levelLoadingMaxRetry: 4,
-              fragLoadingMaxRetry: 6,
+              liveSyncDurationCount: isProxyDelivery ? 3 : 2.5,
+              liveMaxLatencyDurationCount: isProxyDelivery ? 8 : 6,
+              manifestLoadingMaxRetry: canFallbackToProxy ? 0 : hasAlternateFallback ? 1 : 4,
+              levelLoadingMaxRetry: canFallbackToProxy ? 1 : 4,
+              fragLoadingMaxRetry: canFallbackToProxy ? 1 : 6,
             });
             hlsRef.current = hls;
 
@@ -880,8 +913,10 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
             });
 
             hls.on(Hls.Events.FRAG_BUFFERED, () => {
-              if (!cancelled && deliveryMode !== 'XOR Proxy' && directHost) {
+              playbackConfirmed = true;
+              if (!cancelled && !isProxyDelivery && directHost) {
                 directPreferredHosts.add(directHost);
+                corsBlockedDirectHosts.delete(directHost);
               }
             });
 
@@ -929,14 +964,18 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                 return;
               }
 
-              if (data.type === Hls.ErrorTypes.NETWORK_ERROR && !canFallbackDirect && networkRetries < 2) {
+              if (
+                data.type === Hls.ErrorTypes.NETWORK_ERROR &&
+                !hasAlternateFallback &&
+                networkRetries < 2
+              ) {
                 networkRetries++;
                 hls.startLoad();
                 return;
               }
 
-              if (canFallbackDirect) {
-                void fallbackToDirectOnce();
+              if (hasAlternateFallback) {
+                void fallbackToAlternateOnce();
                 return;
               }
 
@@ -978,8 +1017,8 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
               'error',
               () => {
                 if (cancelled) return;
-                if (canFallbackDirect) {
-                  void fallbackToDirectOnce();
+                if (hasAlternateFallback) {
+                  void fallbackToAlternateOnce();
                 } else {
                   setLoading(false);
                   setErrorMsg('Native HLS stream failed to load.');
@@ -1045,8 +1084,8 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
 
           player.on(mpegts.Events.ERROR, () => {
             if (cancelled) return;
-            if (canFallbackDirect) {
-              void fallbackToDirectOnce();
+            if (hasAlternateFallback) {
+              void fallbackToAlternateOnce();
             } else {
               destroyEngines();
               setLoading(false);
@@ -1058,6 +1097,15 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
 
         // 3. Generic MP4 / Native video fallback
         vid.src = urlToPlay;
+        vid.addEventListener(
+          'error',
+          () => {
+            if (!cancelled && hasAlternateFallback) {
+              void fallbackToAlternateOnce();
+            }
+          },
+          { once: true }
+        );
         attemptAutoplay(vid);
         setLoading(false);
         setTelemetry({
@@ -1072,28 +1120,44 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
 
       const pageIsHttps = window.location.protocol === 'https:';
       const upstreamHost = extractUrlHost(info.directStreamUrl);
-      const preferDirectForLanHost =
-        Boolean(upstreamHost && directPreferredHosts.has(upstreamHost)) &&
-        !info.requiresHeaderProxy &&
+      const isDirectMixedContentBlocked = pageIsHttps && !info.isDirectHttps;
+      const isHostCorsBlocked = Boolean(
+        upstreamHost && corsBlockedDirectHosts.has(upstreamHost)
+      );
+      const needsProxyForDrmLicense = Boolean(
+        activeDrm &&
+          activeDrm.scheme !== 'clearkey' &&
+          activeDrm.proxiedLicenseUrl
+      );
+
+      // User-IP Ultra-Low-Latency Direct Mode:
+      // When enabled (and not requiring custom Stalker/M3U HTTP headers or mixed-content proxy),
+      // connect directly from the viewer's browser IP to the CDN edge first, with instant (~40ms)
+      // zero-interruption failover to the XOR Proxy (which also forwards viewer IP edge headers)!
+      const canTryDirectUserIpFirst =
         !info.isDemo &&
+        !info.requiresHeaderProxy &&
+        !isDirectMixedContentBlocked &&
+        !isHostCorsBlocked &&
+        !needsProxyForDrmLicense &&
         Boolean(info.directStreamUrl) &&
-        (info.isDirectHttps || !pageIsHttps);
+        (Boolean(info.preferDirectUserIp) ||
+          Boolean(upstreamHost && directPreferredHosts.has(upstreamHost)) ||
+          !info.proxyEnabled);
 
-      const mustTryProxyFirst =
-        !preferDirectForLanHost &&
-        (info.proxyEnabled ||
-          info.streamKind === 'dash' ||
-          Boolean(activeDrm) ||
-          Boolean(info.requiresHeaderProxy) ||
-          (pageIsHttps && !info.isDirectHttps));
-
-      if (mustTryProxyFirst) {
-        tryPlayUrl(info.proxyStreamUrl, 'XOR Proxy', !info.requiresHeaderProxy);
-      } else {
+      if (canTryDirectUserIpFirst) {
         tryPlayUrl(
           info.directStreamUrl,
-          info.isDirectHttps ? 'Direct HTTPS' : 'Direct HTTP',
-          false
+          directModeLabel,
+          info.proxyStreamUrl ? 'to-proxy' : 'none'
+        );
+      } else {
+        tryPlayUrl(
+          info.proxyStreamUrl,
+          proxyModeLabel,
+          !info.requiresHeaderProxy && !isDirectMixedContentBlocked
+            ? 'to-direct'
+            : 'none'
         );
       }
     };
@@ -1974,15 +2038,17 @@ export const VideoPlayer: React.FC<VideoPlayerProps> = ({
                   </span>
                 </div>
                 <span className="inline-flex items-center gap-1.5 text-[10px] font-medium text-slate-400">
-                  {telemetry.deliveryMode === 'XOR Proxy' ? (
+                  {telemetry.deliveryMode.startsWith('XOR Proxy') ? (
                     <>
                       <Shield className="w-3 h-3 text-indigo-400" />
-                      XOR Proxy
+                      {telemetry.deliveryMode}
                     </>
                   ) : (
                     <>
                       <Globe className="w-3 h-3 text-emerald-400" />
-                      {telemetry.deliveryMode}
+                      <span className="text-emerald-300 font-semibold">
+                        {telemetry.deliveryMode}
+                      </span>
                     </>
                   )}
                   <span className="text-slate-600">•</span>
